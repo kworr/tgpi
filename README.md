@@ -63,6 +63,7 @@ telepi gateway restart  # Restart
 | `/retry` | Re-send last prompt |
 | `/model` | Show/set current AI model |
 | `/context` | Show session stats |
+| `/status` | Post or refresh the pinned status message |
 | `/tree` | View conversation tree |
 
 ## Configuration
@@ -95,7 +96,27 @@ backend = "openai-whisper"  # openai-whisper, parakeet, sherpa-onnx
 [prompt_inbox]
 enabled = false
 poll_interval_secs = 5
+
+[status]
+# One pinned message per chat mirrors pi's status line:
+# ↑input ↓output R/W cache · CH cache hit · session cost · context use.
+enabled = true
+# Tool steps between two status updates; 0 turns mid-turn updates off.
+update_every = 8
+# Pin the message when it is created (needs admin rights in groups).
+pin = true
 ```
+
+### Status message
+
+The status message is created on the first turn of a chat and pinned, so it stays at the
+top of the topic. Later turns edit that one message instead of pinning more. Its text is
+read from the pi session file: token totals, cache hit rate, session cost and context use.
+The context percentage is marked `~` because pi estimates the projected context more
+precisely than telepi's latest-response approximation.
+
+Chat bindings and status message ids live in `state.toml` (in the platform data
+directory, e.g. `~/.local/share/telepi/state.toml`).
 
 ## Architecture
 

@@ -2175,6 +2175,7 @@ dependencies = [
  "serde_json",
  "smol",
  "stacked_errors",
+ "tempfile",
  "tgbot",
  "thiserror 2.0.21",
  "toml",

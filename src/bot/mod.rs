@@ -3,18 +3,21 @@ pub mod handler;
 pub mod keyboard;
 pub mod prompt_inbox;
 pub mod state;
+pub mod status;
 pub mod tg;
 pub mod transport;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use async_compat::Compat;
 use log::{info, warn};
 use tgbot::handler::{LongPoll, UpdateHandler};
 use tgbot::types::{CallbackQuery, DeleteWebhook, Message, Update, UpdateType};
 
 use crate::config::TelePiConfig;
 use crate::pi::registry::SessionRegistry;
+use crate::store::ChatStore;
 
 use handler::HandlerState;
 
@@ -115,14 +118,20 @@ pub async fn run(config: TelePiConfig) -> crate::error::Result<()> {
                 Ok(()) => break,
                 Err(e) => {
                     let delay = std::time::Duration::from_secs(4u64.saturating_pow(attempt.min(6)));
-                    warn!("startup failed, retrying...: error={} attempt={} retry_in={}", e, attempt, delay.as_secs());
+                    warn!(
+                        "startup failed, retrying...: error={} attempt={} retry_in={}",
+                        e,
+                        attempt,
+                        delay.as_secs()
+                    );
                     smol::Timer::after(delay).await;
                 }
             }
         }
     }
 
-    let sessions = SessionRegistry::new(config.clone());
+    let store = Arc::new(ChatStore::load(ChatStore::default_path()));
+    let sessions = SessionRegistry::new(config.clone(), store.clone());
     let chat_state = state::BotChatState::new();
 
     let handler_state = HandlerState {
@@ -131,6 +140,7 @@ pub async fn run(config: TelePiConfig) -> crate::error::Result<()> {
         chat_state,
         http: http_client,
         model_lists: Arc::new(smol::lock::Mutex::new(HashMap::new())),
+        store,
     };
 
     let bot_handler = BotHandler {

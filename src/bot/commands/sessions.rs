@@ -1,27 +1,70 @@
 use tgbot::api::Client;
 use tgbot::types::Message;
 
-use crate::bot::tg;
 use crate::bot::handler::HandlerState;
+use crate::bot::tg;
 use crate::bot::transport;
 
 /// /new — Create a new Pi session for this chat
-pub async fn cmd_new(bot: &Client, msg: &Message, state: &HandlerState) -> crate::error::Result<()> {
+pub async fn cmd_new(
+    bot: &Client,
+    msg: &Message,
+    state: &HandlerState,
+) -> crate::error::Result<()> {
     let key = crate::bot::state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
     let ctx = crate::bot::state::chat_key_to_context(&key);
 
     state.sessions.remove(&ctx).await;
+    // /new must not resume the stored session, so forget the old path first.
+    state
+        .store
+        .update(&key, |chat| chat.session_path = None)
+        .await;
     match state.sessions.get_or_create(&ctx).await {
         Ok(session) => {
             let info = session.info();
-            transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg),
-                format!("✅ New session created.\nWorkspace: <code>{}</code>", info.workspace.display()),
+            state
+                .store
+                .update(&key, |chat| {
+                    chat.session_path = Some(info.session_path.clone())
+                })
+                .await;
+            // The status message stays the same one, now tracking the new session.
+            if let Some(message_id) = state
+                .store
+                .get(&key)
+                .await
+                .and_then(|chat| chat.status_message_id)
+            {
+                crate::bot::status::refresh(
+                    bot,
+                    state,
+                    &key,
+                    tg::chat_id(msg),
+                    message_id,
+                    &info.session_path,
+                )
+                .await;
+            }
+            transport::send_in_html(
+                bot,
+                tg::chat_id(msg),
+                tg::thread_id(msg),
+                format!(
+                    "✅ New session created.\nWorkspace: <code>{}</code>",
+                    info.workspace.display()
+                ),
             )
             .await?;
         }
         Err(e) => {
-            transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), format!("❌ Failed to create session: {e}"))
-                .await?;
+            transport::send_in_html(
+                bot,
+                tg::chat_id(msg),
+                tg::thread_id(msg),
+                format!("❌ Failed to create session: {e}"),
+            )
+            .await?;
         }
     }
 
