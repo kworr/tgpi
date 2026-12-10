@@ -66,12 +66,23 @@ pub async fn register_menu(bot: &Client) -> crate::error::Result<()> {
 }
 
 /// Dispatch a command to the appropriate handler.
-pub async fn dispatch(bot: &Client, msg: &Message, cmd: Command, state: &HandlerState) -> crate::error::Result<()> {
+pub async fn dispatch(
+    bot: &Client,
+    msg: &Message,
+    cmd: Command,
+    state: &HandlerState,
+) -> crate::error::Result<()> {
     match cmd {
         Command::Start | Command::Help => {
             let user = tg::user_id(msg).unwrap_or(0) as u64;
             if !state.config.is_allowed_user(user) {
-                transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), "⛔ You are not authorized.").await?;
+                transport::send_in_html(
+                    bot,
+                    tg::chat_id(msg),
+                    tg::thread_id(msg),
+                    "⛔ You are not authorized.",
+                )
+                .await?;
                 return Ok(());
             }
             send_welcome(bot, msg, state).await?;

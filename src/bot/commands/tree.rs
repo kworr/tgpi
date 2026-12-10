@@ -8,15 +8,24 @@ use crate::bot::transport;
 use crate::pi::tree;
 
 /// /tree — View the conversation tree
-pub async fn cmd_tree(bot: &Client, msg: &Message, state: &HandlerState) -> crate::error::Result<()> {
+pub async fn cmd_tree(
+    bot: &Client,
+    msg: &Message,
+    state: &HandlerState,
+) -> crate::error::Result<()> {
     let key = crate::bot::state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
     let ctx = crate::bot::state::chat_key_to_context(&key);
 
     let session = match state.sessions.get_or_create(&ctx).await {
         Ok(s) => s,
         Err(e) => {
-            transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), format!("❌ Session error: {e}"))
-                .await?;
+            transport::send_in(
+                bot,
+                tg::chat_id(msg),
+                tg::thread_id(msg),
+                format!("❌ Session error: {e}"),
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -28,8 +37,13 @@ pub async fn cmd_tree(bot: &Client, msg: &Message, state: &HandlerState) -> crat
     let session_dirs = tree::find_session_dirs(workspace);
 
     if session_dirs.is_empty() {
-        transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), "🌳 No sessions found for this workspace.")
-            .await?;
+        transport::send_in(
+            bot,
+            tg::chat_id(msg),
+            tg::thread_id(msg),
+            "🌳 No sessions found for this workspace.",
+        )
+        .await?;
         return Ok(());
     }
 
@@ -45,8 +59,13 @@ pub async fn cmd_tree(bot: &Client, msg: &Message, state: &HandlerState) -> crat
     }
 
     if all_entries.is_empty() {
-        transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), "🌳 No session data found.")
-            .await?;
+        transport::send_in(
+            bot,
+            tg::chat_id(msg),
+            tg::thread_id(msg),
+            "🌳 No session data found.",
+        )
+        .await?;
         return Ok(());
     }
 
@@ -55,18 +74,34 @@ pub async fn cmd_tree(bot: &Client, msg: &Message, state: &HandlerState) -> crat
 
     let text = format!("🌳 <b>Session Tree</b>\n\n<pre>{rendered}</pre>");
 
-    transport::send_text(&bot, tg::chat_id(msg), tg::thread_id(msg), Some(msg.id), &text).await?;
+    transport::send_text(
+        &bot,
+        tg::chat_id(msg),
+        tg::thread_id(msg),
+        Some(msg.id),
+        &text,
+    )
+    .await?;
 
     Ok(())
 }
 
 /// /branch — Navigate to a tree entry
-pub async fn cmd_branch(bot: &Client, msg: &Message, _state: &HandlerState) -> crate::error::Result<()> {
+pub async fn cmd_branch(
+    bot: &Client,
+    msg: &Message,
+    _state: &HandlerState,
+) -> crate::error::Result<()> {
     // Parse the entry ID from the command arguments
-    let args: Vec<&str> = tg::text(msg).map(|t| t.split_whitespace().skip(1).collect()).unwrap_or_default();
+    let args: Vec<&str> = tg::text(msg)
+        .map(|t| t.split_whitespace().skip(1).collect())
+        .unwrap_or_default();
 
     if args.is_empty() {
-        transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg),
+        transport::send_in(
+            bot,
+            tg::chat_id(msg),
+            tg::thread_id(msg),
             "🌿 Usage: /branch <entry-id>\n\nUse /tree to see available entries.",
         )
         .await?;
@@ -77,18 +112,32 @@ pub async fn cmd_branch(bot: &Client, msg: &Message, _state: &HandlerState) -> c
 
     // TODO: Implement actual branch navigation
     // This would involve setting the Pi session's current position
-    transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), "🌿 Branch navigation — coming soon.")
-        .await?;
+    transport::send_in(
+        bot,
+        tg::chat_id(msg),
+        tg::thread_id(msg),
+        "🌿 Branch navigation — coming soon.",
+    )
+    .await?;
 
     Ok(())
 }
 
 /// /label — Label a tree entry
-pub async fn cmd_label(bot: &Client, msg: &Message, _state: &HandlerState) -> crate::error::Result<()> {
-    let args: Vec<&str> = tg::text(msg).map(|t| t.split_whitespace().skip(1).collect()).unwrap_or_default();
+pub async fn cmd_label(
+    bot: &Client,
+    msg: &Message,
+    _state: &HandlerState,
+) -> crate::error::Result<()> {
+    let args: Vec<&str> = tg::text(msg)
+        .map(|t| t.split_whitespace().skip(1).collect())
+        .unwrap_or_default();
 
     if args.is_empty() {
-        transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg),
+        transport::send_in(
+            bot,
+            tg::chat_id(msg),
+            tg::thread_id(msg),
             "🏷️ Usage: /label <entry-id> <name>\n\nUse /tree to see available entries.",
         )
         .await?;
@@ -96,8 +145,13 @@ pub async fn cmd_label(bot: &Client, msg: &Message, _state: &HandlerState) -> cr
     }
 
     if args.len() < 2 {
-        transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), "🏷️ Usage: /label <entry-id> <name>")
-            .await?;
+        transport::send_in(
+            bot,
+            tg::chat_id(msg),
+            tg::thread_id(msg),
+            "🏷️ Usage: /label <entry-id> <name>",
+        )
+        .await?;
         return Ok(());
     }
 
@@ -105,8 +159,13 @@ pub async fn cmd_label(bot: &Client, msg: &Message, _state: &HandlerState) -> cr
     let _label = args[1..].join(" ");
 
     // TODO: Implement actual labeling (store in state)
-    transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), "🏷️ Tree labeling — coming soon.")
-        .await?;
+    transport::send_in(
+        bot,
+        tg::chat_id(msg),
+        tg::thread_id(msg),
+        "🏷️ Tree labeling — coming soon.",
+    )
+    .await?;
 
     Ok(())
 }

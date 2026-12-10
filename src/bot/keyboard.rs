@@ -19,7 +19,10 @@ pub fn paginate_keyboard(
     filter_prefix: Option<&str>,
 ) -> (InlineKeyboardMarkup, usize) {
     let filtered: Vec<&KeyboardItem> = match filter_prefix {
-        Some(prefix) => items.iter().filter(|i| i.callback_data.starts_with(prefix)).collect(),
+        Some(prefix) => items
+            .iter()
+            .filter(|i| i.callback_data.starts_with(prefix))
+            .collect(),
         None => items.iter().collect(),
     };
 
@@ -42,14 +45,20 @@ pub fn paginate_keyboard(
     if total_pages > 1 {
         let mut nav_row = Vec::new();
         if page > 0 {
-            nav_row.push(InlineKeyboardButton::for_callback_data("◀️ Prev", "noop_page"));
+            nav_row.push(InlineKeyboardButton::for_callback_data(
+                "◀️ Prev",
+                "noop_page",
+            ));
         }
         nav_row.push(InlineKeyboardButton::for_callback_data(
             format!("{}/{}", page + 1, total_pages),
             "noop_page",
         ));
         if page + 1 < total_pages {
-            nav_row.push(InlineKeyboardButton::for_callback_data("Next ▶️", "noop_page"));
+            nav_row.push(InlineKeyboardButton::for_callback_data(
+                "Next ▶️",
+                "noop_page",
+            ));
         }
         rows.push(nav_row);
     }
