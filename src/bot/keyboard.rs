@@ -23,7 +23,7 @@ pub fn paginate_keyboard(
         None => items.iter().collect(),
     };
 
-    let total_pages = (filtered.len() + KEYBOARD_PAGE_SIZE - 1) / KEYBOARD_PAGE_SIZE;
+    let total_pages = filtered.len().div_ceil(KEYBOARD_PAGE_SIZE);
     let page = page.min(total_pages.saturating_sub(1));
     let start = page * KEYBOARD_PAGE_SIZE;
     let end = (start + KEYBOARD_PAGE_SIZE).min(filtered.len());
@@ -47,7 +47,7 @@ pub fn paginate_keyboard(
             nav_row.push(InlineKeyboardButton::new(
                 "◀️ Prev",
                 teloxide::types::InlineKeyboardButtonKind::CallbackData(
-                    format!("noop_page"),
+                    "noop_page".to_string(),
                 ),
             ));
         }
@@ -59,7 +59,7 @@ pub fn paginate_keyboard(
             nav_row.push(InlineKeyboardButton::new(
                 "Next ▶️",
                 teloxide::types::InlineKeyboardButtonKind::CallbackData(
-                    format!("noop_page"),
+                    "noop_page".to_string(),
                 ),
             ));
         }
