@@ -49,6 +49,9 @@ async-trait = "0.1"
 stacked_errors = "0.8.0"
 
 
+[dev-dependencies]
+tempfile = "3"
+
 [profile.release]
 panic = "abort"
 opt-level = "z"

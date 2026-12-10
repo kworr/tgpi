@@ -1,20 +1,23 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use smol::channel as mpsc;
+use async_compat::Compat;
 use log::{error, info, warn};
+use smol::channel as mpsc;
 
 use tgbot::api::Client;
 use tgbot::types::{GetFile, Message};
 
 use crate::bot::state::{self, BotChatState, ChatKey};
+use crate::bot::status;
 use crate::bot::tg;
 use crate::bot::transport;
 use crate::config::TelePiConfig;
+use crate::error::to_friendly_error;
 use crate::format::{escape_html, markdown_to_telegram_html};
 use crate::pi::registry::SessionRegistry;
-use crate::error::to_friendly_error;
 use crate::pi::session::PiEvent;
+use crate::store::ChatStore;
 
 /// Shared state passed to all handlers.
 #[derive(Clone)]
@@ -25,7 +28,10 @@ pub struct HandlerState {
     /// Shared HTTP client with timeouts and proxy configured.
     pub http: reqwest::Client,
     /// Model lists cached per chat for callback handling.
-    pub model_lists: Arc<smol::lock::Mutex<HashMap<ChatKey, Vec<crate::pi::cli_session::ModelInfo>>>>,
+    pub model_lists:
+        Arc<smol::lock::Mutex<HashMap<ChatKey, Vec<crate::pi::cli_session::ModelInfo>>>>,
+    /// Durable chat state: session path and status message id per chat.
+    pub store: Arc<ChatStore>,
 }
 
 impl HandlerState {
@@ -430,20 +436,52 @@ pub async fn photo_handler(
         Ok(s) => s,
         Err(e) => {
             state.chat_state.end_processing(&key).await;
-            transport::edit_text(bot, tg::chat_id(msg), status_msg.id, &format!("❌ Session error: {e}")).await.ok();
+            transport::edit_text(
+                bot,
+                tg::chat_id(msg),
+                status_msg.id,
+                &format!("❌ Session error: {e}"),
+            )
+            .await
+            .ok();
             return Ok(());
         }
     };
 
-    let thinking_msg = transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), "🤔 Thinking...").await?;
+    let info = session.info();
+    let status_id = status::ensure(
+        bot,
+        state,
+        &key,
+        tg::chat_id(msg),
+        tg::thread_id(msg),
+        &info.session_path,
+    )
+    .await;
 
-    let result = session.prompt_with_images(&caption, std::slice::from_ref(&img_path)).await;
+    let thinking_msg =
+        transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), "🤔 Thinking...").await?;
 
+    let result = session
+        .prompt_with_images(&caption, std::slice::from_ref(&img_path))
+        .await;
 
     // Cleanup temp file
     smol::fs::remove_file(&img_path).await.ok();
 
     state.chat_state.end_processing(&key).await;
+
+    if let Some(message_id) = status_id {
+        status::refresh(
+            bot,
+            state,
+            &key,
+            tg::chat_id(msg),
+            message_id,
+            &info.session_path,
+        )
+        .await;
+    }
 
     match result {
         Ok(response) => {
@@ -484,24 +522,43 @@ async fn process_prompt(
     let ctx = state::chat_key_to_context(key);
     let session = state.sessions.get_or_create(&ctx).await?;
 
+    // The pinned status message mirrors pi's status line for this chat.
+    let info = session.info();
+    let chat_id = tg::chat_id(msg);
+    let thread_id = tg::thread_id(msg);
+    let status_id = status::ensure(
+        bot,
+        state,
+        key,
+        chat_id,
+        thread_id,
+        &info.session_path,
+    )
+    .await;
+
     // Send initial message
-    let thinking_msg = transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), "🤔 Thinking...").await?;
+    let thinking_msg = transport::send_in(bot, chat_id, thread_id, "🤔 Thinking...").await?;
 
     // Create event channel
     let (tx, rx) = mpsc::bounded::<PiEvent>(256);
 
     // Spawn a task to handle streaming edits
     let bot_clone = bot.clone();
-    let chat_id = tg::chat_id(msg);
-    let thread_id = tg::thread_id(msg);
     let msg_id = thinking_msg.id;
-    let edit_task = smol::spawn(async move {
+    let status_state = state.clone();
+    let status_path = info.session_path.clone();
+    let status_every = state.config.status_update_every;
+    let chat_key = key.clone();
+    // Streaming edits go out over tgbot/reqwest, so the task needs the Tokio
+    // reactor that Compat provides on a smol worker thread.
+    let edit_task = smol::spawn(Compat::new(async move {
         let mut accumulated = String::new();
         let mut last_edit_time = std::time::Instant::now();
         let mut last_edit_text = String::new();
         let debounce_ms = 4000; // Edit at most every 4s: faster bursts hit Telegram rate limits
         let mut _current_tool: Option<String> = None;
         let mut tool_output_lines: Vec<String> = Vec::new();
+        let mut tool_steps: u64 = 0;
 
         while let Ok(event) = rx.recv().await {
             match event {
@@ -529,6 +586,23 @@ async fn process_prompt(
                 PiEvent::ToolStart { tool_name, .. } => {
                     _current_tool = Some(tool_name.clone());
                     tool_output_lines.clear();
+
+                    // Every `status_every` tool steps the pinned status line follows.
+                    tool_steps += 1;
+                    if let Some(message_id) = status_id
+                        && status_every > 0
+                        && tool_steps.is_multiple_of(status_every)
+                    {
+                        status::refresh(
+                            &bot_clone,
+                            &status_state,
+                            &chat_key,
+                            chat_id,
+                            message_id,
+                            &status_path,
+                        )
+                        .await;
+                    }
 
                     // Show tool call indicator
                     let indicator = if accumulated.is_empty() {
@@ -594,7 +668,7 @@ async fn process_prompt(
                 }
             }
         }
-    });
+    }));
 
     // Run the streaming prompt
     let result = session.prompt_streaming(prompt, tx).await;
@@ -609,17 +683,40 @@ async fn process_prompt(
     )
     .await;
 
+    // The turn is over: bring the status line up to date, also after a failure.
+    if let Some(message_id) = status_id {
+        status::refresh(
+            bot,
+            state,
+            key,
+            chat_id,
+            message_id,
+            &info.session_path,
+        )
+        .await;
+    }
+
     result?;
 
     Ok(())
 }
 
 /// Teloxide endpoint: handle /abort command.
-pub async fn abort_handler(bot: &Client, msg: &Message, state: &HandlerState) -> crate::error::Result<()> {
+pub async fn abort_handler(
+    bot: &Client,
+    msg: &Message,
+    state: &HandlerState,
+) -> crate::error::Result<()> {
     let key = state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
 
     if !state.chat_state.is_busy(&key).await {
-        transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), "Nothing to abort.").await?;
+        transport::send_in(
+            bot,
+            tg::chat_id(msg),
+            tg::thread_id(msg),
+            "Nothing to abort.",
+        )
+        .await?;
         return Ok(());
     }
 

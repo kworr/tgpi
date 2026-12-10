@@ -6,4 +6,6 @@ pub mod format;
 pub mod install;
 pub mod paths;
 pub mod pi;
+pub mod status;
+pub mod store;
 pub mod voice;

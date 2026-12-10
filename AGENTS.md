@@ -32,6 +32,8 @@ Three-layer design: CLI entry (`main.rs`, `cli.rs`) → Bot layer (`bot/`) → S
 | `pi/` | Pi agent session management (trait + CLI impl + registry + tree) | [→ modules.md](docs/context/modules.md) |
 | `install/` | Service installation for launchd/systemd | [→ modules.md](docs/context/modules.md) |
 | `voice/` | Voice message transcription (3 backends) | [→ modules.md](docs/context/modules.md) |
+| `status.rs` | The pi status line from a session file: token totals, cache hit, cost, context use | — |
+| `store.rs` | Durable per-chat state in `state.toml`: session path and status message id | — |
 | `cli.rs` | CLI argument parsing (clap) | [→ modules.md](docs/context/modules.md) |
 | `config.rs` | TOML + env config loading, validation | [→ modules.md](docs/context/modules.md) |
 
@@ -118,6 +120,8 @@ cp .env.example .env  # Or use .env as fallback
 - **Docker**: Dockerfile and docker-compose.yml present for container deployment
 - **14 unit tests**: across `config.rs` (7), `format.rs` (5), `pi/tree.rs` (2) — no integration tests
 - **409 Conflict retry**: bot retries Telegram 409 errors up to 5× with 3s delay (handles competing instances)
+- **Status message**: one pinned message per chat key, created on the first turn and edited after that. Pinning needs `can_pin_messages` in supergroups; a failed pin only logs, the message is still edited.
+- **smol → tokio bridge**: tgbot/reqwest need a Tokio reactor. Wrapping `bot::run` in `block_on(Compat::new(..))` is not enough — every `smol::spawn`ed future that touches them must also be wrapped: `smol::spawn(Compat::new(async move { .. }))`. Otherwise a smol worker thread panics with `there is no reactor running` in hyper-util's DNS resolver. Same pattern as rsstg and diggabot.
 
 ---
 

@@ -1,6 +1,7 @@
 pub mod context;
 pub mod model;
 pub mod sessions;
+pub mod status;
 pub mod tree;
 
 use tgbot::api::Client;
@@ -24,6 +25,7 @@ pub enum Command {
     Model,
     Tree,
     Context,
+    Status,
 }
 
 impl Command {
@@ -40,6 +42,11 @@ impl Command {
             (Command::Model, "model", "Switch AI model"),
             (Command::Tree, "tree", "View conversation tree"),
             (Command::Context, "context", "Show context window usage"),
+            (
+                Command::Status,
+                "status",
+                "Post or refresh the pinned status message",
+            ),
         ]
     }
 
@@ -99,21 +106,27 @@ pub async fn dispatch(
         Command::Model => model::cmd_model(bot, msg, state).await?,
         Command::Tree => tree::cmd_tree(bot, msg, state).await?,
         Command::Context => context::cmd_context(bot, msg, state).await?,
+        Command::Status => status::cmd_status(bot, msg, state).await?,
     }
     Ok(())
 }
 
 /// Send the welcome / help message with current session info.
-async fn send_welcome(bot: &Client, msg: &Message, state: &HandlerState) -> crate::error::Result<()> {
+async fn send_welcome(
+    bot: &Client,
+    msg: &Message,
+    state: &HandlerState,
+) -> crate::error::Result<()> {
     let mut text = String::from(
         "👋 <b>Welcome to TelePi</b>\n\n\
-         Telegram bridge for the Pi coding agent.\n\n"
+         Telegram bridge for the Pi coding agent.\n\n",
     );
 
     // Show current session info if exists
-    let ctx = crate::bot::state::chat_key_to_context(
-        &crate::bot::state::chat_key(tg::chat_id(msg), tg::thread_id(msg))
-    );
+    let ctx = crate::bot::state::chat_key_to_context(&crate::bot::state::chat_key(
+        tg::chat_id(msg),
+        tg::thread_id(msg),
+    ));
     if let Ok(session) = state.sessions.get_or_create(&ctx).await {
         let info = session.info();
         text.push_str(&format!(
@@ -130,14 +143,14 @@ async fn send_welcome(bot: &Client, msg: &Message, state: &HandlerState) -> crat
          /model — Switch AI model\n\
          /tree — View conversation tree\n\
          /context — Show context window usage\n\
+         /status — Post or refresh the pinned status message\n\
          /retry — Re-send last prompt\n\
          /abort — Cancel running operation\n\
          /help — Show this message\n\n\
-         Send me a text message, voice note, or photo to interact with Pi."
+         Send me a text message, voice note, or photo to interact with Pi.",
     );
 
-    transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), text)
-        .await?;
+    transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), text).await?;
 
     Ok(())
 }
