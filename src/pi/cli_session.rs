@@ -60,6 +60,28 @@ enum JsonEvent {
     MessageEnd { message: JsonMessage },
     #[serde(rename = "message_update")]
     MessageUpdate { #[serde(rename = "assistantMessageEvent")] assistant_message_event: Option<AssistantMessageEvent> },
+    #[serde(rename = "tool_execution_start")]
+    ToolExecutionStart {
+        #[serde(rename = "toolCallId")]
+        tool_call_id: Option<String>,
+        #[serde(rename = "toolName")]
+        tool_name: Option<String>,
+    },
+    #[serde(rename = "tool_execution_update")]
+    ToolExecutionUpdate {
+        #[serde(rename = "toolCallId")]
+        tool_call_id: Option<String>,
+        #[serde(rename = "partialResult")]
+        partial_result: Option<serde_json::Value>,
+    },
+    #[serde(rename = "tool_execution_end")]
+    ToolExecutionEnd {
+        #[serde(rename = "toolCallId")]
+        tool_call_id: Option<String>,
+        result: Option<serde_json::Value>,
+        #[serde(rename = "isError")]
+        is_error: Option<bool>,
+    },
     /// Catch-all for unknown events.
     #[serde(other)]
     Unknown,
@@ -150,6 +172,25 @@ struct ToolCallInfo {
     tool_call_id: Option<String>,
 }
 
+/// Extract the text of a pi tool result or partial result.
+fn tool_result_text(value: &serde_json::Value) -> Option<String> {
+    if let Some(items) = value.get("content").and_then(|c| c.as_array()) {
+        let text: String = items
+            .iter()
+            .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
+    value
+        .get("structuredContent")
+        .and_then(|s| s.get("output"))
+        .and_then(|o| o.as_str())
+        .map(|s| s.to_string())
+}
+
 /// Information about an available AI model.
 #[derive(Debug, Clone)]
 pub struct ModelInfo {
@@ -208,14 +249,15 @@ impl CliSession {
                 p
             }
             _ => {
-                // Create a new session directory
+                // Create a new session directory; pi needs a session file path,
+                // not the directory that holds it.
                 let session_dir = dirs::data_dir()
                     .unwrap_or_else(|| PathBuf::from("/tmp"))
                     .join("telepi")
                     .join("sessions")
                     .join(&session_id);
                 tokio::fs::create_dir_all(&session_dir).await?;
-                session_dir
+                session_dir.join("session.jsonl")
             }
         };
 
@@ -374,6 +416,32 @@ impl CliSession {
                                     cost = usage.cost.as_ref().and_then(|c| c.total).unwrap_or(0.0);
                                 }
                             }
+                        }
+                        JsonEvent::ToolExecutionStart { tool_call_id, tool_name } => {
+                            tx.send(PiEvent::ToolStart {
+                                tool_name: tool_name.unwrap_or_else(|| "unknown".into()),
+                                tool_call_id: tool_call_id.unwrap_or_else(|| "unknown".into()),
+                            }).await.ok();
+                        }
+                        JsonEvent::ToolExecutionUpdate { tool_call_id, partial_result } => {
+                            if let Some(text) = partial_result.as_ref().and_then(tool_result_text) {
+                                tx.send(PiEvent::ToolOutput {
+                                    tool_call_id: tool_call_id.unwrap_or_else(|| "unknown".into()),
+                                    output: text,
+                                    is_error: false,
+                                }).await.ok();
+                            }
+                        }
+                        JsonEvent::ToolExecutionEnd { tool_call_id, result, is_error } => {
+                            let id = tool_call_id.unwrap_or_else(|| "unknown".into());
+                            if let Some(text) = result.as_ref().and_then(tool_result_text) {
+                                tx.send(PiEvent::ToolOutput {
+                                    tool_call_id: id.clone(),
+                                    output: text,
+                                    is_error: is_error.unwrap_or(false),
+                                }).await.ok();
+                            }
+                            tx.send(PiEvent::ToolEnd { tool_call_id: id }).await.ok();
                         }
                         JsonEvent::Session { .. }
                         | JsonEvent::AgentStart

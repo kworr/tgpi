@@ -1,5 +1,6 @@
 use teloxide::prelude::*;
 use crate::bot::handler::HandlerState;
+use crate::bot::transport;
 
 /// /context — Show context window usage
 pub async fn cmd_context(bot: Bot, msg: Message, state: HandlerState) -> ResponseResult<()> {
@@ -9,7 +10,7 @@ pub async fn cmd_context(bot: Bot, msg: Message, state: HandlerState) -> Respons
     let session = match state.sessions.get_or_create(&ctx).await {
         Ok(s) => s,
         Err(e) => {
-            bot.send_message(msg.chat.id, format!("❌ Session error: {e}")).await?;
+            transport::send_in_html(&bot, msg.chat.id, msg.thread_id, format!("❌ Session error: {e}")).await?;
             return Ok(());
         }
     };
@@ -24,8 +25,7 @@ pub async fn cmd_context(bot: Bot, msg: Message, state: HandlerState) -> Respons
         stats.session_id, stats.total_messages, stats.tokens_in, stats.tokens_out,
     );
 
-    bot.send_message(msg.chat.id, text)
-        .parse_mode(teloxide::types::ParseMode::Html)
+    transport::send_in_html(&bot, msg.chat.id, msg.thread_id, text)
         .await?;
 
     Ok(())

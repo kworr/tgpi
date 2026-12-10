@@ -1,5 +1,6 @@
 use teloxide::prelude::*;
 use crate::bot::handler::HandlerState;
+use crate::bot::transport;
 
 /// /new — Create a new Pi session for this chat
 pub async fn cmd_new(bot: Bot, msg: Message, state: HandlerState) -> ResponseResult<()> {
@@ -10,15 +11,13 @@ pub async fn cmd_new(bot: Bot, msg: Message, state: HandlerState) -> ResponseRes
     match state.sessions.get_or_create(&ctx).await {
         Ok(session) => {
             let info = session.info();
-            bot.send_message(
-                msg.chat.id,
+            transport::send_in_html(&bot, msg.chat.id, msg.thread_id,
                 format!("✅ New session created.\nWorkspace: <code>{}</code>", info.workspace.display()),
             )
-            .parse_mode(teloxide::types::ParseMode::Html)
             .await?;
         }
         Err(e) => {
-            bot.send_message(msg.chat.id, format!("❌ Failed to create session: {e}"))
+            transport::send_in_html(&bot, msg.chat.id, msg.thread_id, format!("❌ Failed to create session: {e}"))
                 .await?;
         }
     }
@@ -31,7 +30,7 @@ pub async fn cmd_sessions(bot: Bot, msg: Message, state: HandlerState) -> Respon
     let sessions = state.sessions.list().await;
 
     if sessions.is_empty() {
-        bot.send_message(msg.chat.id, "No active sessions.").await?;
+        transport::send_in(&bot, msg.chat.id, msg.thread_id, "No active sessions.").await?;
         return Ok(());
     }
 
@@ -45,8 +44,7 @@ pub async fn cmd_sessions(bot: Bot, msg: Message, state: HandlerState) -> Respon
         ));
     }
 
-    bot.send_message(msg.chat.id, text)
-        .parse_mode(teloxide::types::ParseMode::Html)
+    transport::send_in_html(&bot, msg.chat.id, msg.thread_id, text)
         .await?;
 
     Ok(())
@@ -60,7 +58,7 @@ pub async fn cmd_handback(bot: Bot, msg: Message, state: HandlerState) -> Respon
     let session = match state.sessions.get_or_create(&ctx).await {
         Ok(s) => s,
         Err(e) => {
-            bot.send_message(msg.chat.id, format!("❌ Session error: {e}")).await?;
+            transport::send_in_html(&bot, msg.chat.id, msg.thread_id, format!("❌ Session error: {e}")).await?;
             return Ok(());
         }
     };
@@ -74,8 +72,7 @@ pub async fn cmd_handback(bot: Bot, msg: Message, state: HandlerState) -> Respon
         info.session_path.display(),
     );
 
-    bot.send_message(msg.chat.id, text)
-        .parse_mode(teloxide::types::ParseMode::Html)
+    transport::send_in_html(&bot, msg.chat.id, msg.thread_id, text)
         .await?;
 
     Ok(())

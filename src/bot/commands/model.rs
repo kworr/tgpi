@@ -2,6 +2,7 @@ use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 
 use crate::bot::handler::HandlerState;
+use crate::bot::transport;
 use crate::pi::cli_session::CliSession;
 
 /// /model — Show or switch the AI model with inline keyboard picker
@@ -12,7 +13,7 @@ pub async fn cmd_model(bot: Bot, msg: Message, state: HandlerState) -> ResponseR
     let session = match state.sessions.get_or_create(&ctx).await {
         Ok(s) => s,
         Err(e) => {
-            bot.send_message(msg.chat.id, format!("❌ Session error: {e}"))
+            transport::send_in_html(&bot, msg.chat.id, msg.thread_id, format!("❌ Session error: {e}"))
                 .await?;
             return Ok(());
         }
@@ -51,9 +52,7 @@ pub async fn cmd_model(bot: Bot, msg: Message, state: HandlerState) -> ResponseR
 
             let keyboard = InlineKeyboardMarkup::new(keyboard_rows);
 
-            bot.send_message(msg.chat.id, text)
-                .parse_mode(teloxide::types::ParseMode::Html)
-                .reply_markup(keyboard)
+            transport::send_in_markup(&bot, msg.chat.id, msg.thread_id, text, keyboard)
                 .await?;
         }
         _ => {
@@ -68,8 +67,7 @@ pub async fn cmd_model(bot: Bot, msg: Message, state: HandlerState) -> ResponseR
                     .to_string(),
             };
 
-            bot.send_message(msg.chat.id, text)
-                .parse_mode(teloxide::types::ParseMode::Html)
+            transport::send_in_html(&bot, msg.chat.id, msg.thread_id, text)
                 .await?;
         }
     }
