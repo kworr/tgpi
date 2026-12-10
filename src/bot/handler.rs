@@ -52,7 +52,11 @@ impl HandlerState {
 }
 
 /// Teloxide endpoint: handle plain text messages (not commands).
-pub async fn text_handler(bot: &Client, msg: &Message, state: &HandlerState) -> crate::error::Result<()> {
+pub async fn text_handler(
+    bot: &Client,
+    msg: &Message,
+    state: &HandlerState,
+) -> crate::error::Result<()> {
     let Some(text) = tg::text(msg) else {
         return Ok(());
     };
@@ -62,33 +66,54 @@ pub async fn text_handler(bot: &Client, msg: &Message, state: &HandlerState) -> 
 
     if !state.config.is_allowed_user(user_id as u64) {
         warn!("rejected unauthorized user: user_id={}", user_id);
-        transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), "⛔ You are not authorized to use this bot.")
-            .await?;
+        transport::send_in(
+            bot,
+            tg::chat_id(msg),
+            tg::thread_id(msg),
+            "⛔ You are not authorized to use this bot.",
+        )
+        .await?;
         return Ok(());
     }
 
     let key = state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
 
     if state.chat_state.is_busy(&key).await {
-        transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), "⏳ Still processing the previous prompt. Use /abort to cancel.")
-            .await?;
+        transport::send_in(
+            bot,
+            tg::chat_id(msg),
+            tg::thread_id(msg),
+            "⏳ Still processing the previous prompt. Use /abort to cancel.",
+        )
+        .await?;
         return Ok(());
     }
 
     let prompt_text = text.to_string();
-    info!("received text prompt: chat_key={} prompt_len={}", key, prompt_text.len());
+    info!(
+        "received text prompt: chat_key={} prompt_len={}",
+        key,
+        prompt_text.len()
+    );
 
     state.chat_state.begin_processing(&key, &prompt_text).await;
-    transport::send_typing(bot, tg::chat_id(msg), tg::thread_id(msg)).await.ok();
+    transport::send_typing(bot, tg::chat_id(msg), tg::thread_id(msg))
+        .await
+        .ok();
 
     let result = process_prompt(bot, msg, state, &key, &prompt_text).await;
     state.chat_state.end_processing(&key).await;
 
     if let Err(e) = result {
         error!("failed to process prompt: error={}", e);
-        transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), format!("❌ {}", to_friendly_error(&e)))
-            .await
-            .ok();
+        transport::send_in(
+            bot,
+            tg::chat_id(msg),
+            tg::thread_id(msg),
+            format!("❌ {}", to_friendly_error(&e)),
+        )
+        .await
+        .ok();
     }
 
     Ok(())
@@ -115,7 +140,11 @@ async fn download_with_retry(client: &reqwest::Client, url: &str) -> crate::erro
 
         if attempt < MAX_RETRIES - 1 {
             let delay = BASE_DELAY * (attempt + 1);
-            warn!("download failed, retrying...: attempt={} delay={:?}", attempt + 1, delay);
+            warn!(
+                "download failed, retrying...: attempt={} delay={:?}",
+                attempt + 1,
+                delay
+            );
             smol::Timer::after(delay).await;
         }
     }
@@ -124,7 +153,11 @@ async fn download_with_retry(client: &reqwest::Client, url: &str) -> crate::erro
 }
 
 /// Teloxide endpoint: handle voice/audio messages.
-pub async fn voice_handler(bot: &Client, msg: &Message, state: &HandlerState) -> crate::error::Result<()> {
+pub async fn voice_handler(
+    bot: &Client,
+    msg: &Message,
+    state: &HandlerState,
+) -> crate::error::Result<()> {
     let Some(user_id) = tg::user_id(msg) else {
         return Ok(());
     };
@@ -135,22 +168,39 @@ pub async fn voice_handler(bot: &Client, msg: &Message, state: &HandlerState) ->
     let key = state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
 
     if state.chat_state.is_busy(&key).await {
-        transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), "⏳ Still processing. Use /abort to cancel.")
-            .await?;
+        transport::send_in(
+            bot,
+            tg::chat_id(msg),
+            tg::thread_id(msg),
+            "⏳ Still processing. Use /abort to cancel.",
+        )
+        .await?;
         return Ok(());
     }
 
     state.chat_state.begin_transcribing(&key).await;
 
-    let status_msg = transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), "🎙️ Downloading voice message...")
-        .await?;
+    let status_msg = transport::send_in(
+        bot,
+        tg::chat_id(msg),
+        tg::thread_id(msg),
+        "🎙️ Downloading voice message...",
+    )
+    .await?;
 
     // Download the voice/audio file
     let file_id = if let Some(id) = tg::voice_file_id(msg) {
         id.to_string()
     } else {
         state.chat_state.end_transcribing(&key).await;
-        transport::edit_text(bot, tg::chat_id(msg), status_msg.id, "❌ No voice data found.").await.ok();
+        transport::edit_text(
+            bot,
+            tg::chat_id(msg),
+            status_msg.id,
+            "❌ No voice data found.",
+        )
+        .await
+        .ok();
         return Ok(());
     };
 
@@ -162,61 +212,102 @@ pub async fn voice_handler(bot: &Client, msg: &Message, state: &HandlerState) ->
     let Some(path) = tg_file.file_path else {
         return Ok(());
     };
-    let url = format!("https://api.telegram.org/file/bot{}/{}", state.config.telegram_bot_token, path);
+    let url = format!(
+        "https://api.telegram.org/file/bot{}/{}",
+        state.config.telegram_bot_token, path
+    );
 
     let resp = match download_with_retry(&state.http, &url).await {
         Ok(b) => b,
         Err(e) => {
             state.chat_state.end_transcribing(&key).await;
-            transport::edit_text(bot, tg::chat_id(msg), status_msg.id, &format!("❌ Download failed: {e}")).await.ok();
+            transport::edit_text(
+                bot,
+                tg::chat_id(msg),
+                status_msg.id,
+                &format!("❌ Download failed: {e}"),
+            )
+            .await
+            .ok();
             return Ok(());
         }
     };
     if let Err(e) = smol::fs::write(&ogg_path, &resp).await {
         state.chat_state.end_transcribing(&key).await;
-        transport::edit_text(bot, tg::chat_id(msg), status_msg.id, &format!("❌ File write failed: {e}")).await.ok();
+        transport::edit_text(
+            bot,
+            tg::chat_id(msg),
+            status_msg.id,
+            &format!("❌ File write failed: {e}"),
+        )
+        .await
+        .ok();
         return Ok(());
     }
 
     info!("voice file downloaded: path={}", ogg_path.display());
 
     // Transcribe
-    transport::edit_text(bot, tg::chat_id(msg), status_msg.id, "🎙️ Transcribing...").await.ok();
+    transport::edit_text(bot, tg::chat_id(msg), status_msg.id, "🎙️ Transcribing...")
+        .await
+        .ok();
 
     match crate::voice::transcribe(&ogg_path).await {
         Ok(transcript) => {
             info!("transcription complete: len={}", transcript.text.len());
             let preview = if transcript.text.chars().count() > 100 {
-                format!("{}...", transcript.text.chars().take(100).collect::<String>())
+                format!(
+                    "{}...",
+                    transcript.text.chars().take(100).collect::<String>()
+                )
             } else {
                 transcript.text.clone()
             };
             transport::edit_text(
-                bot, tg::chat_id(msg), status_msg.id,
-                &format!("🎙️ <b>Transcribed:</b>\n{}", escape_html(&preview))
-            ).await.ok();
+                bot,
+                tg::chat_id(msg),
+                status_msg.id,
+                &format!("🎙️ <b>Transcribed:</b>\n{}", escape_html(&preview)),
+            )
+            .await
+            .ok();
 
             // Now process the transcript as a prompt
             state.chat_state.end_transcribing(&key).await;
-            state.chat_state.begin_processing(&key, &transcript.text).await;
-            transport::send_typing(bot, tg::chat_id(msg), tg::thread_id(msg)).await.ok();
+            state
+                .chat_state
+                .begin_processing(&key, &transcript.text)
+                .await;
+            transport::send_typing(bot, tg::chat_id(msg), tg::thread_id(msg))
+                .await
+                .ok();
 
             let result = process_prompt(bot, msg, state, &key, &transcript.text).await;
             state.chat_state.end_processing(&key).await;
 
             if let Err(e) = result {
                 error!("failed to process voice prompt: error={}", e);
-                transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), format!("❌ {}", to_friendly_error(&e)))
-                    .await.ok();
+                transport::send_in(
+                    bot,
+                    tg::chat_id(msg),
+                    tg::thread_id(msg),
+                    format!("❌ {}", to_friendly_error(&e)),
+                )
+                .await
+                .ok();
             }
         }
         Err(e) => {
             error!("transcription failed: error={}", e);
             state.chat_state.end_transcribing(&key).await;
             transport::edit_text(
-                bot, tg::chat_id(msg), status_msg.id,
-                &format!("❌ Transcription failed: {e}")
-            ).await.ok();
+                bot,
+                tg::chat_id(msg),
+                status_msg.id,
+                &format!("❌ Transcription failed: {e}"),
+            )
+            .await
+            .ok();
         }
     }
 
@@ -227,7 +318,11 @@ pub async fn voice_handler(bot: &Client, msg: &Message, state: &HandlerState) ->
 }
 
 /// Teloxide endpoint: handle photo/document messages.
-pub async fn photo_handler(bot: &Client, msg: &Message, state: &HandlerState) -> crate::error::Result<()> {
+pub async fn photo_handler(
+    bot: &Client,
+    msg: &Message,
+    state: &HandlerState,
+) -> crate::error::Result<()> {
     let Some(user_id) = tg::user_id(msg) else {
         return Ok(());
     };
@@ -238,21 +333,40 @@ pub async fn photo_handler(bot: &Client, msg: &Message, state: &HandlerState) ->
     let key = state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
 
     if state.chat_state.is_busy(&key).await {
-        transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), "⏳ Still processing. Use /abort to cancel.")
-            .await?;
+        transport::send_in(
+            bot,
+            tg::chat_id(msg),
+            tg::thread_id(msg),
+            "⏳ Still processing. Use /abort to cancel.",
+        )
+        .await?;
         return Ok(());
     }
 
     // Get the caption as prompt text, or use a default
-    let caption = tg::caption(msg).unwrap_or("What's in this image?").to_string();
+    let caption = tg::caption(msg)
+        .unwrap_or("What's in this image?")
+        .to_string();
 
     // Download the image (largest photo size, or the document)
     let Some(file_id) = tg::image_file_id(msg).map(str::to_string) else {
-        transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), "❌ No image found.").await?;
+        transport::send_in(
+            bot,
+            tg::chat_id(msg),
+            tg::thread_id(msg),
+            "❌ No image found.",
+        )
+        .await?;
         return Ok(());
     };
 
-    let status_msg = transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), "📸 Downloading image...").await?;
+    let status_msg = transport::send_in(
+        bot,
+        tg::chat_id(msg),
+        tg::thread_id(msg),
+        "📸 Downloading image...",
+    )
+    .await?;
 
     // Download from Telegram
     let temp_dir = std::env::temp_dir().join("telepi");
@@ -262,27 +376,53 @@ pub async fn photo_handler(bot: &Client, msg: &Message, state: &HandlerState) ->
     let Some(path) = tg_file.file_path else {
         return Ok(());
     };
-    let url = format!("https://api.telegram.org/file/bot{}/{}", state.config.telegram_bot_token, path);
+    let url = format!(
+        "https://api.telegram.org/file/bot{}/{}",
+        state.config.telegram_bot_token, path
+    );
 
     let resp = match download_with_retry(&state.http, &url).await {
         Ok(b) => b,
         Err(e) => {
             state.chat_state.end_processing(&key).await;
-            transport::edit_text(bot, tg::chat_id(msg), status_msg.id, &format!("❌ Download failed: {e}")).await.ok();
+            transport::edit_text(
+                bot,
+                tg::chat_id(msg),
+                status_msg.id,
+                &format!("❌ Download failed: {e}"),
+            )
+            .await
+            .ok();
             return Ok(());
         }
     };
     if let Err(e) = smol::fs::write(&img_path, &resp).await {
         state.chat_state.end_processing(&key).await;
-        transport::edit_text(bot, tg::chat_id(msg), status_msg.id, &format!("❌ File write failed: {e}")).await.ok();
+        transport::edit_text(
+            bot,
+            tg::chat_id(msg),
+            status_msg.id,
+            &format!("❌ File write failed: {e}"),
+        )
+        .await
+        .ok();
         return Ok(());
     };
 
     info!("photo file downloaded: path={}", img_path.display());
 
     state.chat_state.begin_processing(&key, &caption).await;
-    transport::edit_text(bot, tg::chat_id(msg), status_msg.id, "📸 Processing image...").await.ok();
-    transport::send_typing(bot, tg::chat_id(msg), tg::thread_id(msg)).await.ok();
+    transport::edit_text(
+        bot,
+        tg::chat_id(msg),
+        status_msg.id,
+        "📸 Processing image...",
+    )
+    .await
+    .ok();
+    transport::send_typing(bot, tg::chat_id(msg), tg::thread_id(msg))
+        .await
+        .ok();
 
     // Process with image
     let ctx = state::chat_key_to_context(&key);
@@ -312,8 +452,14 @@ pub async fn photo_handler(bot: &Client, msg: &Message, state: &HandlerState) ->
         }
         Err(e) => {
             error!("failed to process image prompt: error={}", e);
-            transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), format!("❌ {}", to_friendly_error(&e)))
-                .await.ok();
+            transport::send_in(
+                bot,
+                tg::chat_id(msg),
+                tg::thread_id(msg),
+                format!("❌ {}", to_friendly_error(&e)),
+            )
+            .await
+            .ok();
         }
     }
 
@@ -368,13 +514,13 @@ async fn process_prompt(
                     // Debounced editing: only edit if enough time has passed
                     let now = std::time::Instant::now();
                     if now.duration_since(last_edit_time).as_millis() >= debounce_ms {
-                        let display = format!(
-                            "<b>Pi:</b> 🔄\n{}",
-                            markdown_to_telegram_html(&accumulated)
-                        );
+                        let display =
+                            format!("<b>Pi:</b> 🔄\n{}", markdown_to_telegram_html(&accumulated));
                         // Only edit if text actually changed
                         if display != last_edit_text {
-                            log_edit(transport::edit_text(&bot_clone, chat_id, msg_id, &display).await);
+                            log_edit(
+                                transport::edit_text(&bot_clone, chat_id, msg_id, &display).await,
+                            );
                             last_edit_text = display;
                             last_edit_time = now;
                         }
@@ -403,10 +549,8 @@ async fn process_prompt(
                     tool_output_lines.clear();
 
                     // Restore to accumulated text
-                    let display = format!(
-                        "<b>Pi:</b> 🔄\n{}",
-                        markdown_to_telegram_html(&accumulated)
-                    );
+                    let display =
+                        format!("<b>Pi:</b> 🔄\n{}", markdown_to_telegram_html(&accumulated));
                     log_edit(transport::edit_text(&bot_clone, chat_id, msg_id, &display).await);
                     last_edit_text = display;
                     last_edit_time = std::time::Instant::now();
@@ -414,17 +558,27 @@ async fn process_prompt(
                 PiEvent::ToolOutput { output, .. } => {
                     tool_output_lines.push(output);
                 }
-                PiEvent::Usage { tokens_in, tokens_out, cost, .. } => {
+                PiEvent::Usage {
+                    tokens_in,
+                    tokens_out,
+                    cost,
+                    ..
+                } => {
                     // Could store this for /context command
                     let _ = (tokens_in, tokens_out, cost);
                 }
                 PiEvent::TurnEnd { text } => {
                     // Final edit with complete text
                     let formatted = format!("<b>Pi:</b>\n{}", markdown_to_telegram_html(&text));
-                    if let Err(e) = transport::edit_text(&bot_clone, chat_id, msg_id, &formatted).await {
+                    if let Err(e) =
+                        transport::edit_text(&bot_clone, chat_id, msg_id, &formatted).await
+                    {
                         // This edit is the only copy of the answer: send it as a new
                         // message rather than leave the chat on a partial stream.
-                        warn!("final edit failed, sending the answer as a new message: error={}", e);
+                        warn!(
+                            "final edit failed, sending the answer as a new message: error={}",
+                            e
+                        );
                         transport::send_text(&bot_clone, chat_id, thread_id, None, &formatted)
                             .await
                             .ok();
@@ -489,11 +643,21 @@ pub async fn abort_handler(bot: &Client, msg: &Message, state: &HandlerState) ->
 }
 
 /// Teloxide endpoint: handle /retry command.
-pub async fn retry_handler(bot: &Client, msg: &Message, state: &HandlerState) -> crate::error::Result<()> {
+pub async fn retry_handler(
+    bot: &Client,
+    msg: &Message,
+    state: &HandlerState,
+) -> crate::error::Result<()> {
     let key = state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
 
     let Some(last) = state.chat_state.last_prompt(&key).await else {
-        transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), "No previous prompt to retry.").await?;
+        transport::send_in(
+            bot,
+            tg::chat_id(msg),
+            tg::thread_id(msg),
+            "No previous prompt to retry.",
+        )
+        .await?;
         return Ok(());
     };
 
@@ -505,9 +669,14 @@ pub async fn retry_handler(bot: &Client, msg: &Message, state: &HandlerState) ->
 
     if let Err(e) = result {
         error!("retry failed: error={}", e);
-        transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), format!("❌ {}", to_friendly_error(&e)))
-            .await
-            .ok();
+        transport::send_in(
+            bot,
+            tg::chat_id(msg),
+            tg::thread_id(msg),
+            format!("❌ {}", to_friendly_error(&e)),
+        )
+        .await
+        .ok();
     }
 
     Ok(())

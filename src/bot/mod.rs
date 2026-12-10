@@ -55,7 +55,9 @@ impl BotHandler {
             Some(cmd) => commands::dispatch(&self.tg, msg, cmd, &self.state).await,
             None if tg::is_voice(msg) => handler::voice_handler(&self.tg, msg, &self.state).await,
             None if tg::is_image(msg) => handler::photo_handler(&self.tg, msg, &self.state).await,
-            None if tg::text(msg).is_some() => handler::text_handler(&self.tg, msg, &self.state).await,
+            None if tg::text(msg).is_some() => {
+                handler::text_handler(&self.tg, msg, &self.state).await
+            }
             None => Ok(()),
         };
 
@@ -79,13 +81,16 @@ pub async fn run(config: TelePiConfig) -> crate::error::Result<()> {
         .timeout(std::time::Duration::from_secs(120));
     if let Some(ref proxy) = config.proxy {
         match reqwest::Proxy::all(proxy) {
-            Ok(p) => { http_builder = http_builder.proxy(p); }
+            Ok(p) => {
+                http_builder = http_builder.proxy(p);
+            }
             Err(e) => {
                 warn!("invalid proxy, ignoring: proxy={} error={}", proxy, e);
             }
         }
     }
-    let http_client = http_builder.build()
+    let http_client = http_builder
+        .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
     let tg = tgbot::api::Client::new(config.telegram_bot_token.clone())
@@ -134,7 +139,9 @@ pub async fn run(config: TelePiConfig) -> crate::error::Result<()> {
     };
 
     // Start prompt inbox polling if configured
-    if let Some(task) = prompt_inbox::start_prompt_inbox_polling(config.clone(), bot_handler.state.clone()) {
+    if let Some(task) =
+        prompt_inbox::start_prompt_inbox_polling(config.clone(), bot_handler.state.clone())
+    {
         task.detach();
     }
 
@@ -150,7 +157,11 @@ pub async fn run(config: TelePiConfig) -> crate::error::Result<()> {
             break;
         }
 
-        info!("polling stopped, retrying after delay: attempt={} delay_secs={}", attempt, POLL_RETRY_DELAY.as_secs());
+        info!(
+            "polling stopped, retrying after delay: attempt={} delay_secs={}",
+            attempt,
+            POLL_RETRY_DELAY.as_secs()
+        );
         smol::Timer::after(POLL_RETRY_DELAY).await;
     }
 
@@ -178,7 +189,10 @@ mod tests {
 
     #[test]
     fn test_commands_parse() {
-        assert_eq!(commands::Command::parse("/model"), Some(commands::Command::Model));
+        assert_eq!(
+            commands::Command::parse("/model"),
+            Some(commands::Command::Model)
+        );
         assert_eq!(
             commands::Command::parse("/model@mauliebot gpt"),
             Some(commands::Command::Model)

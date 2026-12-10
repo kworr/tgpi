@@ -77,7 +77,10 @@ async fn poll_inbox_once(inbox_dir: &PathBuf, state: &HandlerState) -> crate::er
 
     info!("processing inbox prompt: file={}", path.display());
 
-    state.chat_state.begin_processing(&default_key, &content).await;
+    state
+        .chat_state
+        .begin_processing(&default_key, &content)
+        .await;
 
     let ctx = state::chat_key_to_context(&default_key);
     let session = match state.sessions.get_or_create(&ctx).await {

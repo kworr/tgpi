@@ -11,15 +11,24 @@ use crate::bot::transport;
 use crate::pi::cli_session::CliSession;
 
 /// /model — Show or switch the AI model with inline keyboard picker
-pub async fn cmd_model(bot: &Client, msg: &Message, state: &HandlerState) -> crate::error::Result<()> {
+pub async fn cmd_model(
+    bot: &Client,
+    msg: &Message,
+    state: &HandlerState,
+) -> crate::error::Result<()> {
     let key = crate::bot::state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
     let ctx = crate::bot::state::chat_key_to_context(&key);
 
     let session = match state.sessions.get_or_create(&ctx).await {
         Ok(s) => s,
         Err(e) => {
-            transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), format!("❌ Session error: {e}"))
-                .await?;
+            transport::send_in_html(
+                bot,
+                tg::chat_id(msg),
+                tg::thread_id(msg),
+                format!("❌ Session error: {e}"),
+            )
+            .await?;
             return Ok(());
         }
     };
@@ -39,9 +48,15 @@ pub async fn cmd_model(bot: &Client, msg: &Message, state: &HandlerState) -> cra
 
             for (i, model) in models.iter().take(20).enumerate() {
                 let label = if format!("{}/{}", model.provider, model.model) == current_model {
-                    format!("✅ {}/{} ({})", model.provider, model.model, model.context_window)
+                    format!(
+                        "✅ {}/{} ({})",
+                        model.provider, model.model, model.context_window
+                    )
                 } else {
-                    format!("{}/{} ({})", model.provider, model.model, model.context_window)
+                    format!(
+                        "{}/{} ({})",
+                        model.provider, model.model, model.context_window
+                    )
                 };
 
                 keyboard_rows.push(vec![InlineKeyboardButton::for_callback_data(
@@ -51,7 +66,9 @@ pub async fn cmd_model(bot: &Client, msg: &Message, state: &HandlerState) -> cra
             }
 
             // Store models in state for callback handling
-            state.set_model_list(tg::chat_id(msg), tg::thread_id(msg), models).await;
+            state
+                .set_model_list(tg::chat_id(msg), tg::thread_id(msg), models)
+                .await;
 
             let keyboard = InlineKeyboardMarkup::from(keyboard_rows);
 
@@ -70,8 +87,7 @@ pub async fn cmd_model(bot: &Client, msg: &Message, state: &HandlerState) -> cra
                     .to_string(),
             };
 
-            transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), text)
-                .await?;
+            transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), text).await?;
         }
     }
 

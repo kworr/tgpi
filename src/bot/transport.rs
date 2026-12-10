@@ -20,7 +20,6 @@ pub type MessageId = Integer;
 /// Forum topic identifier.
 pub type ThreadId = Integer;
 
-
 fn is_not_modified(err: &ExecuteError) -> bool {
     err.to_string().contains("message is not modified")
 }
@@ -34,138 +33,145 @@ pub fn client(token: &str) -> Result<Client, tgbot::api::ClientError> {
     Client::new(token)
 }
 
-    /// Send one message into the chat, landing in the forum topic when one is set.
+/// Send one message into the chat, landing in the forum topic when one is set.
 pub async fn send_in(
     bot: &Client,
-        chat: ChatId,
-        thread: Option<ThreadId>,
-        text: impl Into<String>,
-    ) -> Result<Message, ExecuteError> {
-        send_input(bot, chat, thread, InputText::from(text.into())).await
-    }
+    chat: ChatId,
+    thread: Option<ThreadId>,
+    text: impl Into<String>,
+) -> Result<Message, ExecuteError> {
+    send_input(bot, chat, thread, InputText::from(text.into())).await
+}
 
-    /// Send one HTML message into the chat.
+/// Send one HTML message into the chat.
 pub async fn send_in_html(
     bot: &Client,
-        chat: ChatId,
-        thread: Option<ThreadId>,
-        text: impl Into<String>,
-    ) -> Result<Message, ExecuteError> {
-        let text = InputText::from(text.into()).with_format(ParseMode::Html);
-        send_input(bot, chat, thread, text).await
-    }
+    chat: ChatId,
+    thread: Option<ThreadId>,
+    text: impl Into<String>,
+) -> Result<Message, ExecuteError> {
+    let text = InputText::from(text.into()).with_format(ParseMode::Html);
+    send_input(bot, chat, thread, text).await
+}
 
-    /// Send one HTML message with an inline keyboard.
+/// Send one HTML message with an inline keyboard.
 pub async fn send_in_markup(
     bot: &Client,
-        chat: ChatId,
-        thread: Option<ThreadId>,
-        text: impl Into<String>,
-        markup: InlineKeyboardMarkup,
-    ) -> Result<Message, ExecuteError> {
-        let text = InputText::from(text.into()).with_format(ParseMode::Html);
-        let mut request =
-            SendMessage::new(ChatPeerId::from(chat), text).with_reply_markup(markup);
-        if let Some(thread) = thread {
-            request = request.with_message_thread_id(thread);
-        }
-        bot.execute(request).await
+    chat: ChatId,
+    thread: Option<ThreadId>,
+    text: impl Into<String>,
+    markup: InlineKeyboardMarkup,
+) -> Result<Message, ExecuteError> {
+    let text = InputText::from(text.into()).with_format(ParseMode::Html);
+    let mut request = SendMessage::new(ChatPeerId::from(chat), text).with_reply_markup(markup);
+    if let Some(thread) = thread {
+        request = request.with_message_thread_id(thread);
     }
+    bot.execute(request).await
+}
 
 async fn send_input(
     bot: &Client,
-        chat: ChatId,
-        thread: Option<ThreadId>,
-        text: InputText,
-    ) -> Result<Message, ExecuteError> {
-        let mut request = SendMessage::new(ChatPeerId::from(chat), text);
-        if let Some(thread) = thread {
-            request = request.with_message_thread_id(thread);
-        }
-        bot.execute(request).await
+    chat: ChatId,
+    thread: Option<ThreadId>,
+    text: InputText,
+) -> Result<Message, ExecuteError> {
+    let mut request = SendMessage::new(ChatPeerId::from(chat), text);
+    if let Some(thread) = thread {
+        request = request.with_message_thread_id(thread);
     }
+    bot.execute(request).await
+}
 
-    /// Send a reply to a message, splitting it so each part fits Telegram's limit.
+/// Send a reply to a message, splitting it so each part fits Telegram's limit.
 pub async fn send_text(
     bot: &Client,
-        chat: ChatId,
-        thread: Option<ThreadId>,
-        reply_to: Option<MessageId>,
-        text: &str,
-    ) -> Result<Message, ExecuteError> {
-        let chunks = split_text(text, TELEGRAM_MESSAGE_LIMIT);
-        let mut last = None;
+    chat: ChatId,
+    thread: Option<ThreadId>,
+    reply_to: Option<MessageId>,
+    text: &str,
+) -> Result<Message, ExecuteError> {
+    let chunks = split_text(text, TELEGRAM_MESSAGE_LIMIT);
+    let mut last = None;
 
-        for (i, chunk) in chunks.iter().enumerate() {
-            let input = InputText::from(chunk.clone()).with_format(ParseMode::Html);
-            let mut request = SendMessage::new(ChatPeerId::from(chat), input);
-            if let Some(thread) = thread {
-                request = request.with_message_thread_id(thread);
-            }
-            if i == 0 {
-                if let Some(msg_id) = reply_to {
-                    request =
-                        request.with_reply_parameters(ReplyParameters::default().with_message_id(msg_id));
-                }
-            }
-            last = Some(bot.execute(request).await?);
-        }
-
-        Ok(last.expect("at least one chunk"))
-    }
-
-    /// Edit an existing message's text.
-    ///
-    /// tgbot's client retries rate limits itself. A rejected HTML payload is
-    /// resent as plain text, and "message is not modified" means the chat already
-    /// shows the wanted text, so neither may fail the turn.
-pub async fn edit_text(
-    bot: &Client,
-        chat: ChatId,
-        message_id: MessageId,
-        text: &str,
-    ) -> Result<(), ExecuteError> {
-        let chunks = split_text(text, TELEGRAM_MESSAGE_LIMIT);
-        let Some(first) = chunks.first() else {
-            return Ok(());
-        };
-
-        let html = InputText::from(first.clone()).with_format(ParseMode::Html);
-        match bot
-            .execute(EditMessageText::for_chat_message(ChatPeerId::from(chat), message_id, html))
-            .await
-        {
-            Ok(_) => Ok(()),
-            Err(e) if is_not_modified(&e) => Ok(()),
-            Err(e) if is_parse_error(&e) => {
-                warn!("HTML rejected, retrying edit as plain text: error={}", e);
-                let plain = crate::format::strip_html_tags(first);
-                match bot
-                    .execute(EditMessageText::for_chat_message(ChatPeerId::from(chat), message_id, plain))
-                    .await
-                {
-                    Ok(_) => Ok(()),
-                    Err(e) if is_not_modified(&e) => Ok(()),
-                    Err(e) => Err(e),
-                }
-            }
-            Err(e) => Err(e),
-        }
-    }
-
-    /// Send a "typing" chat action.
-pub async fn send_typing(
-    bot: &Client,
-        chat: ChatId,
-        thread: Option<ThreadId>,
-    ) -> Result<(), ExecuteError> {
-        let mut request = SendChatAction::new(ChatPeerId::from(chat), ChatAction::Typing);
+    for (i, chunk) in chunks.iter().enumerate() {
+        let input = InputText::from(chunk.clone()).with_format(ParseMode::Html);
+        let mut request = SendMessage::new(ChatPeerId::from(chat), input);
         if let Some(thread) = thread {
             request = request.with_message_thread_id(thread);
         }
-        bot.execute(request).await?;
-        Ok(())
+        if i == 0 {
+            if let Some(msg_id) = reply_to {
+                request = request
+                    .with_reply_parameters(ReplyParameters::default().with_message_id(msg_id));
+            }
+        }
+        last = Some(bot.execute(request).await?);
     }
+
+    Ok(last.expect("at least one chunk"))
+}
+
+/// Edit an existing message's text.
+///
+/// tgbot's client retries rate limits itself. A rejected HTML payload is
+/// resent as plain text, and "message is not modified" means the chat already
+/// shows the wanted text, so neither may fail the turn.
+pub async fn edit_text(
+    bot: &Client,
+    chat: ChatId,
+    message_id: MessageId,
+    text: &str,
+) -> Result<(), ExecuteError> {
+    let chunks = split_text(text, TELEGRAM_MESSAGE_LIMIT);
+    let Some(first) = chunks.first() else {
+        return Ok(());
+    };
+
+    let html = InputText::from(first.clone()).with_format(ParseMode::Html);
+    match bot
+        .execute(EditMessageText::for_chat_message(
+            ChatPeerId::from(chat),
+            message_id,
+            html,
+        ))
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(e) if is_not_modified(&e) => Ok(()),
+        Err(e) if is_parse_error(&e) => {
+            warn!("HTML rejected, retrying edit as plain text: error={}", e);
+            let plain = crate::format::strip_html_tags(first);
+            match bot
+                .execute(EditMessageText::for_chat_message(
+                    ChatPeerId::from(chat),
+                    message_id,
+                    plain,
+                ))
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(e) if is_not_modified(&e) => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Send a "typing" chat action.
+pub async fn send_typing(
+    bot: &Client,
+    chat: ChatId,
+    thread: Option<ThreadId>,
+) -> Result<(), ExecuteError> {
+    let mut request = SendChatAction::new(ChatPeerId::from(chat), ChatAction::Typing);
+    if let Some(thread) = thread {
+        request = request.with_message_thread_id(thread);
+    }
+    bot.execute(request).await?;
+    Ok(())
+}
 
 /// Split text into chunks that fit within Telegram's message limit.
 fn split_text(text: &str, limit: usize) -> Vec<String> {
