@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// systemd service name for TelePi.
 pub const SERVICE_NAME: &str = "telepi";
@@ -7,7 +7,7 @@ pub const SERVICE_NAME: &str = "telepi";
 pub fn build_unit(
     telepi_bin: &str,
     config_path: &str,
-    log_dir: &PathBuf,
+    log_dir: &Path,
 ) -> String {
     let out_log = log_dir.join("telepi.out.log").display().to_string();
     let err_log = log_dir.join("telepi.err.log").display().to_string();
@@ -42,7 +42,7 @@ pub fn installed_unit_path() -> PathBuf {
 }
 
 /// Install the systemd user service: write unit file, enable and start it.
-pub fn install(telepi_bin: &str, config_path: &str, log_dir: &PathBuf) -> Result<(), String> {
+pub fn install(telepi_bin: &str, config_path: &str, log_dir: &Path) -> Result<(), String> {
     let unit_content = build_unit(telepi_bin, config_path, log_dir);
     let unit_path = installed_unit_path();
 

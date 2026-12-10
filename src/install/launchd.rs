@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// launchd label for TelePi.
 pub const LABEL: &str = "com.telepi";
@@ -7,7 +7,7 @@ pub const LABEL: &str = "com.telepi";
 pub fn build_plist(
     telepi_bin: &str,
     config_path: &str,
-    log_dir: &PathBuf,
+    log_dir: &Path,
 ) -> String {
     let out_log = log_dir.join("telepi.out.log").display().to_string();
     let err_log = log_dir.join("telepi.err.log").display().to_string();
@@ -64,7 +64,7 @@ pub fn installed_plist_path() -> PathBuf {
 }
 
 /// Install the launchd agent: write plist and load it.
-pub fn install(telepi_bin: &str, config_path: &str, log_dir: &PathBuf) -> Result<(), String> {
+pub fn install(telepi_bin: &str, config_path: &str, log_dir: &Path) -> Result<(), String> {
     let plist_content = build_plist(telepi_bin, config_path, log_dir);
     let plist_path = installed_plist_path();
 

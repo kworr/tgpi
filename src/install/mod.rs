@@ -5,7 +5,7 @@ pub mod systemd;
 use crate::install::platform::{ExtensionStatus, Platform, ServiceStatus, TelePiStatus};
 
 /// Install and start the gateway service for the current platform.
-pub fn gateway_install(telepi_bin: &str, config_path: &str, log_dir: &std::path::PathBuf) -> Result<(), String> {
+pub fn gateway_install(telepi_bin: &str, config_path: &str, log_dir: &std::path::Path) -> Result<(), String> {
     let platform = platform::detect_platform()
         .ok_or("unsupported platform — only macOS and Linux are supported")?;
 
