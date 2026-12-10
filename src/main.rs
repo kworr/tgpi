@@ -4,6 +4,7 @@ use stacked_errors::StackableErr;
 
 use telepi::cli::{Cli, Commands, GatewayCommand};
 use telepi::config;
+use telepi::version;
 
 /// Kill any existing telepi processes to ensure a clean start.
 fn kill_existing_processes() {
@@ -52,6 +53,12 @@ fn main() -> stacked_errors::Result<()> {
                     .parse_filters(&cfg.log_level)
                     .init();
 
+                info!(
+                    "starting telepi {} commit={} dirty={}",
+                    version::VERSION,
+                    version::COMMIT,
+                    version::DIRTY
+                );
                 info!("loading configuration...: proxy={:?} log_level={}", cfg.proxy, cfg.log_level);
                 info!("configuration loaded: workspace={} allowed_users={}", cfg.workspace.display(), cfg.telegram_allowed_user_ids.len());
                 telepi::bot::run(cfg).await

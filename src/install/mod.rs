@@ -62,7 +62,7 @@ pub fn gateway_is_running() -> bool {
 
 /// Get the current TelePi installation status.
 pub async fn get_status() -> TelePiStatus {
-    let version = env!("CARGO_PKG_VERSION").to_string();
+    let version = crate::version::VERSION.to_string();
     let config_path = crate::paths::default_config_path();
     let config_path = if config_path.exists() {
         Some(config_path)

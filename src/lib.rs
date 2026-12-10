@@ -8,4 +8,5 @@ pub mod paths;
 pub mod pi;
 pub mod status;
 pub mod store;
+pub mod version;
 pub mod voice;

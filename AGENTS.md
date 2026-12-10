@@ -119,6 +119,7 @@ cp .env.example .env  # Or use .env as fallback
 - **Unimplemented features**: voice Parakeet/Sherpa-ONNX backends are stubs, stats returns zeros, set_model is no-op
 - **Docker**: Dockerfile and docker-compose.yml present for container deployment
 - **14 unit tests**: across `config.rs` (7), `format.rs` (5), `pi/tree.rs` (2) — no integration tests
+- **Version stamping**: `build.rs` sets `TELEPI_VERSION` = `<cargo version>+<short sha>[-dirty]`; `src/version.rs` re-exports it. The startup log line carries `commit=` and `dirty=`. Without `.git` (source tarball, Docker) the version falls back to the plain package version. A debug build therefore reports `-dirty` until the tree is committed; `-dirty` also flips on untracked files.
 - **409 Conflict retry**: bot retries Telegram 409 errors up to 5× with 3s delay (handles competing instances)
 - **Status message**: one pinned message per chat key, created on the first turn and edited after that. Pinning needs `can_pin_messages` in supergroups; a failed pin only logs, the message is still edited.
 - **smol → tokio bridge**: tgbot/reqwest need a Tokio reactor. Wrapping `bot::run` in `block_on(Compat::new(..))` is not enough — every `smol::spawn`ed future that touches them must also be wrapped: `smol::spawn(Compat::new(async move { .. }))`. Otherwise a smol worker thread panics with `there is no reactor running` in hyper-util's DNS resolver. Same pattern as rsstg and diggabot.
