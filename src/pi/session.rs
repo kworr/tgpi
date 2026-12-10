@@ -78,6 +78,9 @@ pub enum PiEvent {
 ///
 /// Implementations can use the Pi CLI as a subprocess, or in the future,
 /// implement the Pi agent protocol directly.
+// async-trait pushes a bare `#[must_use]` onto every async method it expands,
+// which trips double_must_use on the boxed futures it returns.
+#[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
 pub trait PiSession: Send + Sync {
     /// Get session metadata.
