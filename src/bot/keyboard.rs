@@ -1,4 +1,4 @@
-use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
+use tgbot::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 
 /// Page size for paginated inline keyboards.
 pub const KEYBOARD_PAGE_SIZE: usize = 6;
@@ -31,11 +31,9 @@ pub fn paginate_keyboard(
     let mut rows: Vec<Vec<InlineKeyboardButton>> = filtered[start..end]
         .iter()
         .map(|item| {
-            vec![InlineKeyboardButton::new(
+            vec![InlineKeyboardButton::for_callback_data(
                 &item.label,
-                teloxide::types::InlineKeyboardButtonKind::CallbackData(
-                    item.callback_data.clone(),
-                ),
+                &item.callback_data,
             )]
         })
         .collect();
@@ -44,27 +42,17 @@ pub fn paginate_keyboard(
     if total_pages > 1 {
         let mut nav_row = Vec::new();
         if page > 0 {
-            nav_row.push(InlineKeyboardButton::new(
-                "◀️ Prev",
-                teloxide::types::InlineKeyboardButtonKind::CallbackData(
-                    "noop_page".to_string(),
-                ),
-            ));
+            nav_row.push(InlineKeyboardButton::for_callback_data("◀️ Prev", "noop_page"));
         }
-        nav_row.push(InlineKeyboardButton::new(
+        nav_row.push(InlineKeyboardButton::for_callback_data(
             format!("{}/{}", page + 1, total_pages),
-            teloxide::types::InlineKeyboardButtonKind::CallbackData("noop_page".to_string()),
+            "noop_page",
         ));
         if page + 1 < total_pages {
-            nav_row.push(InlineKeyboardButton::new(
-                "Next ▶️",
-                teloxide::types::InlineKeyboardButtonKind::CallbackData(
-                    "noop_page".to_string(),
-                ),
-            ));
+            nav_row.push(InlineKeyboardButton::for_callback_data("Next ▶️", "noop_page"));
         }
         rows.push(nav_row);
     }
 
-    (InlineKeyboardMarkup::new(rows), total_pages)
+    (InlineKeyboardMarkup::from(rows), total_pages)
 }

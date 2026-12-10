@@ -34,8 +34,8 @@ pub enum TelePiError {
     Serde(#[from] serde_json::Error),
 }
 
-impl From<teloxide::RequestError> for TelePiError {
-    fn from(err: teloxide::RequestError) -> Self {
+impl From<tgbot::api::ExecuteError> for TelePiError {
+    fn from(err: tgbot::api::ExecuteError) -> Self {
         TelePiError::Telegram(format!("{err}"))
     }
 }
