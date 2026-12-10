@@ -8,19 +8,14 @@ use crate::paths;
 // ─── Tool Verbosity ──────────────────────────────────────────────────────────
 
 /// Tool output verbosity level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ToolVerbosity {
     All,
+    #[default]
     Summary,
     ErrorsOnly,
     None,
-}
-
-impl Default for ToolVerbosity {
-    fn default() -> Self {
-        Self::Summary
-    }
 }
 
 impl ToolVerbosity {
