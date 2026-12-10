@@ -18,9 +18,9 @@ pub enum ChatStatus {
 pub type ChatKey = String;
 
 /// Build a chat key from chat ID and optional message thread ID.
-pub fn chat_key(chat_id: i64, message_thread_id: Option<teloxide::types::ThreadId>) -> ChatKey {
+pub fn chat_key(chat_id: i64, message_thread_id: Option<i64>) -> ChatKey {
     match message_thread_id {
-        Some(tid) => format!("{chat_id}::{}", tid.0),
+        Some(tid) => format!("{chat_id}::{tid}"),
         None => chat_id.to_string(),
     }
 }

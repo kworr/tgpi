@@ -13,8 +13,8 @@ use tgbot::types::{
 /// Telegram message length limit.
 pub const TELEGRAM_MESSAGE_LIMIT: usize = 4096;
 
-/// Telegram chat identifier (`ChatPeerId`).
-pub type ChatId = ChatPeerId;
+/// Telegram chat identifier, as a plain integer.
+pub type ChatId = i64;
 /// Telegram message identifier.
 pub type MessageId = Integer;
 /// Forum topic identifier.
@@ -35,28 +35,28 @@ pub fn client(token: &str) -> Result<Client, tgbot::api::ClientError> {
 }
 
     /// Send one message into the chat, landing in the forum topic when one is set.
-pub async fn send(
+pub async fn send_in(
     bot: &Client,
         chat: ChatId,
         thread: Option<ThreadId>,
         text: impl Into<String>,
     ) -> Result<Message, ExecuteError> {
-        send_in(bot, chat, thread, InputText::from(text.into())).await
+        send_input(bot, chat, thread, InputText::from(text.into())).await
     }
 
     /// Send one HTML message into the chat.
-pub async fn send_html(
+pub async fn send_in_html(
     bot: &Client,
         chat: ChatId,
         thread: Option<ThreadId>,
         text: impl Into<String>,
     ) -> Result<Message, ExecuteError> {
         let text = InputText::from(text.into()).with_format(ParseMode::Html);
-        send_in(bot, chat, thread, text).await
+        send_input(bot, chat, thread, text).await
     }
 
     /// Send one HTML message with an inline keyboard.
-pub async fn send_markup(
+pub async fn send_in_markup(
     bot: &Client,
         chat: ChatId,
         thread: Option<ThreadId>,
@@ -64,20 +64,21 @@ pub async fn send_markup(
         markup: InlineKeyboardMarkup,
     ) -> Result<Message, ExecuteError> {
         let text = InputText::from(text.into()).with_format(ParseMode::Html);
-        let mut request = SendMessage::new(chat, text).with_reply_markup(markup);
+        let mut request =
+            SendMessage::new(ChatPeerId::from(chat), text).with_reply_markup(markup);
         if let Some(thread) = thread {
             request = request.with_message_thread_id(thread);
         }
         bot.execute(request).await
     }
 
-async fn send_in(
+async fn send_input(
     bot: &Client,
         chat: ChatId,
         thread: Option<ThreadId>,
         text: InputText,
     ) -> Result<Message, ExecuteError> {
-        let mut request = SendMessage::new(chat, text);
+        let mut request = SendMessage::new(ChatPeerId::from(chat), text);
         if let Some(thread) = thread {
             request = request.with_message_thread_id(thread);
         }
@@ -97,7 +98,7 @@ pub async fn send_text(
 
         for (i, chunk) in chunks.iter().enumerate() {
             let input = InputText::from(chunk.clone()).with_format(ParseMode::Html);
-            let mut request = SendMessage::new(chat, input);
+            let mut request = SendMessage::new(ChatPeerId::from(chat), input);
             if let Some(thread) = thread {
                 request = request.with_message_thread_id(thread);
             }
@@ -131,7 +132,7 @@ pub async fn edit_text(
 
         let html = InputText::from(first.clone()).with_format(ParseMode::Html);
         match bot
-            .execute(EditMessageText::for_chat_message(chat, message_id, html))
+            .execute(EditMessageText::for_chat_message(ChatPeerId::from(chat), message_id, html))
             .await
         {
             Ok(_) => Ok(()),
@@ -140,7 +141,7 @@ pub async fn edit_text(
                 warn!("HTML rejected, retrying edit as plain text: error={}", e);
                 let plain = crate::format::strip_html_tags(first);
                 match bot
-                    .execute(EditMessageText::for_chat_message(chat, message_id, plain))
+                    .execute(EditMessageText::for_chat_message(ChatPeerId::from(chat), message_id, plain))
                     .await
                 {
                     Ok(_) => Ok(()),
@@ -158,7 +159,7 @@ pub async fn send_typing(
         chat: ChatId,
         thread: Option<ThreadId>,
     ) -> Result<(), ExecuteError> {
-        let mut request = SendChatAction::new(chat, ChatAction::Typing);
+        let mut request = SendChatAction::new(ChatPeerId::from(chat), ChatAction::Typing);
         if let Some(thread) = thread {
             request = request.with_message_thread_id(thread);
         }

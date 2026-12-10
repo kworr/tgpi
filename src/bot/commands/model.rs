@@ -1,19 +1,24 @@
-use teloxide::prelude::*;
-use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup};
+use tgbot::api::Client;
+use tgbot::types::Message;
+
+use crate::bot::tg;
+use tgbot::types::{
+    AnswerCallbackQuery, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
+};
 
 use crate::bot::handler::HandlerState;
 use crate::bot::transport;
 use crate::pi::cli_session::CliSession;
 
 /// /model — Show or switch the AI model with inline keyboard picker
-pub async fn cmd_model(bot: Bot, msg: Message, state: HandlerState) -> ResponseResult<()> {
-    let key = crate::bot::state::chat_key(msg.chat.id.0, msg.thread_id);
+pub async fn cmd_model(bot: &Client, msg: &Message, state: &HandlerState) -> crate::error::Result<()> {
+    let key = crate::bot::state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
     let ctx = crate::bot::state::chat_key_to_context(&key);
 
     let session = match state.sessions.get_or_create(&ctx).await {
         Ok(s) => s,
         Err(e) => {
-            transport::send_in_html(&bot, msg.chat.id, msg.thread_id, format!("❌ Session error: {e}"))
+            transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), format!("❌ Session error: {e}"))
                 .await?;
             return Ok(());
         }
@@ -39,20 +44,18 @@ pub async fn cmd_model(bot: Bot, msg: Message, state: HandlerState) -> ResponseR
                     format!("{}/{} ({})", model.provider, model.model, model.context_window)
                 };
 
-                keyboard_rows.push(vec![InlineKeyboardButton::new(
+                keyboard_rows.push(vec![InlineKeyboardButton::for_callback_data(
                     &label,
-                    teloxide::types::InlineKeyboardButtonKind::CallbackData(
-                        format!("model_{}", i),
-                    ),
+                    format!("model_{}", i),
                 )]);
             }
 
             // Store models in state for callback handling
-            state.set_model_list(msg.chat.id, msg.thread_id, models).await;
+            state.set_model_list(tg::chat_id(msg), tg::thread_id(msg), models).await;
 
-            let keyboard = InlineKeyboardMarkup::new(keyboard_rows);
+            let keyboard = InlineKeyboardMarkup::from(keyboard_rows);
 
-            transport::send_in_markup(&bot, msg.chat.id, msg.thread_id, text, keyboard)
+            transport::send_in_markup(bot, tg::chat_id(msg), tg::thread_id(msg), text, keyboard)
                 .await?;
         }
         _ => {
@@ -67,7 +70,7 @@ pub async fn cmd_model(bot: Bot, msg: Message, state: HandlerState) -> ResponseR
                     .to_string(),
             };
 
-            transport::send_in_html(&bot, msg.chat.id, msg.thread_id, text)
+            transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), text)
                 .await?;
         }
     }
@@ -77,10 +80,10 @@ pub async fn cmd_model(bot: Bot, msg: Message, state: HandlerState) -> ResponseR
 
 /// Handle model selection callback queries.
 pub async fn handle_model_callback(
-    bot: Bot,
-    query: teloxide::types::CallbackQuery,
-    state: HandlerState,
-) -> ResponseResult<()> {
+    bot: &Client,
+    query: &CallbackQuery,
+    state: &HandlerState,
+) -> crate::error::Result<()> {
     let data = match &query.data {
         Some(d) => d.clone(),
         None => return Ok(()),
@@ -92,21 +95,19 @@ pub async fn handle_model_callback(
         None => return Ok(()),
     };
 
-    let message = match query.regular_message() {
-        Some(m) => m.clone(),
-        None => return Ok(()),
+    let message = match query.message.as_ref() {
+        Some(tgbot::types::MaybeInaccessibleMessage::Message(m)) => m.as_ref(),
+        _ => return Ok(()),
     };
 
-    let chat_id = message.chat.id;
-    let thread_id = message.thread_id;
+    let chat_id = tg::chat_id(message);
+    let thread_id = tg::thread_id(message);
 
     // Get the model list from state
     let models = match state.get_model_list(chat_id, thread_id).await {
         Some(m) => m,
         None => {
-            bot.answer_callback_query(&query.id)
-                .text("❌ Model list expired. Use /model again.")
-                .await?;
+            answer(bot, query, "❌ Model list expired. Use /model again.").await?;
             return Ok(());
         }
     };
@@ -114,22 +115,18 @@ pub async fn handle_model_callback(
     let model = match models.get(index) {
         Some(m) => m.clone(),
         None => {
-            bot.answer_callback_query(&query.id)
-                .text("❌ Invalid model selection.")
-                .await?;
+            answer(bot, query, "❌ Invalid model selection.").await?;
             return Ok(());
         }
     };
 
-    let key = crate::bot::state::chat_key(chat_id.0, thread_id);
+    let key = crate::bot::state::chat_key(chat_id, thread_id);
     let ctx = crate::bot::state::chat_key_to_context(&key);
 
     let session = match state.sessions.get_or_create(&ctx).await {
         Ok(s) => s,
         Err(e) => {
-            bot.answer_callback_query(&query.id)
-                .text(format!("❌ Session error: {e}"))
-                .await?;
+            answer(bot, query, &format!("❌ Session error: {e}")).await?;
             return Ok(());
         }
     };
@@ -138,22 +135,33 @@ pub async fn handle_model_callback(
     let model_id = format!("{}/{}", model.provider, model.model);
     match session.set_model(&model_id).await {
         Ok(()) => {
-            bot.answer_callback_query(&query.id)
-                .text(format!("✅ Model switched to {model_id}"))
-                .await?;
+            answer(bot, query, &format!("✅ Model switched to {model_id}")).await?;
 
             // Edit the original message to show the new selection
-            let _ = bot
-                .edit_message_text(chat_id, message.id, format!("🤖 <b>Model switched to:</b> <code>{model_id}</code>"))
-                .parse_mode(teloxide::types::ParseMode::Html)
-                .await;
+            let _ = transport::edit_text(
+                bot,
+                chat_id,
+                message.id,
+                &format!("🤖 <b>Model switched to:</b> <code>{model_id}</code>"),
+            )
+            .await;
         }
         Err(e) => {
-            bot.answer_callback_query(&query.id)
-                .text(format!("❌ Failed to switch model: {e}"))
-                .await?;
+            answer(bot, query, &format!("❌ Failed to switch model: {e}")).await?;
         }
     }
 
     Ok(())
+}
+
+/// Answer a callback query with a short toast text.
+async fn answer(
+    bot: &Client,
+    query: &CallbackQuery,
+    text: &str,
+) -> Result<(), crate::error::TelePiError> {
+    bot.execute(AnswerCallbackQuery::new(query.id.clone()).with_text(text))
+        .await
+        .map(|_: bool| ())
+        .map_err(Into::into)
 }
