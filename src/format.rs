@@ -27,6 +27,16 @@ const PASSTHROUGH_TAGS: [&str; 12] = [
     "blockquote",
 ];
 
+/// Remove the tags `markdown_to_telegram_html` produced, for the plain-text
+/// fallback used when Telegram refuses a message's entities.
+///
+/// Literal `<` characters were already escaped to `&lt;`, so every `<...>` left
+/// in the string is one of our own tags.
+pub fn strip_html_tags(html: &str) -> String {
+    static TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"</?[a-zA-Z][^>]*>").unwrap());
+    TAG_RE.replace_all(html, "").into_owned()
+}
+
 /// Whether a URL from a literal `<a href="...">` may be sent to Telegram.
 fn is_supported_href(href: &str) -> bool {
     let lower = href.trim().to_ascii_lowercase();
@@ -353,6 +363,13 @@ mod tests {
         let result = markdown_to_telegram_html("a\n\n---\n\nb");
         assert!(!result.contains("---"));
         assert!(result.contains('─'));
+    }
+
+    #[test]
+    fn test_strip_html_tags() {
+        let html = markdown_to_telegram_html("# T\n**b** and `c`");
+        let plain = strip_html_tags(&html);
+        assert_eq!(plain, "T\nb and c");
     }
 
     #[test]

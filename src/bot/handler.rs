@@ -329,6 +329,13 @@ pub async fn photo_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
     Ok(())
 }
 
+/// Record a failed streaming edit instead of discarding it silently.
+fn log_edit(result: Result<(), teloxide::RequestError>) {
+    if let Err(e) = result {
+        warn!(error = %e, "streaming edit failed");
+    }
+}
+
 /// Process a text prompt through the Pi session with streaming.
 async fn process_prompt(
     bot: &Bot,
@@ -349,12 +356,13 @@ async fn process_prompt(
     // Spawn a task to handle streaming edits
     let bot_clone = bot.clone();
     let chat_id = msg.chat.id;
+    let thread_id = msg.thread_id;
     let msg_id = thinking_msg.id;
     let edit_task = tokio::spawn(async move {
         let mut accumulated = String::new();
         let mut last_edit_time = std::time::Instant::now();
         let mut last_edit_text = String::new();
-        let debounce_ms = 1500; // Edit at most every 1.5s
+        let debounce_ms = 4000; // Edit at most every 4s: faster bursts hit Telegram rate limits
         let mut _current_tool: Option<String> = None;
         let mut tool_output_lines: Vec<String> = Vec::new();
 
@@ -375,7 +383,7 @@ async fn process_prompt(
                         );
                         // Only edit if text actually changed
                         if display != last_edit_text {
-                            transport::edit_text(&bot_clone, chat_id, msg_id, &display).await.ok();
+                            log_edit(transport::edit_text(&bot_clone, chat_id, msg_id, &display).await);
                             last_edit_text = display;
                             last_edit_time = now;
                         }
@@ -395,7 +403,7 @@ async fn process_prompt(
                             escape_html(&tool_name)
                         )
                     };
-                    transport::edit_text(&bot_clone, chat_id, msg_id, &indicator).await.ok();
+                    log_edit(transport::edit_text(&bot_clone, chat_id, msg_id, &indicator).await);
                     last_edit_text = indicator;
                     last_edit_time = std::time::Instant::now();
                 }
@@ -408,7 +416,7 @@ async fn process_prompt(
                         "<b>Pi:</b> 🔄\n{}",
                         markdown_to_telegram_html(&accumulated)
                     );
-                    transport::edit_text(&bot_clone, chat_id, msg_id, &display).await.ok();
+                    log_edit(transport::edit_text(&bot_clone, chat_id, msg_id, &display).await);
                     last_edit_text = display;
                     last_edit_time = std::time::Instant::now();
                 }
@@ -422,7 +430,14 @@ async fn process_prompt(
                 PiEvent::TurnEnd { text } => {
                     // Final edit with complete text
                     let formatted = format!("<b>Pi:</b>\n{}", markdown_to_telegram_html(&text));
-                    transport::edit_text(&bot_clone, chat_id, msg_id, &formatted).await.ok();
+                    if let Err(e) = transport::edit_text(&bot_clone, chat_id, msg_id, &formatted).await {
+                        // This edit is the only copy of the answer: send it as a new
+                        // message rather than leave the chat on a partial stream.
+                        warn!(error = %e, "final edit failed, sending the answer as a new message");
+                        transport::send_text(&bot_clone, chat_id, thread_id, None, &formatted)
+                            .await
+                            .ok();
+                    }
                 }
                 PiEvent::Error { message } => {
                     let err_text = format!(
@@ -430,7 +445,7 @@ async fn process_prompt(
                         markdown_to_telegram_html(&accumulated),
                         escape_html(&message)
                     );
-                    transport::edit_text(&bot_clone, chat_id, msg_id, &err_text).await.ok();
+                    log_edit(transport::edit_text(&bot_clone, chat_id, msg_id, &err_text).await);
                 }
             }
         }
