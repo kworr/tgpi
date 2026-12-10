@@ -2,7 +2,7 @@
 FROM rust:1.85-slim AS builder
 
 WORKDIR /app
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
 COPY src/ src/
 
 RUN cargo build --release --locked
