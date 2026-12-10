@@ -93,7 +93,7 @@ async fn transcribe_openai(file_path: &Path) -> Result<TranscriptionResult> {
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
-    let file_bytes = tokio::fs::read(file_path).await?;
+    let file_bytes = smol::fs::read(file_path).await?;
     let file_name = file_path
         .file_name()
         .and_then(|n| n.to_str())

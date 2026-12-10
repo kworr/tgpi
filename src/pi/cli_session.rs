@@ -4,9 +4,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, Mutex};
+use smol::io::{AsyncBufReadExt, BufReader};
+use smol::process::{Child, Command};
+use smol::channel as mpsc;
+use smol::lock::Mutex;
+use smol::stream::StreamExt;
 use log::{error, info, warn};
 
 use crate::config::TelePiConfig;
@@ -256,7 +258,7 @@ impl CliSession {
                     .join("telepi")
                     .join("sessions")
                     .join(&session_id);
-                tokio::fs::create_dir_all(&session_dir).await?;
+                smol::fs::create_dir_all(&session_dir).await?;
                 session_dir.join("session.jsonl")
             }
         };
@@ -279,7 +281,7 @@ impl CliSession {
 
     /// List available models from `pi --list-models`.
     pub async fn list_models() -> Result<Vec<ModelInfo>> {
-        let output = tokio::process::Command::new("pi")
+        let output = smol::process::Command::new("pi")
             .arg("--list-models")
             .output()
             .await
@@ -341,7 +343,7 @@ impl CliSession {
 
         // One turn may take long when it builds or tests; the limit is configurable.
         let timeout_secs = self.config.pi_timeout_secs;
-        let timeout_result = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
+        let work = async {
             // Read JSON events line by line
             let mut accumulated_text = String::new();
             let mut tokens_in: u64 = 0;
@@ -352,9 +354,10 @@ impl CliSession {
         let reader = BufReader::new(stdout);
         let mut lines = reader.lines();
 
-        while let Some(line) = lines.next_line().await.map_err(|e| {
-            TelePiError::PiProcess(format!("failed to read pi output: {e}"))
-        })? {
+        while let Some(line) = lines.next().await {
+            let line = line.map_err(|e| {
+                TelePiError::PiProcess(format!("failed to read pi output: {e}"))
+            })?;
             // Skip empty lines
             if line.trim().is_empty() {
                 continue;
@@ -469,7 +472,7 @@ impl CliSession {
         let exit_status = {
             let mut running = self.running_child.lock().await;
             if let Some(ref mut child) = *running {
-                child.wait().await.map_err(|e| {
+                child.status().await.map_err(|e| {
                     TelePiError::PiProcess(format!("pi process error: {e}"))
                 })?
             } else {
@@ -510,15 +513,21 @@ impl CliSession {
                 text: accumulated_text,
                 tool_calls: vec![],
             })
-        }).await;
+        };
 
-        match timeout_result {
-            Ok(result) => result,
-            Err(_elapsed) => {
+        // `or` polls the work future first and only then waits on the timer, and
+        // dropping the loser cancels it, so a hung pi process cannot outlive the turn.
+        let timeout = async {
+            smol::Timer::after(Duration::from_secs(timeout_secs)).await;
+            None
+        };
+        match smol::future::or(async { Some(work.await) }, timeout).await {
+            Some(result) => result,
+            None => {
                 warn!("pi process timed out, killing: session_id={} timeout_secs={}", self.session_id, timeout_secs);
                 let mut running = self.running_child.lock().await;
                 if let Some(ref mut child) = *running {
-                    child.kill().await.ok();
+                    child.kill().ok();
                 }
                 *running = None;
                 Err(TelePiError::PiProcess(format!(
@@ -536,7 +545,7 @@ impl PiSession for CliSession {
             session_id: self.session_id.clone(),
             session_path: self.session_path.clone(),
             workspace: self.workspace.clone(),
-            model: self.model.try_lock().ok().and_then(|g| g.clone()),
+            model: self.model.try_lock().and_then(|g| g.clone()),
             session_name: None,
         }
     }
@@ -553,7 +562,7 @@ impl PiSession for CliSession {
     }
 
     async fn prompt(&self, text: &str) -> Result<PromptResponse> {
-        let (tx, _rx) = mpsc::channel(256);
+        let (tx, _rx) = mpsc::bounded(256);
         let args = vec![
             "--mode".to_string(), "json".to_string(),
             "--print".to_string(),
@@ -569,7 +578,7 @@ impl PiSession for CliSession {
             return self.prompt(text).await;
         }
 
-        let (tx, _rx) = mpsc::channel(256);
+        let (tx, _rx) = mpsc::bounded(256);
 
         // Build args with @file syntax for images
         let mut args = vec![
@@ -604,13 +613,12 @@ impl PiSession for CliSession {
     async fn abort(&self) -> Result<()> {
         let mut running = self.running_child.lock().await;
         if let Some(ref mut child) = *running {
-            if let Some(pid) = child.id() {
-                info!("sending SIGTERM to pi process: pid={}", pid);
-                // Send SIGTERM first, then SIGKILL if needed
-                #[cfg(unix)]
-                {
-                    unsafe { libc::kill(pid as i32, libc::SIGTERM); }
-                }
+            let pid = child.id();
+            info!("sending SIGTERM to pi process: pid={}", pid);
+            // Send SIGTERM first, then SIGKILL if needed
+            #[cfg(unix)]
+            {
+                unsafe { libc::kill(pid as i32, libc::SIGTERM); }
             }
         } else {
             warn!("abort called but no running process");

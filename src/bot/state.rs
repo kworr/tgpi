@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use smol::lock::Mutex;
 
 use crate::pi::session::SessionContext;
 

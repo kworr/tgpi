@@ -1,7 +1,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use tokio::time::{interval, Duration};
+use std::time::Duration;
+use smol::Timer;
 use log::{error, info};
 
 use crate::bot::handler::HandlerState;
@@ -12,7 +13,7 @@ use crate::config::TelePiConfig;
 pub fn start_prompt_inbox_polling(
     config: Arc<TelePiConfig>,
     state: HandlerState,
-) -> Option<tokio::task::JoinHandle<()>> {
+) -> Option<smol::Task<()>> {
     let inbox_dir = config.prompt_inbox_dir.clone()?;
     let interval_ms = config.prompt_inbox_interval_ms;
 
@@ -22,12 +23,9 @@ pub fn start_prompt_inbox_polling(
 
     info!("starting prompt inbox polling: dir={} interval_ms={}", inbox_dir.display(), interval_ms);
 
-    let handle = tokio::spawn(async move {
-        let mut ticker = interval(Duration::from_millis(interval_ms));
-        ticker.tick().await;
-
+    let handle = smol::spawn(async move {
         loop {
-            ticker.tick().await;
+            Timer::after(Duration::from_millis(interval_ms)).await;
             if let Err(e) = poll_inbox_once(&inbox_dir, &state).await {
                 error!("prompt inbox: poll failed: error={}", e);
             }
@@ -38,14 +36,15 @@ pub fn start_prompt_inbox_polling(
 }
 
 async fn poll_inbox_once(inbox_dir: &PathBuf, state: &HandlerState) -> crate::error::Result<bool> {
-    if !tokio::fs::try_exists(inbox_dir).await.unwrap_or(false) {
+    if smol::fs::metadata(inbox_dir).await.is_err() {
         return Ok(false);
     }
 
     let mut entries = Vec::new();
-    let mut dir = tokio::fs::read_dir(inbox_dir).await?;
+    let mut dir = smol::fs::read_dir(inbox_dir).await?;
 
-    while let Some(entry) = dir.next_entry().await? {
+    while let Some(entry) = smol::stream::StreamExt::next(&mut dir).await {
+        let entry = entry?;
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) == Some("txt") {
             if let Ok(meta) = entry.metadata().await {
@@ -63,11 +62,11 @@ async fn poll_inbox_once(inbox_dir: &PathBuf, state: &HandlerState) -> crate::er
     entries.sort_by_key(|(_, mtime)| *mtime);
     let (path, _) = &entries[0];
 
-    let content = tokio::fs::read_to_string(path).await?;
+    let content = smol::fs::read_to_string(path).await?;
     let content = content.trim().to_string();
 
     if content.is_empty() {
-        tokio::fs::remove_file(path).await?;
+        smol::fs::remove_file(path).await?;
         return Ok(false);
     }
 
@@ -86,7 +85,7 @@ async fn poll_inbox_once(inbox_dir: &PathBuf, state: &HandlerState) -> crate::er
         Err(e) => {
             error!("failed to get session for inbox: error={}", e);
             state.chat_state.end_processing(&default_key).await;
-            tokio::fs::remove_file(path).await?;
+            smol::fs::remove_file(path).await?;
             return Ok(false);
         }
     };
@@ -97,7 +96,7 @@ async fn poll_inbox_once(inbox_dir: &PathBuf, state: &HandlerState) -> crate::er
     }
 
     state.chat_state.end_processing(&default_key).await;
-    tokio::fs::remove_file(path).await?;
+    smol::fs::remove_file(path).await?;
 
     Ok(true)
 }

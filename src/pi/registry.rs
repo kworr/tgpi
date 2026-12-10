@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::RwLock;
+use smol::lock::RwLock;
 
 use crate::config::TelePiConfig;
 use crate::error::Result;

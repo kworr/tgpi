@@ -54,7 +54,7 @@ where
                 if matches!(e, teloxide::RequestError::Network(_)) && attempt < MAX_RETRIES - 1 {
                     let delay = BASE_DELAY * (attempt + 1);
                     warn!("request failed, retrying...: attempt={} delay={:?} error={}", attempt, delay, e);
-                    tokio::time::sleep(delay).await;
+                    smol::Timer::after(delay).await;
                     last_err = Some(e);
                 } else {
                     return Err(e);
@@ -214,7 +214,7 @@ async fn edit_once(
         Err(e) => match retry_after(&e) {
             Some(secs) => {
                 warn!("Telegram rate limit on edit, waiting: seconds={}", secs);
-                tokio::time::sleep(std::time::Duration::from_secs(secs as u64)).await;
+                smol::Timer::after(std::time::Duration::from_secs(secs as u64)).await;
                 match with_retry(attempt).await {
                     Ok(_) => Ok(()),
                     Err(e) if is_not_modified(&e) => Ok(()),
