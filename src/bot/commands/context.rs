@@ -4,7 +4,7 @@ use crate::bot::transport;
 
 /// /context — Show context window usage
 pub async fn cmd_context(bot: Bot, msg: Message, state: HandlerState) -> ResponseResult<()> {
-    let key = crate::bot::state::chat_key(msg.chat.id.0, msg.thread_id.clone());
+    let key = crate::bot::state::chat_key(msg.chat.id.0, msg.thread_id);
     let ctx = crate::bot::state::chat_key_to_context(&key);
 
     let session = match state.sessions.get_or_create(&ctx).await {

@@ -7,7 +7,7 @@ use crate::pi::cli_session::CliSession;
 
 /// /model — Show or switch the AI model with inline keyboard picker
 pub async fn cmd_model(bot: Bot, msg: Message, state: HandlerState) -> ResponseResult<()> {
-    let key = crate::bot::state::chat_key(msg.chat.id.0, msg.thread_id.clone());
+    let key = crate::bot::state::chat_key(msg.chat.id.0, msg.thread_id);
     let ctx = crate::bot::state::chat_key_to_context(&key);
 
     let session = match state.sessions.get_or_create(&ctx).await {
@@ -48,7 +48,7 @@ pub async fn cmd_model(bot: Bot, msg: Message, state: HandlerState) -> ResponseR
             }
 
             // Store models in state for callback handling
-            state.set_model_list(msg.chat.id, msg.thread_id.clone(), models).await;
+            state.set_model_list(msg.chat.id, msg.thread_id, models).await;
 
             let keyboard = InlineKeyboardMarkup::new(keyboard_rows);
 
@@ -98,10 +98,10 @@ pub async fn handle_model_callback(
     };
 
     let chat_id = message.chat.id;
-    let thread_id = message.thread_id.clone();
+    let thread_id = message.thread_id;
 
     // Get the model list from state
-    let models = match state.get_model_list(chat_id, thread_id.clone()).await {
+    let models = match state.get_model_list(chat_id, thread_id).await {
         Some(m) => m,
         None => {
             bot.answer_callback_query(&query.id)

@@ -64,7 +64,7 @@ pub async fn text_handler(bot: Bot, msg: Message, state: HandlerState) -> Respon
         return Ok(());
     }
 
-    let key = state::chat_key(msg.chat.id.0, msg.thread_id.clone());
+    let key = state::chat_key(msg.chat.id.0, msg.thread_id);
 
     if state.chat_state.is_busy(&key).await {
         transport::send_in(&bot, msg.chat.id, msg.thread_id, "⏳ Still processing the previous prompt. Use /abort to cancel.")
@@ -129,7 +129,7 @@ pub async fn voice_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
         return Ok(());
     }
 
-    let key = state::chat_key(msg.chat.id.0, msg.thread_id.clone());
+    let key = state::chat_key(msg.chat.id.0, msg.thread_id);
 
     if state.chat_state.is_busy(&key).await {
         transport::send_in(&bot, msg.chat.id, msg.thread_id, "⏳ Still processing. Use /abort to cancel.")
@@ -232,7 +232,7 @@ pub async fn photo_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
         return Ok(());
     };
 
-    let key = state::chat_key(msg.chat.id.0, msg.thread_id.clone());
+    let key = state::chat_key(msg.chat.id.0, msg.thread_id);
 
     if state.chat_state.is_busy(&key).await {
         transport::send_in(&bot, msg.chat.id, msg.thread_id, "⏳ Still processing. Use /abort to cancel.")
@@ -452,7 +452,7 @@ async fn process_prompt(
 
 /// Teloxide endpoint: handle /abort command.
 pub async fn abort_handler(bot: Bot, msg: Message, state: HandlerState) -> ResponseResult<()> {
-    let key = state::chat_key(msg.chat.id.0, msg.thread_id.clone());
+    let key = state::chat_key(msg.chat.id.0, msg.thread_id);
 
     if !state.chat_state.is_busy(&key).await {
         transport::send_in(&bot, msg.chat.id, msg.thread_id, "Nothing to abort.").await?;
@@ -480,7 +480,7 @@ pub async fn abort_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
 
 /// Teloxide endpoint: handle /retry command.
 pub async fn retry_handler(bot: Bot, msg: Message, state: HandlerState) -> ResponseResult<()> {
-    let key = state::chat_key(msg.chat.id.0, msg.thread_id.clone());
+    let key = state::chat_key(msg.chat.id.0, msg.thread_id);
 
     let Some(last) = state.chat_state.last_prompt(&key).await else {
         transport::send_in(&bot, msg.chat.id, msg.thread_id, "No previous prompt to retry.").await?;

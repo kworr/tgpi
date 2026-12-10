@@ -6,7 +6,7 @@ use crate::pi::tree;
 
 /// /tree — View the conversation tree
 pub async fn cmd_tree(bot: Bot, msg: Message, state: HandlerState) -> ResponseResult<()> {
-    let key = crate::bot::state::chat_key(msg.chat.id.0, msg.thread_id.clone());
+    let key = crate::bot::state::chat_key(msg.chat.id.0, msg.thread_id);
     let ctx = crate::bot::state::chat_key_to_context(&key);
 
     let session = match state.sessions.get_or_create(&ctx).await {
