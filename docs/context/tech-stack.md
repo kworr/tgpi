@@ -66,7 +66,6 @@
 | Crate | Version Spec | Locked Version | Features | Purpose |
 |-------|-------------|----------------|----------|---------|
 | uuid | 1 | 1.23.2 | `v4` | Session ID generation |
-| chrono | 0.4 | 0.4.44 | `serde` | Timestamps and date formatting |
 | regex | 1 | 1.12.3 | — | Pattern matching |
 | glob | 0.3 | — | — | File glob patterns |
 | sha2 | 0.10 | — | — | SHA-256 hashing |
