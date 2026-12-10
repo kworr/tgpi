@@ -159,7 +159,7 @@ pub async fn voice_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
     let ogg_path = temp_dir.join(format!("voice_{}.ogg", msg.id));
     let tg_file = bot.get_file(&file_id).await?;
     let path = tg_file.path;
-    let url = format!("https://api.telegram.org/file/bot{}/{}", &state.config.telegram_bot_token, path);
+    let url = format!("https://api.telegram.org/file/bot{}/{}", state.config.telegram_bot_token, path);
 
     let resp = match download_with_retry(&state.http, &url).await {
         Ok(b) => b,
@@ -271,7 +271,7 @@ pub async fn photo_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
     let img_path = temp_dir.join(format!("photo_{}.jpg", msg.id));
     let tg_file = bot.get_file(&file_id).await?;
     let path = tg_file.path;
-    let url = format!("https://api.telegram.org/file/bot{}/{}", &state.config.telegram_bot_token, path);
+    let url = format!("https://api.telegram.org/file/bot{}/{}", state.config.telegram_bot_token, path);
 
     let resp = match download_with_retry(&state.http, &url).await {
         Ok(b) => b,
@@ -306,7 +306,7 @@ pub async fn photo_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
 
     let thinking_msg = transport::send_in(&bot, msg.chat.id, msg.thread_id, "🤔 Thinking...").await?;
 
-    let result = session.prompt_with_images(&caption, &[img_path.clone()]).await;
+    let result = session.prompt_with_images(&caption, std::slice::from_ref(&img_path)).await;
 
 
     // Cleanup temp file
@@ -341,7 +341,7 @@ async fn process_prompt(
     let session = state.sessions.get_or_create(&ctx).await?;
 
     // Send initial message
-    let thinking_msg = transport::send_in(&bot, msg.chat.id, msg.thread_id, "🤔 Thinking...").await?;
+    let thinking_msg = transport::send_in(bot, msg.chat.id, msg.thread_id, "🤔 Thinking...").await?;
 
     // Create event channel
     let (tx, mut rx) = mpsc::channel::<PiEvent>(256);

@@ -120,7 +120,7 @@ async fn send_welcome(bot: &Bot, msg: &Message, state: &HandlerState) -> Respons
          Send me a text message, voice note, or photo to interact with Pi."
     );
 
-    transport::send_in_html(&bot, msg.chat.id, msg.thread_id, text)
+    transport::send_in_html(bot, msg.chat.id, msg.thread_id, text)
         .await?;
 
     Ok(())
