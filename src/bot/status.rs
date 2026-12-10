@@ -3,6 +3,8 @@
 //! The message is created on the first turn of a chat and pinned there, so the status
 //! line stays visible at the top of the topic. Later turns edit that message instead of
 //! posting more pins, and every `status.update_every` tool steps the text is refreshed.
+//! `/new` starts a new session, so it drops the stored id and posts a new message: the
+//! text doubles as the confirmation, and the old message stays where it is.
 
 use std::path::Path;
 
@@ -16,16 +18,29 @@ use crate::bot::{
     transport,
     transport::{ChatId, MessageId, ThreadId},
 };
+use crate::format::escape_html;
 use crate::status;
 
-/// The text of a status message: a short session tag and pi's status line.
+/// The text of a status message: the counters on the first line, the model and the
+/// session tag marked with the stats icon on the second line.
+///
+/// Always has content: a session with no responses yet renders its counters as zeros.
 pub fn status_text(snapshot: &status::StatusSnapshot, session_path: &Path) -> String {
-    let tag = session_tag(session_path);
-    if snapshot.is_empty() {
-        return format!("📊 <code>{tag}</code> starting…");
+    let tag = format!("📊 <code>{}</code>", session_tag(session_path));
+    let line = status::render_html(snapshot);
+    match model_label(snapshot) {
+        Some(model) => format!("{line}\n<code>{model}</code> {tag}"),
+        None => format!("{line}\n{tag}"),
     }
-    let line = status::render(snapshot);
-    format!("📊 <code>{tag}</code> {line}")
+}
+
+/// The model of the session, `provider/model` when both halves are known.
+fn model_label(snapshot: &status::StatusSnapshot) -> Option<String> {
+    let model = escape_html(snapshot.model.as_deref()?);
+    Some(match snapshot.provider.as_deref() {
+        Some(provider) => format!("{}/{model}", escape_html(provider)),
+        None => model,
+    })
 }
 
 /// A short, stable tag of the session: the same file keeps the same tag across restarts.
@@ -102,6 +117,42 @@ pub async fn ensure(
     Some(message_id)
 }
 
+/// Start a fresh status message for a new session.
+///
+/// The stored id is forgotten and a new message is posted and pinned, so `/new` answers
+/// with the fresh status line instead of a separate confirmation. The previous message
+/// is left in the chat, still pinned, and is no longer edited. A failing post leaves no
+/// id, and the next turn posts one.
+pub async fn reset(
+    bot: &Client,
+    state: &HandlerState,
+    key: &ChatKey,
+    chat: ChatId,
+    thread: Option<ThreadId>,
+    session_path: &Path,
+) -> Option<MessageId> {
+    if !state.config.status_enabled {
+        return None;
+    }
+
+    // The old message stays in the chat; only the store forgets it.
+    state
+        .store
+        .update(key, |chat| {
+            chat.session_path = Some(session_path.to_path_buf());
+            chat.status_message_id = None;
+        })
+        .await;
+
+    let text = refresh_text(state, session_path).await;
+    let message_id = create(bot, state, chat, thread, &text).await?;
+    state
+        .store
+        .update(key, |chat| chat.status_message_id = Some(message_id))
+        .await;
+    Some(message_id)
+}
+
 /// Post a status message and pin it.
 async fn create(
     bot: &Client,
@@ -172,7 +223,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_status_text_has_session_tag_and_line() {
+    fn test_status_text_has_session_tag_model_and_line() {
         let snapshot = status::StatusSnapshot {
             input: 34_000,
             output: 20_000,
@@ -180,13 +231,26 @@ mod tests {
             context_window: Some(1_000_000),
             cost: 0.042,
             auto_compact: true,
+            provider: Some("mistral".to_string()),
+            model: Some("mistral-large".to_string()),
             ..status::StatusSnapshot::default()
         };
         let path =
             Path::new("/data/telepi/sessions/01a260cc-fc4a-7408-8e6c-bd8d187fb875/session.jsonl");
         assert_eq!(
             status_text(&snapshot, path),
-            "📊 <code>01a260cc</code> ↑34k ↓20k $0.042 ~5.1%/1.0M (auto)"
+            "↑<code>34k</code> ↓<code>20k</code> $<code>0.042</code> ~<code>5.1%/1.0M</code> (auto)\n\
+             <code>mistral/mistral-large</code> 📊 <code>01a260cc</code>"
+        );
+    }
+
+    #[test]
+    fn test_status_text_without_model_keeps_the_tag_then_line() {
+        let snapshot = status::StatusSnapshot::default();
+        let path = Path::new("/data/telepi/sessions/01a260cc/session.jsonl");
+        assert_eq!(
+            status_text(&snapshot, path),
+            "↑<code>0</code> ↓<code>0</code> $<code>0.000</code> ?/?\n📊 <code>01a260cc</code>"
         );
     }
 
@@ -203,16 +267,6 @@ mod tests {
                 "/home/rock/.pi/agent/sessions/--home-rock--/2026-12-10T16-32-56-394Z_ab12cd34-ff.jsonl"
             )),
             "ab12cd34"
-        );
-    }
-
-    #[test]
-    fn test_empty_status_says_starting() {
-        let snapshot = status::StatusSnapshot::default();
-        let path = Path::new("/data/telepi/sessions/01a260cc/session.jsonl");
-        assert_eq!(
-            status_text(&snapshot, path),
-            "📊 <code>01a260cc</code> starting…"
         );
     }
 }

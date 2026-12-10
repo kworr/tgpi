@@ -1,7 +1,6 @@
 pub mod context;
 pub mod model;
 pub mod sessions;
-pub mod status;
 pub mod tree;
 
 use tgbot::api::Client;
@@ -25,7 +24,6 @@ pub enum Command {
     Model,
     Tree,
     Context,
-    Status,
 }
 
 impl Command {
@@ -42,11 +40,6 @@ impl Command {
             (Command::Model, "model", "Switch AI model"),
             (Command::Tree, "tree", "View conversation tree"),
             (Command::Context, "context", "Show context window usage"),
-            (
-                Command::Status,
-                "status",
-                "Post or refresh the pinned status message",
-            ),
         ]
     }
 
@@ -106,7 +99,6 @@ pub async fn dispatch(
         Command::Model => model::cmd_model(bot, msg, state).await?,
         Command::Tree => tree::cmd_tree(bot, msg, state).await?,
         Command::Context => context::cmd_context(bot, msg, state).await?,
-        Command::Status => status::cmd_status(bot, msg, state).await?,
     }
     Ok(())
 }
@@ -143,7 +135,6 @@ async fn send_welcome(
          /model — Switch AI model\n\
          /tree — View conversation tree\n\
          /context — Show context window usage\n\
-         /status — Post or refresh the pinned status message\n\
          /retry — Re-send last prompt\n\
          /abort — Cancel running operation\n\
          /help — Show this message\n\n\
