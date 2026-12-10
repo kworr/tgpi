@@ -96,7 +96,7 @@ async fn send_welcome(bot: &Bot, msg: &Message, state: &HandlerState) -> Respons
 
     // Show current session info if exists
     let ctx = crate::bot::state::chat_key_to_context(
-        &crate::bot::state::chat_key(msg.chat.id.0, msg.thread_id.clone())
+        &crate::bot::state::chat_key(msg.chat.id.0, msg.thread_id)
     );
     if let Ok(session) = state.sessions.get_or_create(&ctx).await {
         let info = session.info();

@@ -4,7 +4,7 @@ use crate::bot::transport;
 
 /// /new — Create a new Pi session for this chat
 pub async fn cmd_new(bot: Bot, msg: Message, state: HandlerState) -> ResponseResult<()> {
-    let key = crate::bot::state::chat_key(msg.chat.id.0, msg.thread_id.clone());
+    let key = crate::bot::state::chat_key(msg.chat.id.0, msg.thread_id);
     let ctx = crate::bot::state::chat_key_to_context(&key);
 
     state.sessions.remove(&ctx).await;
@@ -52,7 +52,7 @@ pub async fn cmd_sessions(bot: Bot, msg: Message, state: HandlerState) -> Respon
 
 /// /handback — Resume session in terminal
 pub async fn cmd_handback(bot: Bot, msg: Message, state: HandlerState) -> ResponseResult<()> {
-    let key = crate::bot::state::chat_key(msg.chat.id.0, msg.thread_id.clone());
+    let key = crate::bot::state::chat_key(msg.chat.id.0, msg.thread_id);
     let ctx = crate::bot::state::chat_key_to_context(&key);
 
     let session = match state.sessions.get_or_create(&ctx).await {
