@@ -69,6 +69,7 @@ pub struct PiSection {
     pub model: Option<String>,
     pub session_path: Option<PathBuf>,
     pub tool_verbosity: Option<ToolVerbosity>,
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -112,6 +113,8 @@ pub struct TelePiConfig {
     pub sherpa_onnx_num_threads: u32,
     pub pi_session_path: Option<PathBuf>,
     pub pi_model: Option<String>,
+    /// How long one pi turn may run before telepi kills it.
+    pub pi_timeout_secs: u64,
     pub config_source: ConfigSource,
 }
 
@@ -136,6 +139,9 @@ pub fn load_config() -> Result<TelePiConfig> {
     let (toml_config, config_source) = load_toml_config()?;
 
     // Build resolved config, with env vars overriding TOML values
+    let pi_timeout_secs = env_override("PI_TIMEOUT_SECS")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or_else(|| resolve_pi_timeout(&toml_config));
     let telegram_bot_token = env_override("TELEGRAM_BOT_TOKEN")
         .or(toml_config.telegram.bot_token)
         .ok_or(TelePiError::InvalidConfig("missing required field: telegram.bot_token".into()))?;
@@ -166,6 +172,7 @@ pub fn load_config() -> Result<TelePiConfig> {
         })
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
+
 
     let tool_verbosity = env_override("TOOL_VERBOSITY")
         .map(|s| ToolVerbosity::from_str_loose(&s))
@@ -223,8 +230,14 @@ pub fn load_config() -> Result<TelePiConfig> {
         sherpa_onnx_num_threads,
         pi_session_path,
         pi_model,
+        pi_timeout_secs,
         config_source,
     })
+}
+
+/// Timeout for one pi turn, from `[pi] timeout_secs`; thirty minutes otherwise.
+fn resolve_pi_timeout(toml_config: &TomlConfig) -> u64 {
+    toml_config.pi.timeout_secs.unwrap_or(1800)
 }
 
 // ─── TOML File Resolution ────────────────────────────────────────────────────
@@ -339,6 +352,24 @@ mod tests {
         assert_eq!(ToolVerbosity::from_str_loose("errors-only"), ToolVerbosity::ErrorsOnly);
         assert_eq!(ToolVerbosity::from_str_loose("none"), ToolVerbosity::None);
         assert_eq!(ToolVerbosity::from_str_loose("garbage"), ToolVerbosity::Summary);
+    }
+
+    #[test]
+    fn test_toml_parse_timeout() {
+        let toml_str = r#"
+[pi]
+timeout_secs = 900
+"#;
+        let config: TomlConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.pi.timeout_secs, Some(900));
+    }
+
+    #[test]
+    fn test_timeout_defaults_to_thirty_minutes() {
+        let config: TomlConfig = toml::from_str("").unwrap();
+        assert_eq!(config.pi.timeout_secs, None);
+        let resolved = resolve_pi_timeout(&config);
+        assert_eq!(resolved, 1800);
     }
 
     #[test]

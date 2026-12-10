@@ -339,8 +339,9 @@ impl CliSession {
 
         let stdout = stdout.ok_or_else(|| TelePiError::PiProcess("no stdout from pi".into()))?;
 
-        // Wrap the entire streaming + wait in a 10-minute timeout
-        let timeout_result = tokio::time::timeout(Duration::from_secs(600), async {
+        // One turn may take long when it builds or tests; the limit is configurable.
+        let timeout_secs = self.config.pi_timeout_secs;
+        let timeout_result = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
             // Read JSON events line by line
             let mut accumulated_text = String::new();
             let mut tokens_in: u64 = 0;
@@ -514,15 +515,15 @@ impl CliSession {
         match timeout_result {
             Ok(result) => result,
             Err(_elapsed) => {
-                warn!("pi process timed out after 600s, killing: session_id={}", self.session_id);
+                warn!("pi process timed out, killing: session_id={} timeout_secs={}", self.session_id, timeout_secs);
                 let mut running = self.running_child.lock().await;
                 if let Some(ref mut child) = *running {
                     child.kill().await.ok();
                 }
                 *running = None;
-                Err(TelePiError::PiProcess(
-                    "pi process timed out after 10 minutes".into()
-                ))
+                Err(TelePiError::PiProcess(format!(
+                    "pi process timed out after {timeout_secs}s"
+                )))
             }
         }
     }
