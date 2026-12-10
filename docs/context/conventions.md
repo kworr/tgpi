@@ -5,11 +5,11 @@
 Single top-level error enum `TelePiError` in `src/error.rs` using `thiserror`.
 
 - Variants map 1:1 to domain areas: `MissingEnv`, `InvalidConfig`, `Telegram`, `PiSession`, `PiProcess`, `Voice`, `Install`, `Io`, `Http`, `Serde`, `Other`.
-- `#[from]` auto-conversions for `std::io::Error`, `reqwest::Error`, `serde_json::Error`, `anyhow::Error`.
+- `#[from]` auto-conversions for `std::io::Error`, `reqwest::Error`, `serde_json::Error`.
 - Manual `From<teloxide::RequestError>` impl (format-as-string) because teloxide's error doesn't implement `std::error::Error` in a way that satisfies `thiserror`'s `#[from]`.
 - Custom `Result<T>` alias: `pub type Result<T> = std::result::Result<T, TelePiError>`.
 - `to_friendly_error()` maps each variant to a user-facing string (strips internal prefixes). Used in bot handlers before sending messages.
-- **Inconsistency**: `anyhow::Result` used in `bot/mod.rs:run()` entrypoint; `teloxide::ResponseResult<()>` in command dispatch; typed `crate::error::Result` everywhere else.
+- `bot/mod.rs:run()` and every handler return the typed `crate::error::Result`; only `main()` returns `stacked_errors::Result`, where `.stack()?` adds call-site context. `teloxide::ResponseResult<()>` stays at the dispatch boundary, as teloxide requires.
 
 ## Config
 
