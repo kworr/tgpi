@@ -3,54 +3,72 @@ pub mod handler;
 pub mod keyboard;
 pub mod prompt_inbox;
 pub mod state;
+pub mod tg;
 pub mod transport;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use teloxide::prelude::*;
-use teloxide::types::UpdateKind;
 use log::{info, warn};
+use tgbot::handler::{LongPoll, UpdateHandler};
+use tgbot::types::{CallbackQuery, DeleteWebhook, Message, Update, UpdateType};
 
 use crate::config::TelePiConfig;
 use crate::pi::registry::SessionRegistry;
 
 use handler::HandlerState;
 
-/// Maximum retry attempts for 409 Conflict.
-const MAX_CONFLICT_RETRIES: u32 = 5;
-/// Delay between retry attempts.
-const CONFLICT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+/// Maximum retry attempts before giving up on polling.
+const MAX_POLL_RETRIES: u32 = 5;
+/// Delay between polling retries.
+const POLL_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Dispatch grouping key: one Telegram conversation (chat plus optional topic).
-///
-/// teloxide runs updates with the same distribution key in sequence and
-/// different keys concurrently. The default key is the chat id alone, which puts
-/// every topic of one forum supergroup behind a single Pi turn. Keying on the
-/// topic as well lets separate topics (separate Pi sessions) work at the same
-/// time, while each single conversation still processes its messages one by one.
-#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
-pub struct DispatchKey {
-    pub chat_id: i64,
-    pub thread_id: Option<i32>,
+/// Update handler: hands every update to a task so one conversation cannot
+/// block another, while the busy state keeps a single chat sequential.
+#[derive(Clone)]
+struct BotHandler {
+    tg: tgbot::api::Client,
+    state: HandlerState,
 }
 
-/// Distribution key for one update, matching `state::chat_key` semantics.
-pub fn distribution_key(update: &Update) -> Option<DispatchKey> {
-    let chat_id = update.chat()?.id.0;
-    let thread_id = match &update.kind {
-        UpdateKind::Message(message)
-        | UpdateKind::EditedMessage(message)
-        | UpdateKind::ChannelPost(message)
-        | UpdateKind::EditedChannelPost(message) => message.thread_id.map(|thread| thread.0.0),
-        UpdateKind::CallbackQuery(query) => query
-            .message
-            .as_ref()
-            .and_then(|message| message.regular_message())
-            .and_then(|message| message.thread_id.map(|thread| thread.0.0)),
-        _ => None,
-    };
-    Some(DispatchKey { chat_id, thread_id })
+impl UpdateHandler for BotHandler {
+    async fn handle(&self, update: Update) {
+        let this = self.clone();
+        smol::spawn(async move {
+            this.dispatch(update).await;
+        })
+        .detach();
+    }
+}
+
+impl BotHandler {
+    async fn dispatch(&self, update: Update) {
+        match update.update_type {
+            UpdateType::Message(msg) => self.dispatch_message(&msg).await,
+            UpdateType::CallbackQuery(query) => self.dispatch_callback(&query).await,
+            _ => {}
+        }
+    }
+
+    async fn dispatch_message(&self, msg: &Message) {
+        let result = match tg::text(msg).and_then(commands::Command::parse) {
+            Some(cmd) => commands::dispatch(&self.tg, msg, cmd, &self.state).await,
+            None if tg::is_voice(msg) => handler::voice_handler(&self.tg, msg, &self.state).await,
+            None if tg::is_image(msg) => handler::photo_handler(&self.tg, msg, &self.state).await,
+            None if tg::text(msg).is_some() => handler::text_handler(&self.tg, msg, &self.state).await,
+            None => Ok(()),
+        };
+
+        if let Err(e) = result {
+            warn!("update handling failed: error={}", e);
+        }
+    }
+
+    async fn dispatch_callback(&self, query: &CallbackQuery) {
+        if let Err(e) = commands::model::handle_model_callback(&self.tg, query, &self.state).await {
+            warn!("callback handling failed: error={}", e);
+        }
+    }
 }
 
 /// Build and run the Telegram bot.
@@ -70,29 +88,29 @@ pub async fn run(config: TelePiConfig) -> crate::error::Result<()> {
     let http_client = http_builder.build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
-    // Bot uses the same proxy-aware client
-    let bot = Bot::with_client(&config.telegram_bot_token, http_client.clone());
+    let tg = tgbot::api::Client::new(config.telegram_bot_token.clone())
+        .map_err(|e| crate::error::TelePiError::Telegram(format!("bad bot token: {e}")))?;
     let config = Arc::new(config);
 
     // Startup: retry until Telegram is reachable (network/proxy may be temporarily down)
     {
-        use std::time::Duration;
         let mut attempt = 0u32;
         loop {
             attempt += 1;
             let result = async {
-                bot.delete_webhook().send().await?;
+                tg.execute(DeleteWebhook::default()).await?;
                 info!("cleared existing webhook");
-                commands::register_menu(&bot).await?;
+                commands::register_menu(&tg).await?;
                 info!("registered telegram bot commands");
                 Ok::<(), crate::error::TelePiError>(())
-            }.await;
+            }
+            .await;
 
             match result {
                 Ok(()) => break,
                 Err(e) => {
-                    let delay = Duration::from_secs(4u64.saturating_pow(attempt.min(6)));
-                    warn!("startup failed, retrying...: error={} attempt={} retry_in={}", e, attempt, format!("{}s", delay.as_secs()));
+                    let delay = std::time::Duration::from_secs(4u64.saturating_pow(attempt.min(6)));
+                    warn!("startup failed, retrying...: error={} attempt={} retry_in={}", e, attempt, delay.as_secs());
                     smol::Timer::after(delay).await;
                 }
             }
@@ -110,58 +128,30 @@ pub async fn run(config: TelePiConfig) -> crate::error::Result<()> {
         model_lists: Arc::new(smol::lock::Mutex::new(HashMap::new())),
     };
 
-    let message_handler = Update::filter_message()
-        .branch(
-            dptree::entry()
-                .filter_command::<commands::Command>()
-                .endpoint(commands::dispatch),
-        )
-        .branch(
-            dptree::filter(|msg: Message| msg.voice().is_some() || msg.audio().is_some())
-                .endpoint(handler::voice_handler),
-        )
-        .branch(
-            dptree::filter(|msg: Message| msg.photo().is_some() || msg.document().is_some())
-                .endpoint(handler::photo_handler),
-        )
-        .branch(
-            dptree::filter(|msg: Message| msg.text().is_some())
-                .endpoint(handler::text_handler),
-        );
+    let bot_handler = BotHandler {
+        tg: tg.clone(),
+        state: handler_state,
+    };
 
-    let callback_handler = Update::filter_callback_query()
-        .endpoint(commands::model::handle_model_callback);
-
-    let handler = dptree::entry()
-        .branch(message_handler)
-        .branch(callback_handler);
     // Start prompt inbox polling if configured
-    let _inbox_handle = prompt_inbox::start_prompt_inbox_polling(
-        config.clone(),
-        handler_state.clone(),
-    );
-    // Retry loop for 409 Conflict (another bot instance polling)
+    if let Some(task) = prompt_inbox::start_prompt_inbox_polling(config.clone(), bot_handler.state.clone()) {
+        task.detach();
+    }
+
     let mut attempt = 0;
     loop {
         attempt += 1;
         info!("starting bot polling: attempt={}", attempt);
 
-        let mut dispatcher = Dispatcher::builder(bot.clone(), handler.clone())
-            .dependencies(dptree::deps![handler_state.clone()])
-            .distribution_function(distribution_key)
-            .enable_ctrlc_handler()
-            .build();
+        LongPoll::new(tg.clone(), bot_handler.clone()).run().await;
 
-        dispatcher.dispatch().await;
-
-        // If we reach here, polling stopped. Check if we should retry.
-        if attempt >= MAX_CONFLICT_RETRIES {
+        if attempt >= MAX_POLL_RETRIES {
             warn!("polling stopped after max retries: attempts={}", attempt);
             break;
         }
 
-        info!("polling stopped, retrying after delay: attempt={} delay_secs={}", attempt, CONFLICT_RETRY_DELAY.as_secs());
-        smol::Timer::after(CONFLICT_RETRY_DELAY).await;
+        info!("polling stopped, retrying after delay: attempt={} delay_secs={}", attempt, POLL_RETRY_DELAY.as_secs());
+        smol::Timer::after(POLL_RETRY_DELAY).await;
     }
 
     Ok(())
@@ -171,39 +161,29 @@ pub async fn run(config: TelePiConfig) -> crate::error::Result<()> {
 mod tests {
     use super::*;
 
-    fn parse(json: &str) -> Update {
-        serde_json::from_str(json).expect("valid update json")
-    }
-
-    fn topic_message(update_id: u64, thread_id: i32) -> Update {
-        parse(&format!(
-            r#"{{"update_id":{update_id},"message":{{"message_id":{thread_id},"date":1700000000,"chat":{{"id":-1001,"type":"supergroup","title":"T","is_forum":true}},"message_thread_id":{thread_id},"is_topic_message":true,"text":"hi"}}}}"#
-        ))
+    #[test]
+    fn test_chat_key_from_update_message() {
+        let update: Update = serde_json::from_str(
+            r#"{"update_id":1,"message":{"message_id":3,"date":1700000000,"chat":{"id":-1001,"type":"supergroup","title":"T","is_forum":true},"message_thread_id":7,"is_topic_message":true,"from":{"id":5,"is_bot":false,"first_name":"A"},"text":"hi"}}"#,
+        )
+        .expect("valid update json");
+        let UpdateType::Message(msg) = update.update_type else {
+            panic!("expected a message update")
+        };
+        assert_eq!(tg::chat_id(&msg), -1001);
+        assert_eq!(tg::thread_id(&msg), Some(7));
+        assert_eq!(tg::user_id(&msg), Some(5));
+        assert_eq!(tg::text(&msg), Some("hi"));
     }
 
     #[test]
-    fn distribution_key_separates_topics_of_one_chat() {
-        let first = distribution_key(&topic_message(1, 4)).expect("key");
-        let second = distribution_key(&topic_message(2, 7)).expect("key");
-        assert_eq!(first.chat_id, second.chat_id);
-        assert_ne!(first, second);
-    }
-
-    #[test]
-    fn distribution_key_groups_the_same_topic() {
-        let first = distribution_key(&topic_message(1, 4)).expect("key");
-        let second = distribution_key(&topic_message(2, 4)).expect("key");
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn distribution_key_falls_back_to_chat_without_topic() {
-        let update = parse(
-            r#"{"update_id":3,"message":{"message_id":1,"date":1700000000,"chat":{"id":42,"type":"private","first_name":"A"},"text":"hi"}}"#,
-        );
+    fn test_commands_parse() {
+        assert_eq!(commands::Command::parse("/model"), Some(commands::Command::Model));
         assert_eq!(
-            distribution_key(&update),
-            Some(DispatchKey { chat_id: 42, thread_id: None })
+            commands::Command::parse("/model@mauliebot gpt"),
+            Some(commands::Command::Model)
         );
+        assert_eq!(commands::Command::parse("hello"), None);
+        assert_eq!(commands::Command::parse("/nope"), None);
     }
 }

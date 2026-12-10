@@ -44,13 +44,9 @@ fn main() -> stacked_errors::Result<()> {
             // Proxy is now configured on reqwest::Client in bot/mod.rs
             // No need to set env vars
 
-            // Build tokio runtime
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-                .stack()?;
-
-            rt.block_on(async {
+            // smol drives the executor; async-compat gives reqwest the tokio
+            // reactor it needs underneath.
+            smol::block_on(async_compat::Compat::new(async {
                 // Initialize logging with config log level
                 env_logger::Builder::new()
                     .parse_filters(&cfg.log_level)
@@ -59,7 +55,7 @@ fn main() -> stacked_errors::Result<()> {
                 info!("loading configuration...: proxy={:?} log_level={}", cfg.proxy, cfg.log_level);
                 info!("configuration loaded: workspace={} allowed_users={}", cfg.workspace.display(), cfg.telegram_allowed_user_ids.len());
                 telepi::bot::run(cfg).await
-            })
+            }))
             .stack()?;
         }
         Some(Commands::Setup {
@@ -131,12 +127,7 @@ tool_verbosity = "summary"
             }
         }
         Some(Commands::Status) => {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .stack()?;
-
-            rt.block_on(async {
+            smol::block_on(async_compat::Compat::new(async {
                 let status = telepi::install::get_status().await;
                 println!("TelePi v{}", status.version);
                 println!();
@@ -169,7 +160,7 @@ tool_verbosity = "summary"
                         println!("Extension path: {}", path.display());
                     }
                 }
-            });
+            }));
         }
     }
 
