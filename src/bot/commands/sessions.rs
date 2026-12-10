@@ -23,39 +23,37 @@ pub async fn cmd_new(
     match state.sessions.get_or_create(&ctx).await {
         Ok(session) => {
             let info = session.info();
-            state
-                .store
-                .update(&key, |chat| {
-                    chat.session_path = Some(info.session_path.clone())
-                })
-                .await;
-            // The status message stays the same one, now tracking the new session.
-            if let Some(message_id) = state
-                .store
-                .get(&key)
-                .await
-                .and_then(|chat| chat.status_message_id)
-            {
-                crate::bot::status::refresh(
-                    bot,
-                    state,
-                    &key,
-                    tg::chat_id(msg),
-                    message_id,
-                    &info.session_path,
-                )
-                .await;
-            }
-            transport::send_in_html(
+            // The new session replaces the old status message: /new posts the fresh
+            // status line itself instead of a separate "New Session created" reply.
+            let posted = crate::bot::status::reset(
                 bot,
+                state,
+                &key,
                 tg::chat_id(msg),
                 tg::thread_id(msg),
-                format!(
-                    "✅ New session created.\nWorkspace: <code>{}</code>",
-                    info.workspace.display()
-                ),
+                &info.session_path,
             )
-            .await?;
+            .await;
+            if posted.is_none() {
+                // Without a posted status message (feature off, or Telegram refused it),
+                // /new still has to confirm itself.
+                state
+                    .store
+                    .update(&key, |chat| {
+                        chat.session_path = Some(info.session_path.clone())
+                    })
+                    .await;
+                transport::send_in_html(
+                    bot,
+                    tg::chat_id(msg),
+                    tg::thread_id(msg),
+                    format!(
+                        "✅ New session created.\nWorkspace: <code>{}</code>",
+                        info.workspace.display()
+                    ),
+                )
+                .await?;
+            }
         }
         Err(e) => {
             transport::send_in_html(

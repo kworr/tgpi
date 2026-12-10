@@ -63,7 +63,6 @@ telepi gateway restart  # Restart
 | `/retry` | Re-send last prompt |
 | `/model` | Show/set current AI model |
 | `/context` | Show session stats |
-| `/status` | Post or refresh the pinned status message |
 | `/tree` | View conversation tree |
 
 ## Configuration
@@ -99,7 +98,8 @@ poll_interval_secs = 5
 
 [status]
 # One pinned message per chat mirrors pi's status line:
-# ↑input ↓output R/W cache · CH cache hit · session cost · context use.
+# ↑input ↓output R/W cache · CH cache hit · session cost · context use;
+# the model and 📊 session tag sit on the second line.
 enabled = true
 # Tool steps between two status updates; 0 turns mid-turn updates off.
 update_every = 8
@@ -111,9 +111,16 @@ pin = true
 
 The status message is created on the first turn of a chat and pinned, so it stays at the
 top of the topic. Later turns edit that one message instead of pinning more. Its text is
-read from the pi session file: token totals, cache hit rate, session cost and context use.
-The context percentage is marked `~` because pi estimates the projected context more
-precisely than telepi's latest-response approximation.
+read from the pi session file: the model the session runs, token totals, cache hit rate,
+session cost and context use. The model and the 📊 session tag are printed at the end of
+a second line, and every number is monospaced. The context percentage is marked `~` because pi estimates the
+projected context more precisely than telepi's latest-response approximation.
+
+`/new` starts a fresh status message: the old one stays in the chat, the new one is posted
+and pinned for the new session, so `/new` answers with the fresh status line instead of a
+separate confirmation. A session that has not answered yet still renders its counters
+(`↑0 ↓0 $0.000 ?/?`); before the session file names a model, pi's default model from
+`settings.json` is shown.
 
 Chat bindings and status message ids live in `state.toml` (in the platform data
 directory, e.g. `~/.local/share/telepi/state.toml`).

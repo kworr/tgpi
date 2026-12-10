@@ -2,6 +2,8 @@
 //!
 //! Mirrors pi's interactive footer: token totals over the whole session, the cache hit
 //! rate of the latest response, session cost, and context use with the model's window.
+//! Unlike the footer, the counters are always printed, so a brand-new session reads
+//! `↑0 ↓0 $0.000` instead of starting out blank.
 //!
 //! Totals and the cache hit rate come straight from the session JSONL, exactly as pi
 //! sums them. Context use is an approximation: pi projects the whole branch and
@@ -33,17 +35,6 @@ pub struct StatusSnapshot {
     pub model: Option<String>,
 }
 
-impl StatusSnapshot {
-    /// Whether nothing is known yet: a brand-new session before its first response.
-    pub fn is_empty(&self) -> bool {
-        self.input == 0
-            && self.output == 0
-            && self.cache_read == 0
-            && self.cache_write == 0
-            && self.context_tokens.is_none()
-    }
-}
-
 /// Usage of one accounting unit: an assistant response, a tool result, a compaction.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 struct Usage {
@@ -65,6 +56,13 @@ impl Usage {
 /// Blocking: reads the session file and pi's model store. Call it from `smol::unblock`.
 pub fn snapshot(session_path: &Path, workspace: &Path) -> StatusSnapshot {
     let mut snapshot = read_session_status(session_path);
+    // A session that has not started yet will run pi's default model; showing it keeps
+    // the status line complete from the first post, with the right context window.
+    if snapshot.model.is_none() {
+        let (provider, model) = default_model();
+        snapshot.provider = provider;
+        snapshot.model = model;
+    }
     snapshot.auto_compact = auto_compact_enabled(workspace);
     snapshot.context_window =
         context_window(snapshot.provider.as_deref(), snapshot.model.as_deref());
@@ -174,44 +172,55 @@ fn string_field(value: &Value, key: &str) -> Option<String> {
     value.get(key).and_then(Value::as_str).map(String::from)
 }
 
-/// One status line, the way pi's footer renders it; empty when nothing is known yet.
+/// One status line, in pi's footer order.
+///
+/// Unlike the footer, the counters are always printed, so a fresh session reads
+/// `↑0 ↓0 $0.000` instead of a line that starts empty.
 pub fn render(snapshot: &StatusSnapshot) -> String {
+    render_with(snapshot, str::to_string)
+}
+
+/// The same line for a Telegram message, with every number in a `<code>` span.
+pub fn render_html(snapshot: &StatusSnapshot) -> String {
+    render_with(snapshot, |value| format!("<code>{value}</code>"))
+}
+
+/// The status line, with `wrap` applied to every numeric value.
+fn render_with(snapshot: &StatusSnapshot, wrap: impl Fn(&str) -> String) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if snapshot.input > 0 {
-        parts.push(format!("↑{}", format_tokens(snapshot.input)));
-    }
-    if snapshot.output > 0 {
-        parts.push(format!("↓{}", format_tokens(snapshot.output)));
-    }
+    parts.push(format!("↑{}", wrap(&format_tokens(snapshot.input))));
+    parts.push(format!("↓{}", wrap(&format_tokens(snapshot.output))));
     if snapshot.cache_read > 0 {
-        parts.push(format!("R{}", format_tokens(snapshot.cache_read)));
+        parts.push(format!("R{}", wrap(&format_tokens(snapshot.cache_read))));
     }
     if snapshot.cache_write > 0 {
-        parts.push(format!("W{}", format_tokens(snapshot.cache_write)));
+        parts.push(format!("W{}", wrap(&format_tokens(snapshot.cache_write))));
     }
     if (snapshot.cache_read > 0 || snapshot.cache_write > 0)
         && let Some(rate) = snapshot.cache_hit_rate
     {
-        parts.push(format!("CH{rate:.1}%"));
+        parts.push(format!("CH{}", wrap(&format!("{rate:.1}%"))));
     }
-    if snapshot.cost != 0.0 {
-        parts.push(format!("${:.3}", snapshot.cost));
-    }
+    parts.push(format!("${}", wrap(&format!("{:.3}", snapshot.cost))));
 
     let window = match snapshot.context_window.unwrap_or(0) {
         0 => "?".to_string(),
         window => format_tokens(window),
     };
-    let auto = if snapshot.auto_compact { " (auto)" } else { "" };
     parts.push(match snapshot.context_tokens {
         Some(tokens) if snapshot.context_window.unwrap_or(0) > 0 => {
             let percent = tokens as f64 / snapshot.context_window.unwrap_or(1) as f64 * 100.0;
-            format!("~{percent:.1}%/{window}{auto}")
+            format!("~{}", wrap(&format!("{percent:.1}%/{window}")))
         }
-        _ => format!("?/{window}{auto}"),
+        _ if snapshot.context_window.unwrap_or(0) > 0 => format!("?/{}", wrap(&window)),
+        _ => "?/?".to_string(),
     });
 
-    parts.join(" ")
+    let mut line = parts.join(" ");
+    if snapshot.auto_compact {
+        line.push_str(" (auto)");
+    }
+    line
 }
 
 /// Token counts the way pi formats them: `850`, `8.5k`, `34k`, `1.1M`, `12M`.
@@ -232,6 +241,15 @@ pub fn agent_dir() -> PathBuf {
         Ok(dir) if !dir.trim().is_empty() => paths::expand_home(dir.trim()),
         _ => paths::home_dir().join(".pi").join("agent"),
     }
+}
+
+/// Pi's default provider and model from its settings, when it names one.
+pub fn default_model() -> (Option<String>, Option<String>) {
+    let Some(value) = read_json_object(&agent_dir().join("settings.json")) else {
+        return (None, None);
+    };
+    let field = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
+    (field("defaultProvider"), field("defaultModel"))
 }
 
 /// Context window of `provider/model` from pi's model store, when it is listed there.
@@ -292,23 +310,11 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_snapshot_is_empty() {
-        assert!(StatusSnapshot::default().is_empty());
-        assert!(
-            !StatusSnapshot {
-                input: 1,
-                ..StatusSnapshot::default()
-            }
-            .is_empty()
-        );
-    }
-
-    #[test]
     fn test_empty_session_has_no_totals() {
         let file = write_session(&[]);
         let snapshot = read_session_status(file.path());
         assert_eq!(snapshot, StatusSnapshot::default());
-        assert_eq!(render(&snapshot), "?/?");
+        assert_eq!(render(&snapshot), "↑0 ↓0 $0.000 ?/?");
     }
 
     #[test]
@@ -369,6 +375,45 @@ mod tests {
         assert_eq!(
             render(&snapshot),
             "↑34k ↓20k R1.1M CH98.0% $0.042 ~5.1%/1.0M (auto)"
+        );
+    }
+
+    #[test]
+    fn test_render_html_wraps_every_number_in_code() {
+        let snapshot = StatusSnapshot {
+            input: 34_000,
+            output: 20_000,
+            cache_read: 1_100_000,
+            cache_write: 500,
+            cost: 0.042,
+            cache_hit_rate: Some(98.0),
+            context_tokens: Some(51_000),
+            context_window: Some(1_000_000),
+            auto_compact: true,
+            ..StatusSnapshot::default()
+        };
+        assert_eq!(
+            render_html(&snapshot),
+            "↑<code>34k</code> ↓<code>20k</code> R<code>1.1M</code> W<code>500</code> \
+             CH<code>98.0%</code> $<code>0.042</code> ~<code>5.1%/1.0M</code> (auto)"
+        );
+    }
+
+    #[test]
+    fn test_render_html_keeps_unknown_values_plain() {
+        let snapshot = StatusSnapshot {
+            context_tokens: Some(1_000),
+            context_window: Some(200_000),
+            ..StatusSnapshot::default()
+        };
+        assert_eq!(
+            render_html(&snapshot),
+            "↑<code>0</code> ↓<code>0</code> $<code>0.000</code> ~<code>0.5%/200k</code>"
+        );
+        let unknown = StatusSnapshot::default();
+        assert_eq!(
+            render_html(&unknown),
+            "↑<code>0</code> ↓<code>0</code> $<code>0.000</code> ?/?"
         );
     }
 
