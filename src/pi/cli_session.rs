@@ -7,7 +7,7 @@ use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::{mpsc, Mutex};
-use tracing::{error, info, warn};
+use log::{error, info, warn};
 
 use crate::config::TelePiConfig;
 use crate::error::{Result, TelePiError};
@@ -245,7 +245,7 @@ impl CliSession {
         // If we have a bootstrap session path, use it; otherwise create a new one
         let session_path = match bootstrap_session_path {
             Some(p) if p.exists() => {
-                info!(path = %p.display(), "using bootstrap session");
+                info!("using bootstrap session: path={}", p.display());
                 p
             }
             _ => {
@@ -303,11 +303,7 @@ impl CliSession {
         let pi_bin = which::which("pi")
             .map_err(|_| TelePiError::PiProcess("`pi` CLI not found on PATH".into()))?;
 
-        info!(
-            session_id = %self.session_id,
-            args = ?args,
-            "spawning pi CLI in streaming mode"
-        );
+        info!("spawning pi CLI in streaming mode: session_id={} args={:?}", self.session_id, args);
 
         let mut cmd = Command::new(&pi_bin);
         cmd.args(&args)
@@ -507,12 +503,7 @@ impl CliSession {
             text: accumulated_text.clone(),
         }).await.ok();
 
-        info!(
-            text_len = accumulated_text.len(),
-            tokens_in,
-            tokens_out,
-            "streaming complete"
-        );
+        info!("streaming complete: text_len={} tokens_in={} tokens_out={}", accumulated_text.len(), tokens_in, tokens_out);
 
             Ok(PromptResponse {
                 text: accumulated_text,
@@ -523,10 +514,7 @@ impl CliSession {
         match timeout_result {
             Ok(result) => result,
             Err(_elapsed) => {
-                warn!(
-                    session_id = %self.session_id,
-                    "pi process timed out after 600s, killing"
-                );
+                warn!("pi process timed out after 600s, killing: session_id={}", self.session_id);
                 let mut running = self.running_child.lock().await;
                 if let Some(ref mut child) = *running {
                     child.kill().await.ok();
@@ -616,7 +604,7 @@ impl PiSession for CliSession {
         let mut running = self.running_child.lock().await;
         if let Some(ref mut child) = *running {
             if let Some(pid) = child.id() {
-                info!(pid, "sending SIGTERM to pi process");
+                info!("sending SIGTERM to pi process: pid={}", pid);
                 // Send SIGTERM first, then SIGKILL if needed
                 #[cfg(unix)]
                 {
@@ -632,12 +620,12 @@ impl PiSession for CliSession {
     async fn set_model(&self, model: &str) -> Result<()> {
         let mut guard = self.model.lock().await;
         *guard = Some(model.to_string());
-        info!(model = model, "model set");
+        info!("model set: model={}", model);
         Ok(())
     }
 
     async fn dispose(&self) -> Result<()> {
-        info!(session_id = %self.session_id, "disposing session");
+        info!("disposing session: session_id={}", self.session_id);
         Ok(())
     }
 }

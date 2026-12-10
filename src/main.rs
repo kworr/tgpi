@@ -1,6 +1,5 @@
 use clap::Parser;
-use tracing::info;
-use tracing_subscriber::EnvFilter;
+use log::info;
 
 use telepi::cli::{Cli, Commands, GatewayCommand};
 use telepi::config;
@@ -51,16 +50,12 @@ fn main() -> anyhow::Result<()> {
 
             rt.block_on(async {
                 // Initialize logging with config log level
-                tracing_subscriber::fmt()
-                    .with_env_filter(EnvFilter::new(&cfg.log_level))
+                env_logger::Builder::new()
+                    .parse_filters(&cfg.log_level)
                     .init();
 
-                info!(proxy = ?cfg.proxy, log_level = %cfg.log_level, "loading configuration...");
-                info!(
-                    workspace = %cfg.workspace.display(),
-                    allowed_users = cfg.telegram_allowed_user_ids.len(),
-                    "configuration loaded"
-                );
+                info!("loading configuration...: proxy={:?} log_level={}", cfg.proxy, cfg.log_level);
+                info!("configuration loaded: workspace={} allowed_users={}", cfg.workspace.display(), cfg.telegram_allowed_user_ids.len());
                 telepi::bot::run(cfg).await
             })?;
         }

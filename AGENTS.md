@@ -45,7 +45,7 @@ Three-layer design: CLI entry (`main.rs`, `cli.rs`) → Bot layer (`bot/`) → S
 | HTTP Client | reqwest | 0.11 (json, multipart, stream, socks) |
 | CLI | clap | 4 (derive) |
 | Error Handling | thiserror + anyhow | 2 + 1 |
-| Logging | tracing + tracing-subscriber | 0.1 + 0.3 |
+| Logging | log + env_logger | 0.4 + 0.11 |
 | Config | dotenvy + toml | 0.15 + 0.8 |
 
 → [Full dependency analysis](docs/context/tech-stack.md)

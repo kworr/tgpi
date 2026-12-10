@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use teloxide::prelude::*;
 use tokio::sync::mpsc;
-use tracing::{error, info, warn};
+use log::{error, info, warn};
 
 use crate::bot::state::{self, BotChatState, ChatKey};
 use crate::bot::transport;
@@ -58,7 +58,7 @@ pub async fn text_handler(bot: Bot, msg: Message, state: HandlerState) -> Respon
     };
 
     if !state.config.is_allowed_user(user.id.0) {
-        warn!(user_id = user.id.0, "rejected unauthorized user");
+        warn!("rejected unauthorized user: user_id={}", user.id.0);
         transport::send_in(&bot, msg.chat.id, msg.thread_id, "⛔ You are not authorized to use this bot.")
             .await?;
         return Ok(());
@@ -73,7 +73,7 @@ pub async fn text_handler(bot: Bot, msg: Message, state: HandlerState) -> Respon
     }
 
     let prompt_text = text.to_string();
-    info!(chat_key = %key, prompt_len = prompt_text.len(), "received text prompt");
+    info!("received text prompt: chat_key={} prompt_len={}", key, prompt_text.len());
 
     state.chat_state.begin_processing(&key, &prompt_text).await;
     transport::send_typing(&bot, msg.chat.id).await.ok();
@@ -82,7 +82,7 @@ pub async fn text_handler(bot: Bot, msg: Message, state: HandlerState) -> Respon
     state.chat_state.end_processing(&key).await;
 
     if let Err(e) = result {
-        error!(error = %e, "failed to process prompt");
+        error!("failed to process prompt: error={}", e);
         transport::send_in(&bot, msg.chat.id, msg.thread_id, format!("❌ {}", to_friendly_error(&e)))
             .await
             .ok();
@@ -112,7 +112,7 @@ async fn download_with_retry(client: &reqwest::Client, url: &str) -> crate::erro
 
         if attempt < MAX_RETRIES - 1 {
             let delay = BASE_DELAY * (attempt + 1);
-            tracing::warn!(attempt = attempt + 1, delay = ?delay, "download failed, retrying...");
+            warn!("download failed, retrying...: attempt={} delay={:?}", attempt + 1, delay);
             tokio::time::sleep(delay).await;
         }
     }
@@ -175,14 +175,14 @@ pub async fn voice_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
         return Ok(());
     }
 
-    info!(path = %ogg_path.display(), "voice file downloaded");
+    info!("voice file downloaded: path={}", ogg_path.display());
 
     // Transcribe
     transport::edit_text(&bot, msg.chat.id, status_msg.id, "🎙️ Transcribing...").await.ok();
 
     match crate::voice::transcribe(&ogg_path).await {
         Ok(transcript) => {
-            info!(len = transcript.text.len(), "transcription complete");
+            info!("transcription complete: len={}", transcript.text.len());
             let preview = if transcript.text.chars().count() > 100 {
                 format!("{}...", transcript.text.chars().take(100).collect::<String>())
             } else {
@@ -202,13 +202,13 @@ pub async fn voice_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
             state.chat_state.end_processing(&key).await;
 
             if let Err(e) = result {
-                error!(error = %e, "failed to process voice prompt");
+                error!("failed to process voice prompt: error={}", e);
                 transport::send_in(&bot, msg.chat.id, msg.thread_id, format!("❌ {}", to_friendly_error(&e)))
                     .await.ok();
             }
         }
         Err(e) => {
-            error!(error = %e, "transcription failed");
+            error!("transcription failed: error={}", e);
             state.chat_state.end_transcribing(&key).await;
             transport::edit_text(
                 &bot, msg.chat.id, status_msg.id,
@@ -287,7 +287,7 @@ pub async fn photo_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
         return Ok(());
     };
 
-    info!(path = %img_path.display(), "photo file downloaded");
+    info!("photo file downloaded: path={}", img_path.display());
 
     state.chat_state.begin_processing(&key, &caption).await;
     transport::edit_text(&bot, msg.chat.id, status_msg.id, "📸 Processing image...").await.ok();
@@ -320,7 +320,7 @@ pub async fn photo_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
             transport::edit_text(&bot, msg.chat.id, thinking_msg.id, &formatted).await?;
         }
         Err(e) => {
-            error!(error = %e, "failed to process image prompt");
+            error!("failed to process image prompt: error={}", e);
             transport::send_in(&bot, msg.chat.id, msg.thread_id, format!("❌ {}", to_friendly_error(&e)))
                 .await.ok();
         }
@@ -332,7 +332,7 @@ pub async fn photo_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
 /// Record a failed streaming edit instead of discarding it silently.
 fn log_edit(result: Result<(), teloxide::RequestError>) {
     if let Err(e) = result {
-        warn!(error = %e, "streaming edit failed");
+        warn!("streaming edit failed: error={}", e);
     }
 }
 
@@ -433,7 +433,7 @@ async fn process_prompt(
                     if let Err(e) = transport::edit_text(&bot_clone, chat_id, msg_id, &formatted).await {
                         // This edit is the only copy of the answer: send it as a new
                         // message rather than leave the chat on a partial stream.
-                        warn!(error = %e, "final edit failed, sending the answer as a new message");
+                        warn!("final edit failed, sending the answer as a new message: error={}", e);
                         transport::send_text(&bot_clone, chat_id, thread_id, None, &formatted)
                             .await
                             .ok();
@@ -479,11 +479,11 @@ pub async fn abort_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
     match state.sessions.get_or_create(&ctx).await {
         Ok(session) => {
             if let Err(e) = session.abort().await {
-                warn!(error = %e, "abort failed");
+                warn!("abort failed: error={}", e);
             }
         }
         Err(e) => {
-            warn!(error = %e, "could not get session for abort");
+            warn!("could not get session for abort: error={}", e);
         }
     }
 
@@ -502,14 +502,14 @@ pub async fn retry_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
         return Ok(());
     };
 
-    info!(chat_key = %key, "retrying last prompt");
+    info!("retrying last prompt: chat_key={}", key);
 
     state.chat_state.begin_processing(&key, &last).await;
     let result = process_prompt(&bot, &msg, &state, &key, &last).await;
     state.chat_state.end_processing(&key).await;
 
     if let Err(e) = result {
-        error!(error = %e, "retry failed");
+        error!("retry failed: error={}", e);
         transport::send_in(&bot, msg.chat.id, msg.thread_id, format!("❌ {}", to_friendly_error(&e)))
             .await
             .ok();

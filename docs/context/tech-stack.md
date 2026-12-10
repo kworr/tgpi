@@ -51,9 +51,8 @@
 
 | Crate | Version Spec | Locked Version | Features | Purpose |
 |-------|-------------|----------------|----------|---------|
-| tracing | 0.1 | 0.1.44 | — | Structured logging macros |
-| tracing-subscriber | 0.3 | — | `env-filter` | Log output and filtering |
-| tracing-appender | 0.2 | — | — | File log output |
+| log | 0.4 | 0.4.35 | — | Logging facade and macros |
+| env_logger | 0.11 | 0.11.13 | — | Log output and `RUST_LOG`/level filter |
 
 ### Configuration
 
