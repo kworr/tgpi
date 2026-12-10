@@ -37,9 +37,11 @@ struct BotHandler {
 impl UpdateHandler for BotHandler {
     async fn handle(&self, update: Update) {
         let this = self.clone();
-        smol::spawn(async move {
+        // Every spawned task needs its own Compat wrapper: the smol worker that
+        // polls it has no Tokio reactor, and tgbot/reqwest need one.
+        smol::spawn(Compat::new(async move {
             this.dispatch(update).await;
-        })
+        }))
         .detach();
     }
 }
