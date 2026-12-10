@@ -59,7 +59,7 @@ pub async fn text_handler(bot: Bot, msg: Message, state: HandlerState) -> Respon
 
     if !state.config.is_allowed_user(user.id.0) {
         warn!(user_id = user.id.0, "rejected unauthorized user");
-        bot.send_message(msg.chat.id, "⛔ You are not authorized to use this bot.")
+        transport::send_in(&bot, msg.chat.id, msg.thread_id, "⛔ You are not authorized to use this bot.")
             .await?;
         return Ok(());
     }
@@ -67,7 +67,7 @@ pub async fn text_handler(bot: Bot, msg: Message, state: HandlerState) -> Respon
     let key = state::chat_key(msg.chat.id.0, msg.thread_id.clone());
 
     if state.chat_state.is_busy(&key).await {
-        bot.send_message(msg.chat.id, "⏳ Still processing the previous prompt. Use /abort to cancel.")
+        transport::send_in(&bot, msg.chat.id, msg.thread_id, "⏳ Still processing the previous prompt. Use /abort to cancel.")
             .await?;
         return Ok(());
     }
@@ -83,7 +83,7 @@ pub async fn text_handler(bot: Bot, msg: Message, state: HandlerState) -> Respon
 
     if let Err(e) = result {
         error!(error = %e, "failed to process prompt");
-        bot.send_message(msg.chat.id, format!("❌ {}", to_friendly_error(&e)))
+        transport::send_in(&bot, msg.chat.id, msg.thread_id, format!("❌ {}", to_friendly_error(&e)))
             .await
             .ok();
     }
@@ -132,14 +132,14 @@ pub async fn voice_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
     let key = state::chat_key(msg.chat.id.0, msg.thread_id.clone());
 
     if state.chat_state.is_busy(&key).await {
-        bot.send_message(msg.chat.id, "⏳ Still processing. Use /abort to cancel.")
+        transport::send_in(&bot, msg.chat.id, msg.thread_id, "⏳ Still processing. Use /abort to cancel.")
             .await?;
         return Ok(());
     }
 
     state.chat_state.begin_transcribing(&key).await;
 
-    let status_msg = bot.send_message(msg.chat.id, "🎙️ Downloading voice message...")
+    let status_msg = transport::send_in(&bot, msg.chat.id, msg.thread_id, "🎙️ Downloading voice message...")
         .await?;
 
     // Download the voice/audio file
@@ -203,7 +203,7 @@ pub async fn voice_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
 
             if let Err(e) = result {
                 error!(error = %e, "failed to process voice prompt");
-                bot.send_message(msg.chat.id, format!("❌ {}", to_friendly_error(&e)))
+                transport::send_in(&bot, msg.chat.id, msg.thread_id, format!("❌ {}", to_friendly_error(&e)))
                     .await.ok();
             }
         }
@@ -235,7 +235,7 @@ pub async fn photo_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
     let key = state::chat_key(msg.chat.id.0, msg.thread_id.clone());
 
     if state.chat_state.is_busy(&key).await {
-        bot.send_message(msg.chat.id, "⏳ Still processing. Use /abort to cancel.")
+        transport::send_in(&bot, msg.chat.id, msg.thread_id, "⏳ Still processing. Use /abort to cancel.")
             .await?;
         return Ok(());
     }
@@ -256,14 +256,14 @@ pub async fn photo_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
             match msg.document() {
                 Some(doc) => doc.file.id.clone(),
                 None => {
-                    bot.send_message(msg.chat.id, "❌ No image found.").await?;
+                    transport::send_in(&bot, msg.chat.id, msg.thread_id, "❌ No image found.").await?;
                     return Ok(());
                 }
             }
         }
     };
 
-    let status_msg = bot.send_message(msg.chat.id, "📸 Downloading image...").await?;
+    let status_msg = transport::send_in(&bot, msg.chat.id, msg.thread_id, "📸 Downloading image...").await?;
 
     // Download from Telegram
     let temp_dir = std::env::temp_dir().join("telepi");
@@ -304,7 +304,7 @@ pub async fn photo_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
         }
     };
 
-    let thinking_msg = bot.send_message(msg.chat.id, "🤔 Thinking...").await?;
+    let thinking_msg = transport::send_in(&bot, msg.chat.id, msg.thread_id, "🤔 Thinking...").await?;
 
     let result = session.prompt_with_images(&caption, &[img_path.clone()]).await;
 
@@ -321,7 +321,7 @@ pub async fn photo_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
         }
         Err(e) => {
             error!(error = %e, "failed to process image prompt");
-            bot.send_message(msg.chat.id, format!("❌ {}", to_friendly_error(&e)))
+            transport::send_in(&bot, msg.chat.id, msg.thread_id, format!("❌ {}", to_friendly_error(&e)))
                 .await.ok();
         }
     }
@@ -341,9 +341,7 @@ async fn process_prompt(
     let session = state.sessions.get_or_create(&ctx).await?;
 
     // Send initial message
-    let thinking_msg = bot
-        .send_message(msg.chat.id, "🤔 Thinking...")
-        .await?;
+    let thinking_msg = transport::send_in(&bot, msg.chat.id, msg.thread_id, "🤔 Thinking...").await?;
 
     // Create event channel
     let (tx, mut rx) = mpsc::channel::<PiEvent>(256);
@@ -457,7 +455,7 @@ pub async fn abort_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
     let key = state::chat_key(msg.chat.id.0, msg.thread_id.clone());
 
     if !state.chat_state.is_busy(&key).await {
-        bot.send_message(msg.chat.id, "Nothing to abort.").await?;
+        transport::send_in(&bot, msg.chat.id, msg.thread_id, "Nothing to abort.").await?;
         return Ok(());
     }
 
@@ -475,7 +473,7 @@ pub async fn abort_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
     }
 
     state.chat_state.end_processing(&key).await;
-    bot.send_message(msg.chat.id, "🛑 Aborted.").await?;
+    transport::send_in(&bot, msg.chat.id, msg.thread_id, "🛑 Aborted.").await?;
 
     Ok(())
 }
@@ -485,7 +483,7 @@ pub async fn retry_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
     let key = state::chat_key(msg.chat.id.0, msg.thread_id.clone());
 
     let Some(last) = state.chat_state.last_prompt(&key).await else {
-        bot.send_message(msg.chat.id, "No previous prompt to retry.").await?;
+        transport::send_in(&bot, msg.chat.id, msg.thread_id, "No previous prompt to retry.").await?;
         return Ok(());
     };
 
@@ -497,7 +495,7 @@ pub async fn retry_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
 
     if let Err(e) = result {
         error!(error = %e, "retry failed");
-        bot.send_message(msg.chat.id, format!("❌ {}", to_friendly_error(&e)))
+        transport::send_in(&bot, msg.chat.id, msg.thread_id, format!("❌ {}", to_friendly_error(&e)))
             .await
             .ok();
     }

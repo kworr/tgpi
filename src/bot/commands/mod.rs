@@ -7,6 +7,7 @@ use teloxide::prelude::*;
 use teloxide::utils::command::BotCommands;
 
 use crate::bot::handler::HandlerState;
+use crate::bot::transport;
 
 /// All TelePi bot commands.
 #[derive(BotCommands, Clone, Debug)]
@@ -65,7 +66,7 @@ pub async fn dispatch(bot: Bot, msg: Message, cmd: Command, state: HandlerState)
         Command::Start | Command::Help => {
             let user = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
             if !state.config.is_allowed_user(user) {
-                bot.send_message(msg.chat.id, "⛔ You are not authorized.").await?;
+                transport::send_in_html(&bot, msg.chat.id, msg.thread_id, "⛔ You are not authorized.").await?;
                 return Ok(());
             }
             send_welcome(&bot, &msg, &state).await?;
@@ -119,8 +120,7 @@ async fn send_welcome(bot: &Bot, msg: &Message, state: &HandlerState) -> Respons
          Send me a text message, voice note, or photo to interact with Pi."
     );
 
-    bot.send_message(msg.chat.id, text)
-        .parse_mode(teloxide::types::ParseMode::Html)
+    transport::send_in_html(&bot, msg.chat.id, msg.thread_id, text)
         .await?;
 
     Ok(())
