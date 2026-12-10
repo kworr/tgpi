@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use teloxide::prelude::*;
 use teloxide::types::UpdateKind;
-use tracing::{info, warn};
+use log::{info, warn};
 
 use crate::config::TelePiConfig;
 use crate::pi::registry::SessionRegistry;
@@ -63,7 +63,7 @@ pub async fn run(config: TelePiConfig) -> anyhow::Result<()> {
         match reqwest::Proxy::all(proxy) {
             Ok(p) => { http_builder = http_builder.proxy(p); }
             Err(e) => {
-                warn!(proxy = %proxy, error = %e, "invalid proxy, ignoring");
+                warn!("invalid proxy, ignoring: proxy={} error={}", proxy, e);
             }
         }
     }
@@ -92,12 +92,7 @@ pub async fn run(config: TelePiConfig) -> anyhow::Result<()> {
                 Ok(()) => break,
                 Err(e) => {
                     let delay = Duration::from_secs(4u64.saturating_pow(attempt.min(6)));
-                    warn!(
-                        error = %e,
-                        attempt = attempt,
-                        retry_in = %format!("{}s", delay.as_secs()),
-                        "startup failed, retrying..."
-                    );
+                    warn!("startup failed, retrying...: error={} attempt={} retry_in={}", e, attempt, format!("{}s", delay.as_secs()));
                     tokio::time::sleep(delay).await;
                 }
             }
@@ -149,7 +144,7 @@ pub async fn run(config: TelePiConfig) -> anyhow::Result<()> {
     let mut attempt = 0;
     loop {
         attempt += 1;
-        info!(attempt, "starting bot polling");
+        info!("starting bot polling: attempt={}", attempt);
 
         let mut dispatcher = Dispatcher::builder(bot.clone(), handler.clone())
             .dependencies(dptree::deps![handler_state.clone()])
@@ -161,15 +156,11 @@ pub async fn run(config: TelePiConfig) -> anyhow::Result<()> {
 
         // If we reach here, polling stopped. Check if we should retry.
         if attempt >= MAX_CONFLICT_RETRIES {
-            warn!(attempts = attempt, "polling stopped after max retries");
+            warn!("polling stopped after max retries: attempts={}", attempt);
             break;
         }
 
-        info!(
-            attempt,
-            delay_secs = CONFLICT_RETRY_DELAY.as_secs(),
-            "polling stopped, retrying after delay"
-        );
+        info!("polling stopped, retrying after delay: attempt={} delay_secs={}", attempt, CONFLICT_RETRY_DELAY.as_secs());
         tokio::time::sleep(CONFLICT_RETRY_DELAY).await;
     }
 

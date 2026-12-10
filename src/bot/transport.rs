@@ -1,3 +1,4 @@
+use log::warn;
 use teloxide::prelude::*;
 use teloxide::types::{ChatAction, ChatId, MessageId, ParseMode};
 
@@ -52,7 +53,7 @@ where
                 // Only retry on network errors, not API errors
                 if matches!(e, teloxide::RequestError::Network(_)) && attempt < MAX_RETRIES - 1 {
                     let delay = BASE_DELAY * (attempt + 1);
-                    tracing::warn!(attempt, delay = ?delay, error = %e, "request failed, retrying...");
+                    warn!("request failed, retrying...: attempt={} delay={:?} error={}", attempt, delay, e);
                     tokio::time::sleep(delay).await;
                     last_err = Some(e);
                 } else {
@@ -180,7 +181,7 @@ pub async fn edit_text(
     match edit_once(bot, chat_id, message_id, first, true).await {
         Ok(()) => Ok(()),
         Err(e) if is_parse_entity_error(&e) => {
-            tracing::warn!(error = %e, "HTML rejected, retrying edit as plain text");
+            warn!("HTML rejected, retrying edit as plain text: error={}", e);
             let plain = crate::format::strip_html_tags(first);
             edit_once(bot, chat_id, message_id, &plain, false).await
         }
@@ -212,7 +213,7 @@ async fn edit_once(
         Err(e) if is_not_modified(&e) => Ok(()),
         Err(e) => match retry_after(&e) {
             Some(secs) => {
-                tracing::warn!(seconds = secs, "Telegram rate limit on edit, waiting");
+                warn!("Telegram rate limit on edit, waiting: seconds={}", secs);
                 tokio::time::sleep(std::time::Duration::from_secs(secs as u64)).await;
                 match with_retry(attempt).await {
                     Ok(_) => Ok(()),

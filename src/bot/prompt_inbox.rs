@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use tokio::time::{interval, Duration};
-use tracing::{error, info};
+use log::{error, info};
 
 use crate::bot::handler::HandlerState;
 use crate::bot::state;
@@ -20,11 +20,7 @@ pub fn start_prompt_inbox_polling(
         return None;
     }
 
-    info!(
-        dir = %inbox_dir.display(),
-        interval_ms = interval_ms,
-        "starting prompt inbox polling"
-    );
+    info!("starting prompt inbox polling: dir={} interval_ms={}", inbox_dir.display(), interval_ms);
 
     let handle = tokio::spawn(async move {
         let mut ticker = interval(Duration::from_millis(interval_ms));
@@ -33,7 +29,7 @@ pub fn start_prompt_inbox_polling(
         loop {
             ticker.tick().await;
             if let Err(e) = poll_inbox_once(&inbox_dir, &state).await {
-                error!(error = %e, "prompt inbox: poll failed");
+                error!("prompt inbox: poll failed: error={}", e);
             }
         }
     });
@@ -80,7 +76,7 @@ async fn poll_inbox_once(inbox_dir: &PathBuf, state: &HandlerState) -> crate::er
         return Ok(false);
     }
 
-    info!(file = %path.display(), "processing inbox prompt");
+    info!("processing inbox prompt: file={}", path.display());
 
     state.chat_state.begin_processing(&default_key, &content).await;
 
@@ -88,7 +84,7 @@ async fn poll_inbox_once(inbox_dir: &PathBuf, state: &HandlerState) -> crate::er
     let session = match state.sessions.get_or_create(&ctx).await {
         Ok(s) => s,
         Err(e) => {
-            error!(error = %e, "failed to get session for inbox");
+            error!("failed to get session for inbox: error={}", e);
             state.chat_state.end_processing(&default_key).await;
             tokio::fs::remove_file(path).await?;
             return Ok(false);
@@ -97,7 +93,7 @@ async fn poll_inbox_once(inbox_dir: &PathBuf, state: &HandlerState) -> crate::er
 
     match session.prompt(&content).await {
         Ok(_) => info!("inbox prompt completed"),
-        Err(e) => error!(error = %e, "inbox prompt failed"),
+        Err(e) => error!("inbox prompt failed: error={}", e),
     }
 
     state.chat_state.end_processing(&default_key).await;
