@@ -1,9 +1,10 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use std::time::Duration;
-use smol::Timer;
+use async_compat::Compat;
 use log::{error, info};
+use smol::Timer;
+use std::time::Duration;
 
 use crate::bot::handler::HandlerState;
 use crate::bot::state;
@@ -21,16 +22,22 @@ pub fn start_prompt_inbox_polling(
         return None;
     }
 
-    info!("starting prompt inbox polling: dir={} interval_ms={}", inbox_dir.display(), interval_ms);
+    info!(
+        "starting prompt inbox polling: dir={} interval_ms={}",
+        inbox_dir.display(),
+        interval_ms
+    );
 
-    let handle = smol::spawn(async move {
+    // The inbox poller calls back into handlers that use reqwest (tgbot), so it
+    // needs the Tokio reactor that Compat provides.
+    let handle = smol::spawn(Compat::new(async move {
         loop {
             Timer::after(Duration::from_millis(interval_ms)).await;
             if let Err(e) = poll_inbox_once(&inbox_dir, &state).await {
                 error!("prompt inbox: poll failed: error={}", e);
             }
         }
-    });
+    }));
 
     Some(handle)
 }
