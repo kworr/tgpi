@@ -104,3 +104,9 @@ impl BotChatState {
         inner.last_prompts.get(key).cloned()
     }
 }
+
+impl Default for BotChatState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
