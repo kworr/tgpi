@@ -8,7 +8,7 @@ use tracing::{error, info, warn};
 use crate::bot::state::{self, BotChatState, ChatKey};
 use crate::bot::transport;
 use crate::config::TelePiConfig;
-use crate::format::escape_html;
+use crate::format::{escape_html, markdown_to_telegram_html};
 use crate::pi::registry::SessionRegistry;
 use crate::error::to_friendly_error;
 use crate::pi::session::PiEvent;
@@ -316,7 +316,7 @@ pub async fn photo_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
 
     match result {
         Ok(response) => {
-            let formatted = format!("<b>Pi:</b>\n{}", escape_html(&response.text));
+            let formatted = format!("<b>Pi:</b>\n{}", markdown_to_telegram_html(&response.text));
             transport::edit_text(&bot, msg.chat.id, thinking_msg.id, &formatted).await?;
         }
         Err(e) => {
@@ -371,7 +371,7 @@ async fn process_prompt(
                     if now.duration_since(last_edit_time).as_millis() >= debounce_ms {
                         let display = format!(
                             "<b>Pi:</b> 🔄\n{}",
-                            escape_html(&accumulated)
+                            markdown_to_telegram_html(&accumulated)
                         );
                         // Only edit if text actually changed
                         if display != last_edit_text {
@@ -391,7 +391,7 @@ async fn process_prompt(
                     } else {
                         format!(
                             "<b>Pi:</b> 🔄\n{}\n\n🔧 <i>{}</i>...",
-                            escape_html(&accumulated),
+                            markdown_to_telegram_html(&accumulated),
                             escape_html(&tool_name)
                         )
                     };
@@ -406,7 +406,7 @@ async fn process_prompt(
                     // Restore to accumulated text
                     let display = format!(
                         "<b>Pi:</b> 🔄\n{}",
-                        escape_html(&accumulated)
+                        markdown_to_telegram_html(&accumulated)
                     );
                     transport::edit_text(&bot_clone, chat_id, msg_id, &display).await.ok();
                     last_edit_text = display;
@@ -421,13 +421,13 @@ async fn process_prompt(
                 }
                 PiEvent::TurnEnd { text } => {
                     // Final edit with complete text
-                    let formatted = format!("<b>Pi:</b>\n{}", escape_html(&text));
+                    let formatted = format!("<b>Pi:</b>\n{}", markdown_to_telegram_html(&text));
                     transport::edit_text(&bot_clone, chat_id, msg_id, &formatted).await.ok();
                 }
                 PiEvent::Error { message } => {
                     let err_text = format!(
                         "<b>Pi:</b>\n{}\n\n❌ <i>{}</i>",
-                        escape_html(&accumulated),
+                        markdown_to_telegram_html(&accumulated),
                         escape_html(&message)
                     );
                     transport::edit_text(&bot_clone, chat_id, msg_id, &err_text).await.ok();
