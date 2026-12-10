@@ -131,7 +131,7 @@ error.rs ──► thiserror, anyhow, teloxide
    │           └─ stdout parsed line-by-line as JSON events
    │           └─ JsonEvent → PiEvent mapping via mpsc channel
    ├─ wait for edit task (5s timeout)
-   └─ format::escape_html(response) → transport::edit_text(final)
+   └─ format::markdown_to_telegram_html(response) → transport::edit_text(final)
 
 5. state.end_processing(key)
 ```

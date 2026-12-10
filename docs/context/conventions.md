@@ -37,7 +37,7 @@ src/
 ├── cli.rs           # clap derive (Commands enum)
 ├── config.rs        # TOML + env loading, TelePiConfig struct
 ├── error.rs         # TelePiError, Result alias, to_friendly_error()
-├── format.rs        # escape_html() — single utility function
+├── format.rs        # escape_html() + markdown_to_telegram_html() renderer
 ├── paths.rs         # Path constants + home_dir/expand_home/resolve_from_cwd helpers
 ├── bot/
 │   ├── mod.rs       # run() — builds teloxide Dispatcher

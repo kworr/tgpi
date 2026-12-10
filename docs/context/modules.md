@@ -109,7 +109,7 @@
 
 **paths:** `home_dir()`, `expand_home()`, `resolve_from_cwd()`, `default_config_dir/path()`, `default_systemd_user_dir()`, `default_log_dir()`, `DOCKER_WORKSPACE_PATH` (`"/workspace"`).
 
-**format:** `escape_html(text)` — replaces `&`, `<`, `>` for Telegram HTML parse mode.
+**format:** `escape_html(text)` — replaces `&`, `<`, `>` for Telegram HTML parse mode. `markdown_to_telegram_html(text)` — renders Markdown as Telegram HTML (code blocks, inline code, headings, bullet lists, horizontal rules, bold, italic, strikethrough, links, blockquotes, plus balanced literal Telegram tags); used for every Pi answer, streamed and final. `strip_html_tags(html)` — plain-text fallback for the rare case Telegram rejects a payload's entities.
 
 ---
 
