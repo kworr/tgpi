@@ -116,10 +116,8 @@ pub async fn send_text(
         }
 
         let bot = bot.clone();
-        let chat_id = chat_id;
         let chunk = chunk.clone();
         let reply_to = if i == 0 { reply_to } else { None };
-        let thread = thread;
         last_msg = Some(with_retry(|| {
             let mut s = bot.send_message(chat_id, chunk.clone()).parse_mode(ParseMode::Html);
             if let Some(thread) = thread {

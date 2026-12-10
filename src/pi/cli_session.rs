@@ -384,7 +384,7 @@ impl CliSession {
                                         tool_call_id: id,
                                     }).await.ok();
                                 }
-                                AssistantMessageEvent::ToolEnd { tool_call_id, is_error: _, .. } => {
+                                AssistantMessageEvent::ToolEnd { tool_call_id, .. } => {
                                     let id = tool_call_id.unwrap_or_else(|| "unknown".into());
                                     tx.send(PiEvent::ToolEnd {
                                         tool_call_id: id,
