@@ -54,7 +54,7 @@ pub fn distribution_key(update: &Update) -> Option<DispatchKey> {
 }
 
 /// Build and run the Telegram bot.
-pub async fn run(config: TelePiConfig) -> anyhow::Result<()> {
+pub async fn run(config: TelePiConfig) -> crate::error::Result<()> {
     // Build shared HTTP client with timeouts and proxy
     let mut http_builder = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
@@ -85,7 +85,7 @@ pub async fn run(config: TelePiConfig) -> anyhow::Result<()> {
                 info!("cleared existing webhook");
                 commands::register_menu(&bot).await?;
                 info!("registered telegram bot commands");
-                Ok::<(), anyhow::Error>(())
+                Ok::<(), crate::error::TelePiError>(())
             }.await;
 
             match result {

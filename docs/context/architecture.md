@@ -89,7 +89,7 @@ install/systemd.rs ──► paths
 voice/mod.rs ──► error
 format.rs ──► (standalone)
 paths.rs ──► dirs
-error.rs ──► thiserror, anyhow, teloxide
+error.rs ──► thiserror, stacked_errors, teloxide
 ```
 
 ## Data Flow: Telegram Message → Pi Response

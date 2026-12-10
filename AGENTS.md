@@ -44,7 +44,7 @@ Three-layer design: CLI entry (`main.rs`, `cli.rs`) → Bot layer (`bot/`) → S
 | Telegram Bot | teloxide | 0.13 (macros) |
 | HTTP Client | reqwest | 0.11 (json, multipart, stream, socks) |
 | CLI | clap | 4 (derive) |
-| Error Handling | thiserror + anyhow | 2 + 1 |
+| Error Handling | thiserror + stacked_errors | 2 + 0.8 |
 | Logging | log + env_logger | 0.4 + 0.11 |
 | Config | dotenvy + toml | 0.15 + 0.8 |
 

@@ -285,7 +285,6 @@ pub enum TelePiError {
     Io(std::io::Error),           // I/O error
     Http(reqwest::Error),         // HTTP client error
     Serde(serde_json::Error),     // JSON serialization error
-    Other(anyhow::Error),         // Catch-all
 }
 ```
 

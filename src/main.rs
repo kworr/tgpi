@@ -1,5 +1,6 @@
 use clap::Parser;
 use log::info;
+use stacked_errors::StackableErr;
 
 use telepi::cli::{Cli, Commands, GatewayCommand};
 use telepi::config;
@@ -30,12 +31,12 @@ fn kill_existing_processes() {
     std::thread::sleep(std::time::Duration::from_secs(1));
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> stacked_errors::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
         Some(Commands::Start) | None => {
-            let cfg = config::load_config()?;
+            let cfg = config::load_config().stack()?;
 
             // Clean up any previous instances
             kill_existing_processes();
@@ -46,7 +47,8 @@ fn main() -> anyhow::Result<()> {
             // Build tokio runtime
             let rt = tokio::runtime::Builder::new_multi_thread()
                 .enable_all()
-                .build()?;
+                .build()
+                .stack()?;
 
             rt.block_on(async {
                 // Initialize logging with config log level
@@ -57,7 +59,8 @@ fn main() -> anyhow::Result<()> {
                 info!("loading configuration...: proxy={:?} log_level={}", cfg.proxy, cfg.log_level);
                 info!("configuration loaded: workspace={} allowed_users={}", cfg.workspace.display(), cfg.telegram_allowed_user_ids.len());
                 telepi::bot::run(cfg).await
-            })?;
+            })
+            .stack()?;
         }
         Some(Commands::Setup {
             bot_token: _,
@@ -130,7 +133,8 @@ tool_verbosity = "summary"
         Some(Commands::Status) => {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
-                .build()?;
+                .build()
+                .stack()?;
 
             rt.block_on(async {
                 let status = telepi::install::get_status().await;

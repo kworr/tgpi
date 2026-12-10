@@ -45,7 +45,7 @@
 | Crate | Version Spec | Locked Version | Purpose |
 |-------|-------------|----------------|---------|
 | thiserror | 2 | 2.0.18 | Custom error type derive |
-| anyhow | 1 | 1.0.102 | Ad-hoc error context |
+| stacked_errors | 0.8 | 0.8.0 | Error context and software backtraces |
 
 ### Logging
 
