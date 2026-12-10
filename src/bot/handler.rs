@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use teloxide::prelude::*;
-use tokio::sync::mpsc;
+use smol::channel as mpsc;
 use log::{error, info, warn};
 
 use crate::bot::state::{self, BotChatState, ChatKey};
@@ -22,7 +22,7 @@ pub struct HandlerState {
     /// Shared HTTP client with timeouts and proxy configured.
     pub http: reqwest::Client,
     /// Model lists cached per chat for callback handling.
-    pub model_lists: Arc<tokio::sync::Mutex<HashMap<ChatKey, Vec<crate::pi::cli_session::ModelInfo>>>>,
+    pub model_lists: Arc<smol::lock::Mutex<HashMap<ChatKey, Vec<crate::pi::cli_session::ModelInfo>>>>,
 }
 
 impl HandlerState {
@@ -113,7 +113,7 @@ async fn download_with_retry(client: &reqwest::Client, url: &str) -> crate::erro
         if attempt < MAX_RETRIES - 1 {
             let delay = BASE_DELAY * (attempt + 1);
             warn!("download failed, retrying...: attempt={} delay={:?}", attempt + 1, delay);
-            tokio::time::sleep(delay).await;
+            smol::Timer::after(delay).await;
         }
     }
 
@@ -155,7 +155,7 @@ pub async fn voice_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
 
     // Download from Telegram
     let temp_dir = std::env::temp_dir().join("telepi");
-    tokio::fs::create_dir_all(&temp_dir).await.ok();
+    smol::fs::create_dir_all(&temp_dir).await.ok();
     let ogg_path = temp_dir.join(format!("voice_{}.ogg", msg.id));
     let tg_file = bot.get_file(&file_id).await?;
     let path = tg_file.path;
@@ -169,7 +169,7 @@ pub async fn voice_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
             return Ok(());
         }
     };
-    if let Err(e) = tokio::fs::write(&ogg_path, &resp).await {
+    if let Err(e) = smol::fs::write(&ogg_path, &resp).await {
         state.chat_state.end_transcribing(&key).await;
         transport::edit_text(&bot, msg.chat.id, status_msg.id, &format!("❌ File write failed: {e}")).await.ok();
         return Ok(());
@@ -218,7 +218,7 @@ pub async fn voice_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
     }
 
     // Cleanup temp file
-    tokio::fs::remove_file(&ogg_path).await.ok();
+    smol::fs::remove_file(&ogg_path).await.ok();
 
     Ok(())
 }
@@ -267,7 +267,7 @@ pub async fn photo_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
 
     // Download from Telegram
     let temp_dir = std::env::temp_dir().join("telepi");
-    tokio::fs::create_dir_all(&temp_dir).await.ok();
+    smol::fs::create_dir_all(&temp_dir).await.ok();
     let img_path = temp_dir.join(format!("photo_{}.jpg", msg.id));
     let tg_file = bot.get_file(&file_id).await?;
     let path = tg_file.path;
@@ -281,7 +281,7 @@ pub async fn photo_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
             return Ok(());
         }
     };
-    if let Err(e) = tokio::fs::write(&img_path, &resp).await {
+    if let Err(e) = smol::fs::write(&img_path, &resp).await {
         state.chat_state.end_processing(&key).await;
         transport::edit_text(&bot, msg.chat.id, status_msg.id, &format!("❌ File write failed: {e}")).await.ok();
         return Ok(());
@@ -310,7 +310,7 @@ pub async fn photo_handler(bot: Bot, msg: Message, state: HandlerState) -> Respo
 
 
     // Cleanup temp file
-    tokio::fs::remove_file(&img_path).await.ok();
+    smol::fs::remove_file(&img_path).await.ok();
 
     state.chat_state.end_processing(&key).await;
 
@@ -351,14 +351,14 @@ async fn process_prompt(
     let thinking_msg = transport::send_in(bot, msg.chat.id, msg.thread_id, "🤔 Thinking...").await?;
 
     // Create event channel
-    let (tx, mut rx) = mpsc::channel::<PiEvent>(256);
+    let (tx, rx) = mpsc::bounded::<PiEvent>(256);
 
     // Spawn a task to handle streaming edits
     let bot_clone = bot.clone();
     let chat_id = msg.chat.id;
     let thread_id = msg.thread_id;
     let msg_id = thinking_msg.id;
-    let edit_task = tokio::spawn(async move {
+    let edit_task = smol::spawn(async move {
         let mut accumulated = String::new();
         let mut last_edit_time = std::time::Instant::now();
         let mut last_edit_text = String::new();
@@ -366,7 +366,7 @@ async fn process_prompt(
         let mut _current_tool: Option<String> = None;
         let mut tool_output_lines: Vec<String> = Vec::new();
 
-        while let Some(event) = rx.recv().await {
+        while let Ok(event) = rx.recv().await {
             match event {
                 PiEvent::ThinkingDelta { .. } => {
                     // Don't show thinking in Telegram — too noisy
@@ -455,10 +455,14 @@ async fn process_prompt(
     let result = session.prompt_streaming(prompt, tx).await;
 
     // Wait for the edit task to finish processing remaining events
-    let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        edit_task,
-    ).await;
+    let _ = smol::future::or(
+        async {
+            smol::Timer::after(std::time::Duration::from_secs(5)).await;
+            None
+        },
+        async { Some(edit_task.await) },
+    )
+    .await;
 
     result?;
 

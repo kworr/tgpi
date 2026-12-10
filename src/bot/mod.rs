@@ -93,7 +93,7 @@ pub async fn run(config: TelePiConfig) -> crate::error::Result<()> {
                 Err(e) => {
                     let delay = Duration::from_secs(4u64.saturating_pow(attempt.min(6)));
                     warn!("startup failed, retrying...: error={} attempt={} retry_in={}", e, attempt, format!("{}s", delay.as_secs()));
-                    tokio::time::sleep(delay).await;
+                    smol::Timer::after(delay).await;
                 }
             }
         }
@@ -107,7 +107,7 @@ pub async fn run(config: TelePiConfig) -> crate::error::Result<()> {
         sessions,
         chat_state,
         http: http_client,
-        model_lists: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        model_lists: Arc::new(smol::lock::Mutex::new(HashMap::new())),
     };
 
     let message_handler = Update::filter_message()
@@ -161,7 +161,7 @@ pub async fn run(config: TelePiConfig) -> crate::error::Result<()> {
         }
 
         info!("polling stopped, retrying after delay: attempt={} delay_secs={}", attempt, CONFLICT_RETRY_DELAY.as_secs());
-        tokio::time::sleep(CONFLICT_RETRY_DELAY).await;
+        smol::Timer::after(CONFLICT_RETRY_DELAY).await;
     }
 
     Ok(())

@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use tokio::sync::mpsc;
+use smol::channel as mpsc;
 
 /// Identifies a Telegram chat context that owns a Pi session.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
