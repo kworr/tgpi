@@ -4,18 +4,20 @@
 //! line stays visible at the top of the topic. Later turns edit that message instead of
 //! posting more pins, and every `status.update_every` tool steps the text is refreshed.
 //! `/new` starts a new session, so it drops the stored id and posts a new message: the
-//! text doubles as the confirmation, and the old message stays where it is.
+//! text doubles as the confirmation, and the old message stays where it is. Telegram
+//! also posts a service message about the pin; the update handler deletes it, so the
+//! chat shows the status line alone.
 
 use std::path::Path;
 
 use log::{info, warn};
 use tgbot::api::{Client, ExecuteError};
-use tgbot::types::PinChatMessage;
+use tgbot::types::{DeleteMessage, Message, PinChatMessage};
 
 use crate::bot::handler::HandlerState;
 use crate::bot::state::ChatKey;
 use crate::bot::{
-    transport,
+    tg, topic, transport,
     transport::{ChatId, MessageId, ThreadId},
 };
 use crate::format::escape_html;
@@ -82,39 +84,53 @@ pub async fn ensure(
     thread: Option<ThreadId>,
     session_path: &Path,
 ) -> Option<MessageId> {
+    let stored = state.store.get(key).await;
+    let snapshot = snapshot_of(state, session_path).await;
+    // The topic title follows the session name whether or not the status line is on.
+    topic::sync(
+        bot,
+        state,
+        key,
+        chat,
+        thread,
+        snapshot.session_name.as_deref(),
+    )
+    .await;
     if !state.config.status_enabled {
         return None;
     }
+    let text = status_text(&snapshot, session_path);
 
-    let stored = state.store.get(key).await;
-    let text = refresh_text(state, session_path).await;
-
-    let message_id = match stored.as_ref().and_then(|chat| chat.status_message_id) {
+    match stored.as_ref().and_then(|chat| chat.status_message_id) {
         Some(message_id) => match transport::edit_text(bot, chat, message_id, &text).await {
-            Ok(()) => message_id,
+            Ok(()) => {
+                state
+                    .store
+                    .update(key, |chat| {
+                        chat.session_path = Some(session_path.to_path_buf());
+                        chat.status_message_id = Some(message_id);
+                    })
+                    .await;
+                Some(message_id)
+            }
             Err(e) if is_missing_message(&e) => {
                 info!(
                     "status message is gone, posting a new one: key={} message_id={}",
                     key, message_id
                 );
-                create(bot, state, chat, thread, &text).await?
+                create(bot, state, key, chat, thread, session_path, &text).await
             }
             Err(e) => {
                 warn!("cannot edit status message: key={} error={}", key, e);
-                message_id
+                state
+                    .store
+                    .update(key, |chat| chat.status_message_id = Some(message_id))
+                    .await;
+                Some(message_id)
             }
         },
-        None => create(bot, state, chat, thread, &text).await?,
-    };
-
-    state
-        .store
-        .update(key, |chat| {
-            chat.session_path = Some(session_path.to_path_buf());
-            chat.status_message_id = Some(message_id);
-        })
-        .await;
-    Some(message_id)
+        None => create(bot, state, key, chat, thread, session_path, &text).await,
+    }
 }
 
 /// Start a fresh status message for a new session.
@@ -145,20 +161,17 @@ pub async fn reset(
         .await;
 
     let text = refresh_text(state, session_path).await;
-    let message_id = create(bot, state, chat, thread, &text).await?;
-    state
-        .store
-        .update(key, |chat| chat.status_message_id = Some(message_id))
-        .await;
-    Some(message_id)
+    create(bot, state, key, chat, thread, session_path, &text).await
 }
 
 /// Post a status message and pin it.
 async fn create(
     bot: &Client,
     state: &HandlerState,
+    key: &ChatKey,
     chat: ChatId,
     thread: Option<ThreadId>,
+    session_path: &Path,
     text: &str,
 ) -> Option<MessageId> {
     let message = match transport::send_in_html(bot, chat, thread, text).await {
@@ -168,6 +181,15 @@ async fn create(
             return None;
         }
     };
+    // The id is stored before the pin: the pin notice can reach the update handler
+    // before the pin call returns, and the notice is matched against this id.
+    state
+        .store
+        .update(key, |chat| {
+            chat.session_path = Some(session_path.to_path_buf());
+            chat.status_message_id = Some(message.id);
+        })
+        .await;
     if state.config.status_pin
         && let Err(e) = pin(bot, chat, message.id).await
     {
@@ -177,6 +199,27 @@ async fn create(
         );
     }
     Some(message.id)
+}
+
+/// Delete the service message Telegram posts when the status message is pinned.
+///
+/// `pinChatMessage` answers with `true`, not with that notice, so the notice is matched
+/// by the message it announces: only a notice about a status message is removed.
+pub async fn drop_pin_notice(bot: &Client, state: &HandlerState, msg: &Message, pinned: MessageId) {
+    if state.store.status_owner(pinned).await.is_none() {
+        return;
+    }
+    let chat = tg::chat_id(msg);
+    match bot.execute(DeleteMessage::new(chat, msg.id)).await {
+        Ok(_) => info!(
+            "deleted the status pin notice: chat={} notice_id={} pinned_id={}",
+            chat, msg.id, pinned
+        ),
+        Err(e) => warn!(
+            "cannot delete the status pin notice: chat={} notice_id={} error={}",
+            chat, msg.id, e
+        ),
+    }
 }
 
 /// Pin a message without notifying the chat members.
@@ -192,13 +235,24 @@ pub async fn refresh(
     state: &HandlerState,
     key: &ChatKey,
     chat: ChatId,
+    thread: Option<ThreadId>,
     message_id: MessageId,
     session_path: &Path,
 ) {
+    let snapshot = snapshot_of(state, session_path).await;
+    topic::sync(
+        bot,
+        state,
+        key,
+        chat,
+        thread,
+        snapshot.session_name.as_deref(),
+    )
+    .await;
     if !state.config.status_enabled {
         return;
     }
-    let text = refresh_text(state, session_path).await;
+    let text = status_text(&snapshot, session_path);
     if let Err(e) = transport::edit_text(bot, chat, message_id, &text).await {
         warn!("status update failed: key={} error={}", key, e);
     }
@@ -206,10 +260,15 @@ pub async fn refresh(
 
 /// The status text for `session_path`, read off the event loop.
 async fn refresh_text(state: &HandlerState, session_path: &Path) -> String {
+    let snapshot = snapshot_of(state, session_path).await;
+    status_text(&snapshot, session_path)
+}
+
+/// The status snapshot of `session_path`, read off the event loop.
+async fn snapshot_of(state: &HandlerState, session_path: &Path) -> status::StatusSnapshot {
     let path = session_path.to_path_buf();
     let workspace = state.config.workspace.clone();
-    let snapshot = smol::unblock(move || status::snapshot(&path, &workspace)).await;
-    status_text(&snapshot, session_path)
+    smol::unblock(move || status::snapshot(&path, &workspace)).await
 }
 
 /// Whether Telegram says the message no longer exists.
