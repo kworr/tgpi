@@ -472,6 +472,7 @@ pub async fn photo_handler(
 
     state.chat_state.end_processing(&key).await;
 
+    name_session(&info.session_path).await;
     if let Some(message_id) = status_id {
         status::refresh(
             bot,
@@ -480,6 +481,16 @@ pub async fn photo_handler(
             tg::chat_id(msg),
             tg::thread_id(msg),
             message_id,
+            &info.session_path,
+        )
+        .await;
+    } else {
+        status::sync_topic(
+            bot,
+            state,
+            &key,
+            tg::chat_id(msg),
+            tg::thread_id(msg),
             &info.session_path,
         )
         .await;
@@ -741,6 +752,8 @@ async fn process_prompt(
     .await;
 
     // The turn is over: bring the status line up to date, also after a failure.
+    // A fresh session takes its name from the first prompt, which renames its topic.
+    name_session(&info.session_path).await;
     if let Some(message_id) = status_id {
         status::refresh(
             bot,
@@ -752,11 +765,21 @@ async fn process_prompt(
             &info.session_path,
         )
         .await;
+    } else {
+        status::sync_topic(bot, state, key, chat_id, thread_id, &info.session_path).await;
     }
 
     result?;
 
     Ok(())
+}
+
+/// Name the session after its first prompt, unless it already has a name.
+///
+/// pi does that only in ACP mode; in `--mode json` the topic would stay untitled.
+async fn name_session(session_path: &std::path::Path) {
+    let path = session_path.to_path_buf();
+    smol::unblock(move || crate::title::auto_title(&path)).await;
 }
 
 /// Teloxide endpoint: handle /abort command.

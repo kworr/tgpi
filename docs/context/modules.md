@@ -11,6 +11,8 @@
 | error | `src/error.rs` | Error types (thiserror), friendly display |
 | format | `src/format.rs` | HTML escaping for Telegram |
 | paths | `src/paths.rs` | Platform-aware path resolution |
+| title | `src/title.rs` | Auto-names a session from its first prompt (`session_info` entry) |
+| status | `src/status.rs` | Status snapshot from a session JSONL (tokens, cost, context, name) |
 | main | `src/main.rs` | Entrypoint, tokio runtime, proxy setup, process cleanup |
 
 ---

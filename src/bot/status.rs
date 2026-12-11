@@ -229,6 +229,30 @@ pub async fn pin(bot: &Client, chat: ChatId, message_id: MessageId) -> Result<()
     Ok(())
 }
 
+/// Rename the forum topic to the session name, when the two differ.
+///
+/// The end of a turn calls this when no status message is kept, so the auto-title of a
+/// fresh session reaches the topic whether or not the status line is on.
+pub async fn sync_topic(
+    bot: &Client,
+    state: &HandlerState,
+    key: &ChatKey,
+    chat: ChatId,
+    thread: Option<ThreadId>,
+    session_path: &Path,
+) {
+    let snapshot = snapshot_of(state, session_path).await;
+    topic::sync(
+        bot,
+        state,
+        key,
+        chat,
+        thread,
+        snapshot.session_name.as_deref(),
+    )
+    .await;
+}
+
 /// Refresh the stored status message after the session moved on.
 pub async fn refresh(
     bot: &Client,
