@@ -129,6 +129,40 @@ pub async fn send_text(
     Ok(last.expect("at least one chunk"))
 }
 
+/// Send text as new messages, split at the Telegram limit.
+///
+/// HTML is tried first; a payload Telegram rejects is resent as plain text, so
+/// no piece of an answer is lost. Nothing is edited: every piece stays final.
+pub async fn send_html_split(
+    bot: &Client,
+    chat: ChatId,
+    thread: Option<ThreadId>,
+    text: &str,
+) -> Result<Option<Message>, ExecuteError> {
+    let mut last = None;
+    for chunk in split_text(text, TELEGRAM_MESSAGE_LIMIT) {
+        let input = InputText::from(chunk.clone()).with_format(ParseMode::Html);
+        let mut request = SendMessage::new(ChatPeerId::from(chat), input);
+        if let Some(thread) = thread {
+            request = request.with_message_thread_id(thread);
+        }
+        match bot.execute(request).await {
+            Ok(message) => last = Some(message),
+            Err(e) if is_parse_error(&e) => {
+                warn!("HTML rejected, sending the piece as plain text: error={}", e);
+                let plain = InputText::from(crate::format::strip_html_tags(&chunk));
+                let mut request = SendMessage::new(ChatPeerId::from(chat), plain);
+                if let Some(thread) = thread {
+                    request = request.with_message_thread_id(thread);
+                }
+                last = Some(bot.execute(request).await?);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(last)
+}
+
 /// Edit an existing message's text.
 ///
 /// tgbot's client retries rate limits itself. A rejected HTML payload is

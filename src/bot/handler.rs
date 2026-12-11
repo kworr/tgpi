@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_compat::Compat;
 use log::{error, info, warn};
@@ -512,7 +512,7 @@ pub async fn photo_handler(
 
     match result {
         Ok(response) => {
-            let formatted = progress::answer(&response.text);
+            let formatted = progress::answer_body(&response.text);
             transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), formatted).await?;
         }
         Err(e) => {
@@ -619,80 +619,44 @@ async fn send_tool(
     first
 }
 
-/// The answer message id shared with the streaming task: 0 while none is posted.
-type AnswerSlot = Arc<AtomicI64>;
-
-/// Send the answer, falling back to plain text when Telegram rejects the HTML.
-async fn send_answer(
-    bot: &Client,
-    chat_id: i64,
-    thread_id: Option<i64>,
-    text: &str,
-) -> Option<transport::MessageId> {
-    match transport::send_in_html(bot, chat_id, thread_id, text).await {
-        Ok(message) => Some(message.id),
+/// Post one piece of the streamed answer as its own message.
+///
+/// There is no placeholder and no edit: a piece that went out stays as it is and
+/// the next piece is a new message, so the latest text is always at the bottom.
+/// Returns whether the piece reached the chat.
+async fn post_answer(bot: &Client, chat_id: i64, thread_id: Option<i64>, text: &str) -> bool {
+    match transport::send_html_split(bot, chat_id, thread_id, text).await {
+        Ok(Some(message)) => {
+            info!(
+                "answer piece posted: message_id={} text_len={}",
+                message.id,
+                text.len()
+            );
+            true
+        }
+        Ok(None) => false,
         Err(e) => {
-            warn!("HTML answer rejected, sending it as plain text: error={}", e);
-            let plain = crate::format::strip_html_tags(text);
-            match transport::send_in(bot, chat_id, thread_id, plain).await {
-                Ok(message) => Some(message.id),
-                Err(e) => {
-                    warn!("failed to post the answer: error={}", e);
-                    None
-                }
-            }
+            warn!("failed to post an answer piece: error={}", e);
+            false
         }
     }
 }
 
-/// Post the streamed answer, editing it on later calls: the first text creates
-/// the message, so the answer lands below the reasoning and tool notifications.
-async fn show_answer(
+/// Post the text left in the buffer, when there is any.
+async fn flush_text(
     bot: &Client,
     chat_id: i64,
     thread_id: Option<i64>,
-    message_id: &AtomicI64,
-    text: &str,
+    pending: &mut String,
+    posted: &AtomicBool,
 ) {
-    let id = message_id.load(Ordering::Relaxed);
-    if id != 0 {
-        log_edit(transport::edit_text(bot, chat_id, id, text).await);
-    } else if let Some(id) = send_answer(bot, chat_id, thread_id, text).await {
-        message_id.store(id, Ordering::Relaxed);
-    }
-}
-
-/// Post or edit the final answer; a failed edit falls back to a new message.
-async fn finish_answer(
-    bot: &Client,
-    chat_id: i64,
-    thread_id: Option<i64>,
-    message_id: &AtomicI64,
-    text: &str,
-) {
-    let id = message_id.load(Ordering::Relaxed);
-    if id == 0 {
-        if let Some(id) = send_answer(bot, chat_id, thread_id, text).await {
-            message_id.store(id, Ordering::Relaxed);
-        }
+    if pending.trim().is_empty() {
+        pending.clear();
         return;
     }
-    if let Err(e) = transport::edit_text(bot, chat_id, id, text).await {
-        warn!(
-            "final edit failed, sending the answer as a new message: error={}",
-            e
-        );
-        if let Some(id) = send_answer(bot, chat_id, thread_id, text).await {
-            message_id.store(id, Ordering::Relaxed);
-        }
-    }
-    let delivered = message_id.load(Ordering::Relaxed);
-    if delivered != 0 {
-        info!(
-            "final answer delivered: message_id={} text_len={}",
-            delivered,
-            text.len()
-        );
+    let text = progress::answer_body(&std::mem::take(pending));
+    if !text.is_empty() && post_answer(bot, chat_id, thread_id, &text).await {
+        posted.store(true, Ordering::Relaxed);
     }
 }
 
@@ -740,24 +704,25 @@ async fn process_prompt(
     // Create event channel
     let (tx, rx) = mpsc::bounded::<PiEvent>(256);
 
-    // Spawn a task to handle streaming edits
+    // Spawn the task that posts reasoning, tool calls and answer pieces
     let bot_clone = bot.clone();
     let status_state = state.clone();
     let status_path = info.session_path.clone();
     let status_every = state.config.status_update_every;
     let verbosity = state.config.tool_verbosity;
     let chat_key = key.clone();
-    let answer_msg: AnswerSlot = Arc::new(AtomicI64::new(0));
-    let answer_slot = answer_msg.clone();
-    // Streaming edits go out over tgbot/reqwest, so the task needs the Tokio
-    // reactor that Compat provides on a smol worker thread.
+    let posted = Arc::new(AtomicBool::new(false));
+    let posted_flag = posted.clone();
+    // Posts go out over tgbot/reqwest, so the task needs the Tokio reactor that
+    // Compat provides on a smol worker thread.
     let edit_task = smol::spawn(Compat::new(async move {
-        let answer_slot = answer_slot;
-        let mut accumulated = String::new();
+        let posted = posted_flag;
+        // Text that arrived but was not posted yet: it is posted at the next
+        // paragraph break, after a pause, and at the end of the turn.
+        let mut pending = String::new();
         let mut thinking = String::new();
-        let mut last_edit_time = std::time::Instant::now();
-        let mut last_edit_text = String::new();
-        let debounce_ms = 4000; // Edit at most every 4s: faster bursts hit Telegram rate limits
+        let mut saw_delta = false;
+        let mut last_post = std::time::Instant::now();
         let mut current: Option<ActiveTool> = None;
         let mut tool_steps: u64 = 0; // counts calls, not the two events one call sends
 
@@ -773,21 +738,25 @@ async fn process_prompt(
                 PiEvent::TextDelta { delta } => {
                     // Text closes a reasoning block that came without an end event.
                     flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
-                    accumulated.push_str(&delta);
+                    saw_delta = true;
+                    pending.push_str(&delta);
 
-                    // The first text creates the message; later edits are debounced.
+                    // A finished paragraph goes out at once; a pause flushes a
+                    // smaller piece. Nothing is ever edited afterwards.
                     let now = std::time::Instant::now();
-                    let due = answer_slot.load(Ordering::Relaxed) == 0
-                        || now.duration_since(last_edit_time).as_millis() >= debounce_ms;
-                    if due {
-                        let display = progress::answer(&accumulated);
-                        // Only edit if text actually changed
-                        if display != last_edit_text {
-                            show_answer(&bot_clone, chat_id, thread_id, &answer_slot, &display)
-                                .await;
-                            last_edit_text = display;
-                            last_edit_time = now;
+                    let idle = last_post.elapsed() >= std::time::Duration::from_secs(4);
+                    let piece = progress::take_text_chunk(&mut pending).or_else(|| {
+                        (idle && pending.len() >= progress::TEXT_CHUNK_MIN)
+                            .then(|| std::mem::take(&mut pending))
+                    });
+                    if let Some(piece) = piece {
+                        let formatted = progress::answer_body(&piece);
+                        if !formatted.is_empty()
+                            && post_answer(&bot_clone, chat_id, thread_id, &formatted).await
+                        {
+                            posted.store(true, Ordering::Relaxed);
                         }
+                        last_post = now;
                     }
                 }
                 PiEvent::ToolStart { tool_name, tool_call_id, summary } => {
@@ -904,26 +873,32 @@ async fn process_prompt(
                 }
                 PiEvent::TurnEnd { text } => {
                     flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
-                    let formatted = progress::answer(&text);
-                    finish_answer(&bot_clone, chat_id, thread_id, &answer_slot, &formatted)
-                    .await;
+                    // Streamed text is already posted piece by piece: only the
+                    // unposted tail is left. A provider that streams no deltas
+                    // leaves the whole answer here instead.
+                    flush_text(&bot_clone, chat_id, thread_id, &mut pending, &posted).await;
+                    if !saw_delta && !text.trim().is_empty() {
+                        let formatted = progress::answer_body(&text);
+                        if post_answer(&bot_clone, chat_id, thread_id, &formatted).await {
+                            posted.store(true, Ordering::Relaxed);
+                        }
+                    }
                 }
                 PiEvent::Error { message } => {
                     flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
-                    let text = progress::answer_body(&accumulated);
-                    let err_text = if text.is_empty() {
-                        format!("❌ <i>{}</i>", escape_html(&message))
-                    } else {
-                        format!("{text}\n\n❌ <i>{}</i>", escape_html(&message))
-                    };
-                    show_answer(&bot_clone, chat_id, thread_id, &answer_slot, &err_text)
-                    .await;
+                    // Posted pieces stay as they are; the failure is its own line.
+                    flush_text(&bot_clone, chat_id, thread_id, &mut pending, &posted).await;
+                    let err_text = format!("❌ <i>{}</i>", escape_html(&message));
+                    if post_answer(&bot_clone, chat_id, thread_id, &err_text).await {
+                        posted.store(true, Ordering::Relaxed);
+                    }
                 }
             }
         }
 
-        // The channel closed: post whatever reasoning is left.
+        // The channel closed: post whatever text and reasoning are left.
         flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
+        flush_text(&bot_clone, chat_id, thread_id, &mut pending, &posted).await;
     }));
 
     // Run the streaming prompt
@@ -944,22 +919,18 @@ async fn process_prompt(
     )
     .await;
     if drained.is_none() {
-        warn!("streaming task did not finish within 60s; delivering the answer directly");
+        warn!("streaming task did not finish within 60s; posting only what was not sent");
     }
 
-    // The final text is authoritative: deliver it when the streaming task was
-    // stopped before posting anything, or when its send failed.
-    if (drained.is_none() || answer_msg.load(Ordering::Relaxed) == 0)
+    // The streaming task posted nothing: deliver the whole answer at once.
+    if !posted.load(Ordering::Relaxed)
         && let Ok(response) = &result
+        && !response.text.trim().is_empty()
     {
-        finish_answer(
-            bot,
-            chat_id,
-            thread_id,
-            &answer_msg,
-            &progress::answer(&response.text),
-        )
-        .await;
+        let formatted = progress::answer_body(&response.text);
+        if post_answer(bot, chat_id, thread_id, &formatted).await {
+            posted.store(true, Ordering::Relaxed);
+        }
     }
 
     // The turn is over: bring the status line up to date, also after a failure.
