@@ -7,7 +7,8 @@ use log::warn;
 use tgbot::api::{Client, ExecuteError};
 use tgbot::types::{
     ChatAction, ChatPeerId, EditMessageText, InlineKeyboardMarkup, InputText, Integer, Message,
-    ParseMode, ReactionType, ReplyParameters, SendChatAction, SendMessage, SetMessageReaction,
+    ParseMode, ReactionType, ReplyMarkup, ReplyParameters, SendChatAction, SendMessage,
+    SetMessageReaction,
 };
 
 /// Telegram message length limit.
@@ -61,6 +62,24 @@ pub async fn send_in_markup(
     thread: Option<ThreadId>,
     text: impl Into<String>,
     markup: InlineKeyboardMarkup,
+) -> Result<Message, ExecuteError> {
+    send_in_with_markup(
+        bot,
+        chat,
+        thread,
+        text,
+        ReplyMarkup::InlineKeyboardMarkup(markup),
+    )
+    .await
+}
+
+/// Send one HTML message with any reply markup (inline keyboard or ForceReply).
+pub async fn send_in_with_markup(
+    bot: &Client,
+    chat: ChatId,
+    thread: Option<ThreadId>,
+    text: impl Into<String>,
+    markup: ReplyMarkup,
 ) -> Result<Message, ExecuteError> {
     let text = InputText::from(text.into()).with_format(ParseMode::Html);
     let mut request = SendMessage::new(ChatPeerId::from(chat), text).with_reply_markup(markup);
@@ -121,33 +140,48 @@ pub async fn edit_text(
     message_id: MessageId,
     text: &str,
 ) -> Result<(), ExecuteError> {
+    edit_text_and_markup(bot, chat, message_id, text, None).await
+}
+
+/// Edit an existing message's text and inline keyboard together.
+pub async fn edit_text_markup(
+    bot: &Client,
+    chat: ChatId,
+    message_id: MessageId,
+    text: &str,
+    markup: InlineKeyboardMarkup,
+) -> Result<(), ExecuteError> {
+    edit_text_and_markup(bot, chat, message_id, text, Some(markup)).await
+}
+
+async fn edit_text_and_markup(
+    bot: &Client,
+    chat: ChatId,
+    message_id: MessageId,
+    text: &str,
+    markup: Option<InlineKeyboardMarkup>,
+) -> Result<(), ExecuteError> {
     let chunks = split_text(text, TELEGRAM_MESSAGE_LIMIT);
     let Some(first) = chunks.first() else {
         return Ok(());
     };
 
+    let request = |input: InputText| {
+        let request = EditMessageText::for_chat_message(ChatPeerId::from(chat), message_id, input);
+        match &markup {
+            Some(markup) => request.with_reply_markup(markup.clone()),
+            None => request,
+        }
+    };
+
     let html = InputText::from(first.clone()).with_format(ParseMode::Html);
-    match bot
-        .execute(EditMessageText::for_chat_message(
-            ChatPeerId::from(chat),
-            message_id,
-            html,
-        ))
-        .await
-    {
+    match bot.execute(request(html)).await {
         Ok(_) => Ok(()),
         Err(e) if is_not_modified(&e) => Ok(()),
         Err(e) if is_parse_error(&e) => {
             warn!("HTML rejected, retrying edit as plain text: error={}", e);
-            let plain = crate::format::strip_html_tags(first);
-            match bot
-                .execute(EditMessageText::for_chat_message(
-                    ChatPeerId::from(chat),
-                    message_id,
-                    plain,
-                ))
-                .await
-            {
+            let plain = InputText::from(crate::format::strip_html_tags(first));
+            match bot.execute(request(plain)).await {
                 Ok(_) => Ok(()),
                 Err(e) if is_not_modified(&e) => Ok(()),
                 Err(e) => Err(e),

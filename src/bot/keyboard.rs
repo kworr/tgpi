@@ -1,67 +1,151 @@
+//! Inline keyboards: the paginated `/model` picker.
+
 use tgbot::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 
-/// Page size for paginated inline keyboards.
-pub const KEYBOARD_PAGE_SIZE: usize = 6;
+use crate::pi::cli_session::ModelInfo;
 
-/// A single keyboard item.
-#[derive(Debug, Clone)]
-pub struct KeyboardItem {
-    pub label: String,
-    pub callback_data: String,
+/// Models shown on one picker page.
+pub const MODEL_PAGE_SIZE: usize = 10;
+
+/// Callback data prefix for picking a model: `model_<index>`.
+pub const CB_PICK: &str = "model_";
+/// Callback data prefix for another page: `model_p<page>`.
+pub const CB_PAGE: &str = "model_p";
+/// Callback data that opens the filter prompt.
+pub const CB_SEARCH: &str = "model_search";
+
+/// Resolve one page of `total` models.
+///
+/// Returns `(page, start, end, total_pages)`; `page` is clamped to the last
+/// page, and an empty list still has one page.
+pub fn page_slice(total: usize, page: usize) -> (usize, usize, usize, usize) {
+    let total_pages = total.div_ceil(MODEL_PAGE_SIZE).max(1);
+    let page = page.min(total_pages - 1);
+    let start = page * MODEL_PAGE_SIZE;
+    let end = (start + MODEL_PAGE_SIZE).min(total);
+    (page, start, end, total_pages)
 }
 
-/// Build a paginated inline keyboard from items.
+/// Whether `model` matches a `/model` filter string.
 ///
-/// Returns `(keyboard_markup, total_pages)`.
-pub fn paginate_keyboard(
-    items: &[KeyboardItem],
+/// The filter is a case-insensitive substring of `provider/model`; an empty
+/// filter matches everything.
+pub fn matches_filter(model: &ModelInfo, filter: &str) -> bool {
+    let filter = filter.trim().to_lowercase();
+    if filter.is_empty() {
+        return true;
+    }
+    format!("{}/{}", model.provider, model.model)
+        .to_lowercase()
+        .contains(&filter)
+}
+
+/// Build the picker keyboard for the models on one page.
+///
+/// `start` is the index of the first model in the filtered list, so every
+/// button carries its absolute index. The last row is always Back, Search,
+/// Next — on the first and last page the arrow repeats the current page.
+pub fn model_keyboard(
+    models: &[&ModelInfo],
     page: usize,
-    filter_prefix: Option<&str>,
-) -> (InlineKeyboardMarkup, usize) {
-    let filtered: Vec<&KeyboardItem> = match filter_prefix {
-        Some(prefix) => items
-            .iter()
-            .filter(|i| i.callback_data.starts_with(prefix))
-            .collect(),
-        None => items.iter().collect(),
-    };
-
-    let total_pages = filtered.len().div_ceil(KEYBOARD_PAGE_SIZE);
-    let page = page.min(total_pages.saturating_sub(1));
-    let start = page * KEYBOARD_PAGE_SIZE;
-    let end = (start + KEYBOARD_PAGE_SIZE).min(filtered.len());
-
-    let mut rows: Vec<Vec<InlineKeyboardButton>> = filtered[start..end]
+    start: usize,
+    total_pages: usize,
+    current: &str,
+) -> InlineKeyboardMarkup {
+    let mut rows: Vec<Vec<InlineKeyboardButton>> = models
         .iter()
-        .map(|item| {
+        .enumerate()
+        .map(|(i, model)| {
+            let id = format!("{}/{}", model.provider, model.model);
+            let label = if id == current {
+                format!("✅ {id} ({})", model.context_window)
+            } else {
+                format!("{id} ({})", model.context_window)
+            };
             vec![InlineKeyboardButton::for_callback_data(
-                &item.label,
-                &item.callback_data,
+                label,
+                format!("{CB_PICK}{}", start + i),
             )]
         })
         .collect();
 
-    // Pagination row
-    if total_pages > 1 {
-        let mut nav_row = Vec::new();
-        if page > 0 {
-            nav_row.push(InlineKeyboardButton::for_callback_data(
-                "◀️ Prev",
-                "noop_page",
-            ));
+    let back = page.saturating_sub(1);
+    let next = (page + 1).min(total_pages - 1);
+    rows.push(vec![
+        InlineKeyboardButton::for_callback_data("◀️ Back", format!("{CB_PAGE}{back}")),
+        InlineKeyboardButton::for_callback_data("🔍 Search", CB_SEARCH),
+        InlineKeyboardButton::for_callback_data("Next ▶️", format!("{CB_PAGE}{next}")),
+    ]);
+
+    InlineKeyboardMarkup::from(rows)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tgbot::types::{InlineKeyboardButton, InlineKeyboardButtonType};
+
+    fn model(provider: &str, name: &str) -> ModelInfo {
+        ModelInfo {
+            provider: provider.to_string(),
+            model: name.to_string(),
+            context_window: "128K".to_string(),
+            max_output: "8K".to_string(),
+            supports_thinking: false,
+            supports_images: false,
         }
-        nav_row.push(InlineKeyboardButton::for_callback_data(
-            format!("{}/{}", page + 1, total_pages),
-            "noop_page",
-        ));
-        if page + 1 < total_pages {
-            nav_row.push(InlineKeyboardButton::for_callback_data(
-                "Next ▶️",
-                "noop_page",
-            ));
-        }
-        rows.push(nav_row);
     }
 
-    (InlineKeyboardMarkup::from(rows), total_pages)
+    #[test]
+    fn page_slice_covers_the_list() {
+        assert_eq!(page_slice(0, 0), (0, 0, 0, 1));
+        assert_eq!(page_slice(47, 0), (0, 0, 10, 5));
+        assert_eq!(page_slice(47, 4), (4, 40, 47, 5));
+        assert_eq!(page_slice(10, 3), (0, 0, 10, 1));
+        assert_eq!(page_slice(47, 9), (4, 40, 47, 5));
+    }
+
+    #[test]
+    fn filter_matches_any_part_of_the_id() {
+        let m = model("mistral", "devstral-latest");
+        assert!(matches_filter(&m, ""));
+        assert!(matches_filter(&m, "  "));
+        assert!(matches_filter(&m, "DEVS"));
+        assert!(matches_filter(&m, "mistral/"));
+        assert!(matches_filter(&m, "mistral/devstral"));
+        assert!(!matches_filter(&m, "groq"));
+    }
+
+    fn callback_data(button: &InlineKeyboardButton) -> &str {
+        match button.button_type() {
+            InlineKeyboardButtonType::CallbackData(data) => data,
+            other => panic!("unexpected button type: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn keyboard_has_one_row_per_model_and_a_nav_row() {
+        let a = model("groq", "a");
+        let b = model("groq", "b");
+        let models = [&a, &b];
+        let rows: Vec<Vec<InlineKeyboardButton>> =
+            model_keyboard(&models, 0, 10, 3, "groq/b").into();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0][0].text(), "groq/a (128K)");
+        assert_eq!(callback_data(&rows[0][0]), "model_10");
+        assert_eq!(rows[1][0].text(), "✅ groq/b (128K)");
+
+        let nav = &rows[2];
+        assert_eq!(nav.len(), 3);
+        assert_eq!(callback_data(&nav[0]), "model_p0");
+        assert_eq!(callback_data(&nav[1]), "model_search");
+        assert_eq!(callback_data(&nav[2]), "model_p1");
+    }
+
+    #[test]
+    fn keyboard_without_models_still_has_the_nav_row() {
+        let rows: Vec<Vec<InlineKeyboardButton>> = model_keyboard(&[], 0, 0, 1, "default").into();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 3);
+    }
 }

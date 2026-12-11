@@ -1,144 +1,140 @@
-use tgbot::api::Client;
-use tgbot::types::Message;
+//! `/model` — picker for the AI model, with a filter, ten models per page and
+//! Back / Search / Next buttons.
 
-use crate::bot::tg;
+use log::warn;
+use tgbot::api::Client;
 use tgbot::types::{
-    AnswerCallbackQuery, CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup,
+    AnswerCallbackQuery, CallbackQuery, ForceReply, InlineKeyboardMarkup, Message, ReplyMarkup,
+    ReplyTo,
 };
 
-use crate::bot::handler::HandlerState;
+use crate::bot::handler::{HandlerState, ModelPicker};
+use crate::bot::keyboard::{self, CB_PAGE, CB_PICK, CB_SEARCH};
+use crate::bot::tg;
 use crate::bot::transport;
-use crate::pi::cli_session::CliSession;
+use crate::format::escape_html;
+use crate::pi::cli_session::{CliSession, ModelInfo};
 
-/// /model — Show or switch the AI model with inline keyboard picker
+/// Search prompts kept valid at once; an older one is dropped from the list.
+const MAX_SEARCH_PROMPTS: usize = 3;
+
+/// /model [filter] — show the model picker, filtered by `filter`.
 pub async fn cmd_model(
     bot: &Client,
     msg: &Message,
     state: &HandlerState,
 ) -> crate::error::Result<()> {
-    let key = crate::bot::state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
+    let chat_id = tg::chat_id(msg);
+    let thread_id = tg::thread_id(msg);
+    let key = crate::bot::state::chat_key(chat_id, thread_id);
     let ctx = crate::bot::state::chat_key_to_context(&key);
 
     let session = match state.sessions.get_or_create(&ctx).await {
         Ok(s) => s,
         Err(e) => {
+            transport::send_in_html(bot, chat_id, thread_id, format!("❌ Session error: {e}"))
+                .await?;
+            return Ok(());
+        }
+    };
+    let current = session
+        .info()
+        .model
+        .clone()
+        .unwrap_or_else(|| "default".to_string());
+
+    let filter = command_filter(tg::text(msg).unwrap_or_default());
+
+    let models = match CliSession::list_models().await {
+        Ok(models) if !models.is_empty() => models,
+        Ok(_) => {
             transport::send_in_html(
                 bot,
-                tg::chat_id(msg),
-                tg::thread_id(msg),
-                format!("❌ Session error: {e}"),
+                chat_id,
+                thread_id,
+                "🤖 <code>pi --list-models</code> reported no models.".to_string(),
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(e) => {
+            // Without the list the picker cannot work; still show what is set.
+            transport::send_in_html(
+                bot,
+                chat_id,
+                thread_id,
+                format!(
+                    "🤖 <b>Current model:</b> <code>{}</code>\n\n\
+                     Could not list models: {}\n\n\
+                     Use <code>/model &lt;name&gt;</code> to switch.",
+                    escape_html(&current),
+                    escape_html(&e.to_string()),
+                ),
             )
             .await?;
             return Ok(());
         }
     };
 
-    let info = session.info();
-    let current_model = info.model.clone().unwrap_or_else(|| "default".to_string());
-
-    // Try to list available models
-    match CliSession::list_models().await {
-        Ok(models) if !models.is_empty() => {
-            let text = format!(
-                "🤖 <b>Current model:</b> <code>{}</code>\n\nSelect a model to switch:\n",
-                current_model
-            );
-
-            let mut keyboard_rows: Vec<Vec<InlineKeyboardButton>> = Vec::new();
-
-            for (i, model) in models.iter().take(20).enumerate() {
-                let label = if format!("{}/{}", model.provider, model.model) == current_model {
-                    format!(
-                        "✅ {}/{} ({})",
-                        model.provider, model.model, model.context_window
-                    )
-                } else {
-                    format!(
-                        "{}/{} ({})",
-                        model.provider, model.model, model.context_window
-                    )
-                };
-
-                keyboard_rows.push(vec![InlineKeyboardButton::for_callback_data(
-                    &label,
-                    format!("model_{}", i),
-                )]);
-            }
-
-            // Store models in state for callback handling
-            state
-                .set_model_list(tg::chat_id(msg), tg::thread_id(msg), models)
-                .await;
-
-            let keyboard = InlineKeyboardMarkup::from(keyboard_rows);
-
-            transport::send_in_markup(bot, tg::chat_id(msg), tg::thread_id(msg), text, keyboard)
-                .await?;
-        }
-        _ => {
-            // Fallback: just show current model
-            let text = match &info.model {
-                Some(model) => format!(
-                    "🤖 Current model: <code>{model}</code>\n\n\
-                     Use <code>/model &lt;name&gt;</code> to switch.",
-                ),
-                None => "🤖 No model set (using default).\n\n\
-                         Use <code>/model &lt;name&gt;</code> to set one."
-                    .to_string(),
-            };
-
-            transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), text).await?;
-        }
-    }
+    let mut picker = ModelPicker {
+        models,
+        filter,
+        ..Default::default()
+    };
+    let (text, markup) = view(&picker, &current);
+    let sent = transport::send_in_markup(bot, chat_id, thread_id, text, markup).await?;
+    picker.message_id = Some(sent.id);
+    state.set_model_picker(chat_id, thread_id, picker).await;
 
     Ok(())
 }
 
-/// Handle model selection callback queries.
+/// Handle every picker callback: pick a model, change page, open search.
 pub async fn handle_model_callback(
     bot: &Client,
     query: &CallbackQuery,
     state: &HandlerState,
 ) -> crate::error::Result<()> {
-    let data = match &query.data {
-        Some(d) => d.clone(),
-        None => return Ok(()),
+    let Some(data) = query.data.clone() else {
+        return Ok(());
     };
-
-    // Parse "model_<index>"
-    let index: usize = match data.strip_prefix("model_").and_then(|s| s.parse().ok()) {
-        Some(i) => i,
-        None => return Ok(()),
-    };
-
     let message = match query.message.as_ref() {
         Some(tgbot::types::MaybeInaccessibleMessage::Message(m)) => m.as_ref(),
         _ => return Ok(()),
     };
-
     let chat_id = tg::chat_id(message);
     let thread_id = tg::thread_id(message);
 
-    // Get the model list from state
-    let models = match state.get_model_list(chat_id, thread_id).await {
-        Some(m) => m,
-        None => {
-            answer(bot, query, "❌ Model list expired. Use /model again.").await?;
+    if data == CB_SEARCH {
+        return open_search(bot, query, message, chat_id, thread_id, state).await;
+    }
+    if let Some(rest) = data.strip_prefix(CB_PAGE) {
+        let Ok(page) = rest.parse::<usize>() else {
             return Ok(());
-        }
+        };
+        return show_page(bot, query, message, chat_id, thread_id, page, state).await;
+    }
+    // Prefix order matters: `model_p…` must be checked before `model_`.
+    let Some(index) = data
+        .strip_prefix(CB_PICK)
+        .and_then(|s| s.parse::<usize>().ok())
+    else {
+        return Ok(());
     };
 
-    let model = match models.get(index) {
-        Some(m) => m.clone(),
-        None => {
-            answer(bot, query, "❌ Invalid model selection.").await?;
-            return Ok(());
-        }
+    let Some(picker) = state.model_picker(chat_id, thread_id).await else {
+        answer(bot, query, "❌ Model list expired. Use /model again.").await?;
+        return Ok(());
+    };
+    let matches: Vec<&ModelInfo> = matching(&picker);
+    let Some(model) = matches.get(index).copied() else {
+        answer(bot, query, "❌ Invalid model selection.").await?;
+        return Ok(());
     };
 
-    let key = crate::bot::state::chat_key(chat_id, thread_id);
-    let ctx = crate::bot::state::chat_key_to_context(&key);
-
+    let model_id = model.to_string();
+    let ctx =
+        crate::bot::state::chat_key_to_context(&crate::bot::state::chat_key(chat_id, thread_id));
     let session = match state.sessions.get_or_create(&ctx).await {
         Ok(s) => s,
         Err(e) => {
@@ -147,18 +143,19 @@ pub async fn handle_model_callback(
         }
     };
 
-    // Set the model
-    let model_id = format!("{}/{}", model.provider, model.model);
     match session.set_model(&model_id).await {
         Ok(()) => {
             answer(bot, query, &format!("✅ Model switched to {model_id}")).await?;
-
-            // Edit the original message to show the new selection
-            let _ = transport::edit_text(
+            // Drop the keyboard: the picker is done.
+            let _ = transport::edit_text_markup(
                 bot,
                 chat_id,
                 message.id,
-                &format!("🤖 <b>Model switched to:</b> <code>{model_id}</code>"),
+                &format!(
+                    "🤖 <b>Model switched to:</b> <code>{}</code>",
+                    escape_html(&model_id)
+                ),
+                InlineKeyboardMarkup::default(),
             )
             .await;
         }
@@ -168,6 +165,192 @@ pub async fn handle_model_callback(
     }
 
     Ok(())
+}
+
+/// Set the filter from a reply to the search prompt.
+///
+/// Returns `true` when the message was a filter reply and must not reach pi.
+/// Only a reply to the prompt the bot posted for this chat counts, so an
+/// ordinary prompt is never swallowed.
+pub async fn consume_filter_reply(bot: &Client, msg: &Message, state: &HandlerState) -> bool {
+    let Some(text) = tg::text(msg) else {
+        return false;
+    };
+    // A command typed as a reply still runs as a command.
+    if crate::bot::commands::Command::parse(text).is_some() {
+        return false;
+    }
+    let Some(reply_to) = reply_to_id(msg) else {
+        return false;
+    };
+    let chat_id = tg::chat_id(msg);
+    let thread_id = tg::thread_id(msg);
+    let Some(mut picker) = state.model_picker(chat_id, thread_id).await else {
+        return false;
+    };
+    if !picker.prompt_ids.contains(&reply_to) {
+        return false;
+    }
+
+    // Every prompt for this chat is answered now.
+    picker.prompt_ids.clear();
+    // A lone dash clears the filter, so the keyboard can go back to the full list.
+    let filter = text.trim();
+    picker.filter = if filter == "-" {
+        String::new()
+    } else {
+        filter.to_string()
+    };
+    picker.page = 0;
+    let current = current_model(msg, state).await;
+    let (body, markup) = view(&picker, &current);
+    let Some(message_id) = picker.message_id else {
+        return false;
+    };
+    state.set_model_picker(chat_id, thread_id, picker).await;
+    if let Err(e) = transport::edit_text_markup(bot, chat_id, message_id, &body, markup).await {
+        warn!("failed to redraw model picker: error={}", e);
+    }
+    true
+}
+
+/// Render page `page` of the picker into the message the callback came from.
+async fn show_page(
+    bot: &Client,
+    query: &CallbackQuery,
+    message: &Message,
+    chat_id: i64,
+    thread_id: Option<i64>,
+    page: usize,
+    state: &HandlerState,
+) -> crate::error::Result<()> {
+    let Some(mut picker) = state.model_picker(chat_id, thread_id).await else {
+        answer(bot, query, "❌ Model list expired. Use /model again.").await?;
+        return Ok(());
+    };
+    picker.page = page;
+    picker.message_id = Some(message.id);
+
+    let current = current_model(message, state).await;
+    let (body, markup) = view(&picker, &current);
+    let (page, _, _, total_pages) = keyboard::page_slice(matching(&picker).len(), picker.page);
+    state.set_model_picker(chat_id, thread_id, picker).await;
+
+    transport::edit_text_markup(bot, chat_id, message.id, &body, markup).await?;
+    answer(bot, query, &format!("Page {}/{}", page + 1, total_pages)).await?;
+    Ok(())
+}
+
+/// Ask for a filter string with a ForceReply prompt and remember its id.
+async fn open_search(
+    bot: &Client,
+    query: &CallbackQuery,
+    message: &Message,
+    chat_id: i64,
+    thread_id: Option<i64>,
+    state: &HandlerState,
+) -> crate::error::Result<()> {
+    let Some(mut picker) = state.model_picker(chat_id, thread_id).await else {
+        answer(bot, query, "❌ Model list expired. Use /model again.").await?;
+        return Ok(());
+    };
+    // The prompt answers into the topic of the callback message.
+    let sent = transport::send_in_with_markup(
+        bot,
+        chat_id,
+        thread_id,
+        "🔍 Reply with a filter: part of <code>provider/model</code>.\n\
+         Reply <code>-</code> or send <code>/model</code> to clear it.",
+        ReplyMarkup::ForceReply(
+            ForceReply::new(true).with_input_field_placeholder("e.g. claude or mistral/"),
+        ),
+    )
+    .await?;
+
+    picker.prompt_ids.push(sent.id);
+    // Older prompts stay valid only briefly: keep the last few replies.
+    if picker.prompt_ids.len() > MAX_SEARCH_PROMPTS {
+        picker.prompt_ids.remove(0);
+    }
+    picker.message_id = Some(message.id);
+    state.set_model_picker(chat_id, thread_id, picker).await;
+    answer(bot, query, "Reply to the prompt with a filter").await?;
+    Ok(())
+}
+
+/// Models that match the picker filter, in list order.
+fn matching(picker: &ModelPicker) -> Vec<&ModelInfo> {
+    picker
+        .models
+        .iter()
+        .filter(|model| keyboard::matches_filter(model, &picker.filter))
+        .collect()
+}
+
+/// Text and keyboard for one page of the picker.
+fn view(picker: &ModelPicker, current: &str) -> (String, InlineKeyboardMarkup) {
+    let matches = matching(picker);
+    let (page, start, end, total_pages) = keyboard::page_slice(matches.len(), picker.page);
+
+    let mut text = format!(
+        "🤖 <b>Current model:</b> <code>{}</code>\n",
+        escape_html(current)
+    );
+    if picker.filter.trim().is_empty() {
+        text.push_str(&format!(
+            "{} models — page {}/{}\n",
+            matches.len(),
+            page + 1,
+            total_pages
+        ));
+    } else {
+        text.push_str(&format!(
+            "🔍 <code>{}</code> — {} of {} models, page {}/{}\n",
+            escape_html(picker.filter.trim()),
+            matches.len(),
+            picker.models.len(),
+            page + 1,
+            total_pages
+        ));
+    }
+    if matches.is_empty() {
+        text.push_str("No model matches. Tap Search to change the filter.\n");
+    } else {
+        text.push_str("Tap a model to switch:\n");
+    }
+
+    let markup = keyboard::model_keyboard(&matches[start..end], page, start, total_pages, current);
+    (text, markup)
+}
+
+/// Filter typed after `/model`, or empty when the command had no argument.
+fn command_filter(text: &str) -> String {
+    text.split_whitespace()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Model set in this chat, or `default`.
+async fn current_model(msg: &Message, state: &HandlerState) -> String {
+    let key = crate::bot::state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
+    let ctx = crate::bot::state::chat_key_to_context(&key);
+    match state.sessions.get_or_create(&ctx).await {
+        Ok(session) => session
+            .info()
+            .model
+            .clone()
+            .unwrap_or_else(|| "default".to_string()),
+        Err(_) => "default".to_string(),
+    }
+}
+
+/// Id of the message this message replies to.
+fn reply_to_id(msg: &Message) -> Option<transport::MessageId> {
+    match msg.reply_to.as_ref() {
+        Some(ReplyTo::Message(replied)) => Some(replied.id),
+        _ => None,
+    }
 }
 
 /// Answer a callback query with a short toast text.
@@ -180,4 +363,67 @@ async fn answer(
         .await
         .map(|_: bool| ())
         .map_err(Into::into)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tgbot::types::InlineKeyboardButton;
+
+    fn model(provider: &str, name: &str) -> ModelInfo {
+        ModelInfo {
+            provider: provider.to_string(),
+            model: name.to_string(),
+            context_window: "128K".to_string(),
+            max_output: "8K".to_string(),
+            supports_thinking: false,
+            supports_images: false,
+        }
+    }
+
+    fn picker(filter: &str, page: usize, count: usize) -> ModelPicker {
+        ModelPicker {
+            models: (0..count)
+                .map(|i| model("groq", &format!("model-{i}")))
+                .collect(),
+            filter: filter.to_string(),
+            page,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn command_filter_takes_the_rest_of_the_line() {
+        assert_eq!(command_filter("/model"), "");
+        assert_eq!(command_filter("/model@bot"), "");
+        assert_eq!(command_filter("/model claude"), "claude");
+        assert_eq!(
+            command_filter("/model  mistral / large "),
+            "mistral / large"
+        );
+    }
+
+    #[test]
+    fn view_reports_counts_and_pages() {
+        let (text, _) = view(&picker("", 0, 47), "groq/model-0");
+        assert!(text.contains("Current model:</b> <code>groq/model-0</code>"));
+        assert!(text.contains("47 models — page 1/5"));
+        let (text, _) = view(&picker("model-1", 0, 47), "groq/model-0");
+        assert!(text.contains("11 of 47 models, page 1/2"));
+    }
+
+    #[test]
+    fn view_without_matches_says_so() {
+        let (text, markup) = view(&picker("nothing-like-this", 0, 47), "default");
+        assert!(text.contains("No model matches"));
+        let rows: Vec<Vec<InlineKeyboardButton>> = markup.into();
+        assert_eq!(rows.len(), 1, "only the nav row is left");
+    }
+
+    #[test]
+    fn page_shows_at_most_ten_models() {
+        let (_, markup) = view(&picker("", 4, 47), "default");
+        let rows: Vec<Vec<InlineKeyboardButton>> = markup.into();
+        assert_eq!(rows.len(), 8, "7 models on the last page plus the nav row");
+    }
 }

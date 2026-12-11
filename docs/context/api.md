@@ -31,7 +31,7 @@ All commands use `/command` syntax, case-insensitive. Commands are auto-register
 | `/handback` | Resume session in terminal | Prints `PI_SESSION_PATH=<path> pi` command for terminal resumption |
 | `/abort` | Cancel running operation | Aborts the current Pi prompt, then appends a `telepi_abort` note to the session so the next turn knows the user cancelled it |
 | `/retry` | Re-send last prompt | Re-sends the last prompt text from this chat's history |
-| `/model` | Show current AI model | Displays the active model name, or "using default" |
+| `/model [filter]` | Show or switch the AI model | Lists models ten per page with Back / Search / Next buttons; an argument filters the list by `provider/model` substring |
 | `/context` | Show context window usage | Reports session ID, message count, tokens in/out |
 | `/tree` | View conversation tree | Stub — not yet implemented |
 

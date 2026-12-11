@@ -106,7 +106,7 @@ cp .env.example .env  # Or use .env as fallback
 | `/handback` | Resume session in terminal |
 | `/abort` | Cancel running operation |
 | `/retry` | Re-send last prompt |
-| `/model` | Show/set current AI model (inline keyboard picker) |
+| `/model [filter]` | Model picker: filter, ten per page, Back / Search / Next |
 | `/context` | Show session stats |
 | `/tree` | View conversation tree |
 
