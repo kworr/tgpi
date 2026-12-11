@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use async_compat::Compat;
 use log::{error, info, warn};
@@ -15,9 +16,9 @@ use crate::bot::tg;
 use crate::bot::transport;
 use crate::config::TelePiConfig;
 use crate::error::to_friendly_error;
-use crate::format::{escape_html, markdown_to_telegram_html};
+use crate::format::escape_html;
 use crate::pi::registry::SessionRegistry;
-use crate::pi::session::PiEvent;
+use crate::pi::session::{PiEvent, PiSession};
 use crate::store::ChatStore;
 
 /// Shared state passed to all handlers.
@@ -350,6 +351,8 @@ pub async fn photo_handler(
         return Ok(());
     }
 
+    react(bot, tg::chat_id(msg), msg.id, SEEN).await;
+
     // Get the caption as prompt text, or use a default
     let caption = tg::caption(msg)
         .unwrap_or("What's in this image?")
@@ -460,9 +463,6 @@ pub async fn photo_handler(
     )
     .await;
 
-    let thinking_msg =
-        transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), "🤔 Thinking...").await?;
-
     let result = session
         .prompt_with_images(&caption, std::slice::from_ref(&img_path))
         .await;
@@ -498,8 +498,8 @@ pub async fn photo_handler(
 
     match result {
         Ok(response) => {
-            let formatted = format!("<b>Pi:</b>\n{}", markdown_to_telegram_html(&response.text));
-            transport::edit_text(bot, tg::chat_id(msg), thinking_msg.id, &formatted).await?;
+            let formatted = progress::answer(&response.text);
+            transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), formatted).await?;
         }
         Err(e) => {
             error!("failed to process image prompt: error={}", e);
@@ -514,6 +514,7 @@ pub async fn photo_handler(
         }
     }
 
+    react(bot, tg::chat_id(msg), msg.id, ANSWERED).await;
     Ok(())
 }
 
@@ -524,29 +525,176 @@ fn log_edit(result: Result<(), tgbot::api::ExecuteError>) {
     }
 }
 
-/// Paint the streaming message: the answer so far and the current tool line.
+/// Reaction on a prompt while its turn runs.
+const SEEN: &str = "👀";
+/// Reaction on a prompt whose turn is finished.
+const ANSWERED: &str = "👌";
+
+/// React to a prompt, replacing an earlier reaction; a failure is not fatal.
+async fn react(bot: &Client, chat_id: i64, message_id: transport::MessageId, emoji: &str) {
+    if let Err(e) = transport::react(bot, chat_id, message_id, emoji).await {
+        warn!("failed to react to the prompt: emoji={} error={}", emoji, e);
+    }
+}
+
+/// A tool call that the stream shows as its own notification.
+struct ActiveTool {
+    call: ToolCall,
+    tail: Vec<String>,
+    /// The first command chunk, kept to rebuild the message when the call ends.
+    first_chunk: Option<String>,
+    /// The first message of the notification, `None` while nothing is posted.
+    message_id: Option<transport::MessageId>,
+}
+
+impl ActiveTool {
+    fn new(call: ToolCall) -> Self {
+        Self {
+            call,
+            tail: Vec::new(),
+            first_chunk: None,
+            message_id: None,
+        }
+    }
+}
+
+/// Post a tool call as its own notification; return its first message.
 ///
-/// Edits only when the text changes, so repeated tool announcements cost nothing.
-#[allow(clippy::too_many_arguments)]
-async fn show_progress(
+/// A command too long for one message goes out as several messages, so the
+/// whole command line stays visible. The first message carries the header and
+/// is the one later edited to show the result.
+async fn send_tool(
     bot: &Client,
     chat_id: i64,
-    msg_id: i64,
-    accumulated: &str,
-    call: Option<&ToolCall>,
+    thread_id: Option<i64>,
+    call: &ToolCall,
     tail: &[String],
     verbosity: crate::config::ToolVerbosity,
-    last_edit_text: &mut String,
-    last_edit_time: &mut std::time::Instant,
+) -> Option<(transport::MessageId, Option<String>)> {
+    let chunks = progress::command_chunks(call.summary.as_deref());
+    if chunks.is_empty() {
+        let text = progress::tool_message(call, None, tail, verbosity);
+        return match transport::send_in_html(bot, chat_id, thread_id, text).await {
+            Ok(message) => Some((message.id, None)),
+            Err(e) => {
+                warn!("failed to post a tool call: error={}", e);
+                None
+            }
+        };
+    }
+
+    let mut first = None;
+    for (index, chunk) in chunks.iter().enumerate() {
+        let text = if index == 0 {
+            progress::tool_message(call, Some(chunk), tail, verbosity)
+        } else {
+            progress::command_message(chunk)
+        };
+        match transport::send_in_html(bot, chat_id, thread_id, text).await {
+            Ok(message) => {
+                if index == 0 {
+                    first = Some((message.id, Some(chunk.clone())));
+                }
+            }
+            Err(e) => {
+                warn!("failed to post a tool call: error={}", e);
+                break;
+            }
+        }
+    }
+    first
+}
+
+/// The answer message id shared with the streaming task: 0 while none is posted.
+type AnswerSlot = Arc<AtomicI64>;
+
+/// Send the answer, falling back to plain text when Telegram rejects the HTML.
+async fn send_answer(
+    bot: &Client,
+    chat_id: i64,
+    thread_id: Option<i64>,
+    text: &str,
+) -> Option<transport::MessageId> {
+    match transport::send_in_html(bot, chat_id, thread_id, text).await {
+        Ok(message) => Some(message.id),
+        Err(e) => {
+            warn!("HTML answer rejected, sending it as plain text: error={}", e);
+            let plain = crate::format::strip_html_tags(text);
+            match transport::send_in(bot, chat_id, thread_id, plain).await {
+                Ok(message) => Some(message.id),
+                Err(e) => {
+                    warn!("failed to post the answer: error={}", e);
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Post the streamed answer, editing it on later calls: the first text creates
+/// the message, so the answer lands below the reasoning and tool notifications.
+async fn show_answer(
+    bot: &Client,
+    chat_id: i64,
+    thread_id: Option<i64>,
+    message_id: &AtomicI64,
+    text: &str,
 ) {
-    let line = call.and_then(|call| progress::tool_line(verbosity, call, tail));
-    let display = progress::message(accumulated, line.as_deref());
-    if display == *last_edit_text {
+    let id = message_id.load(Ordering::Relaxed);
+    if id != 0 {
+        log_edit(transport::edit_text(bot, chat_id, id, text).await);
+    } else if let Some(id) = send_answer(bot, chat_id, thread_id, text).await {
+        message_id.store(id, Ordering::Relaxed);
+    }
+}
+
+/// Post or edit the final answer; a failed edit falls back to a new message.
+async fn finish_answer(
+    bot: &Client,
+    chat_id: i64,
+    thread_id: Option<i64>,
+    message_id: &AtomicI64,
+    text: &str,
+) {
+    let id = message_id.load(Ordering::Relaxed);
+    if id == 0 {
+        if let Some(id) = send_answer(bot, chat_id, thread_id, text).await {
+            message_id.store(id, Ordering::Relaxed);
+        }
         return;
     }
-    log_edit(transport::edit_text(bot, chat_id, msg_id, &display).await);
-    *last_edit_text = display;
-    *last_edit_time = std::time::Instant::now();
+    if let Err(e) = transport::edit_text(bot, chat_id, id, text).await {
+        warn!(
+            "final edit failed, sending the answer as a new message: error={}",
+            e
+        );
+        if let Some(id) = send_answer(bot, chat_id, thread_id, text).await {
+            message_id.store(id, Ordering::Relaxed);
+        }
+    }
+    let delivered = message_id.load(Ordering::Relaxed);
+    if delivered != 0 {
+        info!(
+            "final answer delivered: message_id={} text_len={}",
+            delivered,
+            text.len()
+        );
+    }
+}
+
+/// Post one reasoning block: each chunk becomes a folded blockquote message.
+async fn flush_thinking(
+    bot: &Client,
+    chat_id: i64,
+    thread_id: Option<i64>,
+    buffer: &mut String,
+) {
+    let text = std::mem::take(buffer);
+    for message in progress::thinking_messages(&text) {
+        if let Err(e) = transport::send_in_html(bot, chat_id, thread_id, message).await {
+            warn!("failed to post reasoning: error={}", e);
+        }
+    }
 }
 
 /// Process a text prompt through the Pi session with streaming.
@@ -558,6 +706,7 @@ async fn process_prompt(
     prompt: &str,
 ) -> crate::error::Result<()> {
     let ctx = state::chat_key_to_context(key);
+    react(bot, tg::chat_id(msg), msg.id, SEEN).await;
     let session = state.sessions.get_or_create(&ctx).await?;
 
     // The pinned status message mirrors pi's status line for this chat.
@@ -574,72 +723,81 @@ async fn process_prompt(
     )
     .await;
 
-    // Send initial message
-    let thinking_msg = transport::send_in(bot, chat_id, thread_id, "🤔 Thinking...").await?;
-
     // Create event channel
     let (tx, rx) = mpsc::bounded::<PiEvent>(256);
 
     // Spawn a task to handle streaming edits
     let bot_clone = bot.clone();
-    let msg_id = thinking_msg.id;
     let status_state = state.clone();
     let status_path = info.session_path.clone();
     let status_every = state.config.status_update_every;
     let verbosity = state.config.tool_verbosity;
     let chat_key = key.clone();
+    let answer_msg: AnswerSlot = Arc::new(AtomicI64::new(0));
+    let answer_slot = answer_msg.clone();
     // Streaming edits go out over tgbot/reqwest, so the task needs the Tokio
     // reactor that Compat provides on a smol worker thread.
     let edit_task = smol::spawn(Compat::new(async move {
+        let answer_slot = answer_slot;
         let mut accumulated = String::new();
+        let mut thinking = String::new();
         let mut last_edit_time = std::time::Instant::now();
         let mut last_edit_text = String::new();
         let debounce_ms = 4000; // Edit at most every 4s: faster bursts hit Telegram rate limits
-        let mut current: Option<ToolCall> = None;
-        let mut tool_output_lines: Vec<String> = Vec::new();
+        let mut current: Option<ActiveTool> = None;
         let mut tool_steps: u64 = 0; // counts calls, not the two events one call sends
 
         while let Ok(event) = rx.recv().await {
             match event {
-                PiEvent::ThinkingDelta { .. } => {
-                    // Don't show thinking in Telegram — too noisy
+                PiEvent::ThinkingDelta { delta } => {
+                    // Posted as a folded blockquote when the block ends.
+                    thinking.push_str(&delta);
+                }
+                PiEvent::ThinkingEnd => {
+                    flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
                 }
                 PiEvent::TextDelta { delta } => {
+                    // Text closes a reasoning block that came without an end event.
+                    flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
                     accumulated.push_str(&delta);
 
-                    // Debounced editing: only edit if enough time has passed
+                    // The first text creates the message; later edits are debounced.
                     let now = std::time::Instant::now();
-                    if now.duration_since(last_edit_time).as_millis() >= debounce_ms {
-                        let display =
-                            format!("<b>Pi:</b> 🔄\n{}", markdown_to_telegram_html(&accumulated));
+                    let due = answer_slot.load(Ordering::Relaxed) == 0
+                        || now.duration_since(last_edit_time).as_millis() >= debounce_ms;
+                    if due {
+                        let display = progress::answer(&accumulated);
                         // Only edit if text actually changed
                         if display != last_edit_text {
-                            log_edit(
-                                transport::edit_text(&bot_clone, chat_id, msg_id, &display).await,
-                            );
+                            show_answer(&bot_clone, chat_id, thread_id, &answer_slot, &display)
+                                .await;
                             last_edit_text = display;
                             last_edit_time = now;
                         }
                     }
                 }
                 PiEvent::ToolStart { tool_name, tool_call_id, summary } => {
+                    flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
                     // One call sends two events: the streaming announcement, which
                     // names the tool, and the execution start, which adds its
                     // arguments. Only the first one counts as a new tool step.
                     let repeated = current
                         .as_ref()
-                        .is_some_and(|call| call.id == tool_call_id);
+                        .is_some_and(|tool| tool.call.id == tool_call_id);
                     let summary = summary.or_else(|| {
                         current
                             .as_ref()
-                            .filter(|call| call.id == tool_call_id)
-                            .and_then(|call| call.summary.clone())
+                            .filter(|tool| tool.call.id == tool_call_id)
+                            .and_then(|tool| tool.call.summary.clone())
                     });
                     if !repeated {
-                        tool_output_lines.clear();
                         tool_steps += 1;
+                        current =
+                            Some(ActiveTool::new(ToolCall::new(tool_call_id, tool_name, summary)));
+                    } else if let Some(tool) = current.as_mut() {
+                        // The execution start carries the full arguments.
+                        tool.call.summary = summary;
                     }
-                    current = Some(ToolCall::new(tool_call_id, tool_name, summary));
 
                     // Every `status_every` tool steps the pinned status line follows.
                     if !repeated
@@ -659,18 +817,29 @@ async fn process_prompt(
                         .await;
                     }
 
-                    show_progress(
-                        &bot_clone,
-                        chat_id,
-                        msg_id,
-                        &accumulated,
-                        current.as_ref(),
-                        &tool_output_lines,
-                        verbosity,
-                        &mut last_edit_text,
-                        &mut last_edit_time,
-                    )
-                    .await;
+                    // Post the call once, on the event that carries its arguments.
+                    let should_post = current.as_ref().is_some_and(|tool| {
+                        tool.message_id.is_none()
+                            && (repeated || tool.call.summary.is_some())
+                            && progress::is_visible(verbosity, &tool.call)
+                    });
+                    if should_post
+                        && let Some(tool) = current.as_mut()
+                    {
+                        let posted = send_tool(
+                            &bot_clone,
+                            chat_id,
+                            thread_id,
+                            &tool.call,
+                            &tool.tail,
+                            verbosity,
+                        )
+                        .await;
+                        if let Some((message_id, first_chunk)) = posted {
+                            tool.message_id = Some(message_id);
+                            tool.first_chunk = first_chunk;
+                        }
+                    }
                 }
                 PiEvent::ToolEnd { tool_call_id, is_error, duration_ms } => {
                     // A verdict only comes from the execution event; the streaming one
@@ -678,78 +847,103 @@ async fn process_prompt(
                     if is_error.is_none() {
                         continue;
                     }
-                    let Some(call) = current.as_mut().filter(|call| call.id == tool_call_id)
+                    let Some(tool) = current.as_mut().filter(|tool| tool.call.id == tool_call_id)
                     else {
                         continue;
                     };
-                    call.is_error = is_error;
-                    call.duration_ms = duration_ms;
-                    show_progress(
-                        &bot_clone,
-                        chat_id,
-                        msg_id,
-                        &accumulated,
-                        Some(call),
-                        &tool_output_lines,
-                        verbosity,
-                        &mut last_edit_text,
-                        &mut last_edit_time,
-                    )
-                    .await;
-                }
-                PiEvent::ToolOutput { output, .. } => {
-                    progress::push_tail(&mut tool_output_lines, &output);
-                }
-                PiEvent::Usage {
-                    tokens_in,
-                    tokens_out,
-                    cost,
-                    ..
-                } => {
-                    // Could store this for /context command
-                    let _ = (tokens_in, tokens_out, cost);
-                }
-                PiEvent::TurnEnd { text } => {
-                    // Final edit with complete text
-                    let formatted = format!("<b>Pi:</b>\n{}", markdown_to_telegram_html(&text));
-                    if let Err(e) =
-                        transport::edit_text(&bot_clone, chat_id, msg_id, &formatted).await
-                    {
-                        // This edit is the only copy of the answer: send it as a new
-                        // message rather than leave the chat on a partial stream.
-                        warn!(
-                            "final edit failed, sending the answer as a new message: error={}",
-                            e
+                    tool.call.is_error = is_error;
+                    tool.call.duration_ms = duration_ms;
+                    if let Some(message_id) = tool.message_id {
+                        let text = progress::tool_message(
+                            &tool.call,
+                            tool.first_chunk.as_deref(),
+                            &tool.tail,
+                            verbosity,
                         );
-                        transport::send_text(&bot_clone, chat_id, thread_id, None, &formatted)
-                            .await
-                            .ok();
+                        log_edit(
+                            transport::edit_text(&bot_clone, chat_id, message_id, &text).await,
+                        );
+                    } else if progress::is_visible(verbosity, &tool.call) {
+                        // `errors-only` posts a failed call only now, with its output.
+                        let posted = send_tool(
+                            &bot_clone,
+                            chat_id,
+                            thread_id,
+                            &tool.call,
+                            &tool.tail,
+                            verbosity,
+                        )
+                        .await;
+                        if let Some((message_id, first_chunk)) = posted {
+                            tool.message_id = Some(message_id);
+                            tool.first_chunk = first_chunk;
+                        }
                     }
                 }
+                PiEvent::ToolOutput { output, .. } => {
+                    if let Some(tool) = current.as_mut() {
+                        progress::push_tail(&mut tool.tail, &output);
+                    }
+                }
+                PiEvent::Usage { .. } => {
+                    // Could store this for /context command
+                }
+                PiEvent::TurnEnd { text } => {
+                    flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
+                    let formatted = progress::answer(&text);
+                    finish_answer(&bot_clone, chat_id, thread_id, &answer_slot, &formatted)
+                    .await;
+                }
                 PiEvent::Error { message } => {
-                    let err_text = format!(
-                        "<b>Pi:</b>\n{}\n\n❌ <i>{}</i>",
-                        markdown_to_telegram_html(&accumulated),
-                        escape_html(&message)
-                    );
-                    log_edit(transport::edit_text(&bot_clone, chat_id, msg_id, &err_text).await);
+                    flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
+                    let text = progress::answer_body(&accumulated);
+                    let err_text = if text.is_empty() {
+                        format!("❌ <i>{}</i>", escape_html(&message))
+                    } else {
+                        format!("{text}\n\n❌ <i>{}</i>", escape_html(&message))
+                    };
+                    show_answer(&bot_clone, chat_id, thread_id, &answer_slot, &err_text)
+                    .await;
                 }
             }
         }
+
+        // The channel closed: post whatever reasoning is left.
+        flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
     }));
 
     // Run the streaming prompt
     let result = session.prompt_streaming(prompt, tx).await;
 
-    // Wait for the edit task to finish processing remaining events
-    let _ = smol::future::or(
+    // Wait for the streaming task to drain. It may still be sending tool and
+    // reasoning messages when the turn ends; cancelling it early would drop the
+    // answer, so it gets a generous bound and a drop is logged.
+    let drained = smol::future::or(
         async {
-            smol::Timer::after(std::time::Duration::from_secs(5)).await;
+            smol::Timer::after(std::time::Duration::from_secs(60)).await;
             None
         },
         async { Some(edit_task.await) },
     )
     .await;
+    if drained.is_none() {
+        warn!("streaming task did not finish within 60s; delivering the answer directly");
+    }
+
+    // The final text is authoritative: deliver it when the streaming task was
+    // stopped before posting anything, or when its send failed.
+    if (drained.is_none() || answer_msg.load(Ordering::Relaxed) == 0)
+        && let Ok(response) = &result
+    {
+        finish_answer(
+            bot,
+            chat_id,
+            thread_id,
+            &answer_msg,
+            &progress::answer(&response.text),
+        )
+        .await;
+    }
 
     // The turn is over: bring the status line up to date, also after a failure.
     // A fresh session takes its name from the first prompt, which renames its topic.
@@ -769,6 +963,7 @@ async fn process_prompt(
         status::sync_topic(bot, state, key, chat_id, thread_id, &info.session_path).await;
     }
 
+    react(bot, chat_id, msg.id, ANSWERED).await;
     result?;
 
     Ok(())
@@ -780,6 +975,23 @@ async fn process_prompt(
 async fn name_session(session_path: &std::path::Path) {
     let path = session_path.to_path_buf();
     smol::unblock(move || crate::title::auto_title(&path)).await;
+}
+
+/// Leave the abort where the next turn sees it: pi writes `stopReason: aborted`
+/// but drops the empty assistant message from the model context, so the agent
+/// would hunt for an error cause instead of knowing the user cancelled the work.
+async fn mark_aborted_turn(session: &Arc<dyn PiSession>) {
+    let path = session.info().session_path;
+    let note_path = path.clone();
+    match smol::unblock(move || crate::pi::note::append_abort_note(&note_path)).await {
+        Ok(true) => info!("abort note added: path={}", path.display()),
+        Ok(false) => warn!("no aborted turn to mark: path={}", path.display()),
+        Err(e) => warn!(
+            "cannot add the abort note: path={} error={}",
+            path.display(),
+            e
+        ),
+    }
 }
 
 /// Teloxide endpoint: handle /abort command.
@@ -804,11 +1016,10 @@ pub async fn abort_handler(
     // Get the session and abort it
     let ctx = state::chat_key_to_context(&key);
     match state.sessions.get_or_create(&ctx).await {
-        Ok(session) => {
-            if let Err(e) = session.abort().await {
-                warn!("abort failed: error={}", e);
-            }
-        }
+        Ok(session) => match session.abort().await {
+            Ok(()) => mark_aborted_turn(&session).await,
+            Err(e) => warn!("abort failed: error={}", e),
+        },
         Err(e) => {
             warn!("could not get session for abort: error={}", e);
         }

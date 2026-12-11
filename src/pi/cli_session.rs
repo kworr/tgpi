@@ -177,10 +177,8 @@ struct ToolCallInfo {
     tool_call_id: Option<String>,
 }
 
-/// Longest tool argument summary the progress line uses.
-const SUMMARY_LIMIT: usize = 100;
-
-/// The main argument of a tool call: the command of `bash`, the path of `read`.
+/// The main argument of a tool call: the full command of `bash`, the path of
+/// `read`. Line breaks are kept, so the chat shows the command as it is.
 fn tool_summary(tool_name: &str, args: Option<&serde_json::Value>) -> Option<String> {
     let args = args?;
     let key = match tool_name {
@@ -189,22 +187,26 @@ fn tool_summary(tool_name: &str, args: Option<&serde_json::Value>) -> Option<Str
         "grep" | "glob" => "pattern",
         _ => "",
     };
-    if let Some(text) = args.get(key).and_then(serde_json::Value::as_str) {
-        return Some(one_line(text));
-    }
+    let named = args.get(key).and_then(serde_json::Value::as_str);
     // Unknown tools still say something: their first string argument.
-    let first = args
-        .as_object()?
-        .values()
-        .find_map(serde_json::Value::as_str)?;
-    Some(one_line(first))
+    let first = || args.as_object()?.values().find_map(serde_json::Value::as_str);
+    let text = named.or_else(first)?.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
 }
 
-/// One line, single spaces, at most [`SUMMARY_LIMIT`] characters: a multi-line
-/// command keeps its beginning instead of its first line only.
-fn one_line(text: &str) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    collapsed.chars().take(SUMMARY_LIMIT).collect()
+/// Text blocks of an assistant message; `None` when it carries no text.
+fn message_text(message: &JsonMessage) -> Option<String> {
+    let items = message.content.as_ref()?.as_array()?;
+    let text: String = items
+        .iter()
+        .filter(|item| item.get("type").and_then(|kind| kind.as_str()) == Some("text"))
+        .filter_map(|item| item.get("text").and_then(|text| text.as_str()))
+        .collect();
+    (!text.is_empty()).then_some(text)
 }
 
 /// Extract the text of a pi tool result or partial result.
@@ -379,6 +381,9 @@ impl CliSession {
         let work = async {
             // Read JSON events line by line
             let mut accumulated_text = String::new();
+            // The last assistant message's own text: providers that do not stream
+            // deltas put the answer only here, and the answer must not be lost.
+            let mut final_text: Option<String> = None;
             let mut tokens_in: u64 = 0;
             let mut tokens_out: u64 = 0;
             let mut cost: f64 = 0.0;
@@ -404,6 +409,9 @@ impl CliSession {
                             match ame {
                                 AssistantMessageEvent::ThinkingDelta { delta, .. } => {
                                     tx.send(PiEvent::ThinkingDelta { delta }).await.ok();
+                                }
+                                AssistantMessageEvent::ThinkingEnd { .. } => {
+                                    tx.send(PiEvent::ThinkingEnd).await.ok();
                                 }
                                 AssistantMessageEvent::TextDelta { delta, .. } => {
                                     accumulated_text.push_str(&delta);
@@ -442,6 +450,11 @@ impl CliSession {
                                 tokens_out = usage.output.unwrap_or(0);
                                 cost = usage.cost.as_ref().and_then(|c| c.total).unwrap_or(0.0);
                             }
+                            if message.role.as_deref() == Some("assistant") {
+                                // A new assistant message replaces the previous one: an
+                                // aborted empty message clears the fallback again.
+                                final_text = message_text(&message);
+                            }
                         }
                         JsonEvent::TurnEnd { message } => {
                             // Extract final usage if available
@@ -450,6 +463,11 @@ impl CliSession {
                                     tokens_in = usage.input.unwrap_or(0);
                                     tokens_out = usage.output.unwrap_or(0);
                                     cost = usage.cost.as_ref().and_then(|c| c.total).unwrap_or(0.0);
+                                }
+                                if msg.role.as_deref() == Some("assistant")
+                                    && let Some(text) = message_text(msg)
+                                {
+                                    final_text = Some(text);
                                 }
                             }
                         }
@@ -544,15 +562,21 @@ impl CliSession {
             model: model_name,
         }).await.ok();
 
+        // The final message text wins: some providers stream no text deltas, and a
+        // streamed message and its final copy always say the same thing.
+        let answer_text = final_text
+            .filter(|text| !text.is_empty())
+            .unwrap_or(accumulated_text);
+
         // Send turn end event
         tx.send(PiEvent::TurnEnd {
-            text: accumulated_text.clone(),
+            text: answer_text.clone(),
         }).await.ok();
 
-        info!("streaming complete: text_len={} tokens_in={} tokens_out={}", accumulated_text.len(), tokens_in, tokens_out);
+        info!("streaming complete: text_len={} tokens_in={} tokens_out={}", answer_text.len(), tokens_in, tokens_out);
 
             Ok(PromptResponse {
-                text: accumulated_text,
+                text: answer_text,
                 tool_calls: vec![],
             })
         };
@@ -654,18 +678,39 @@ impl PiSession for CliSession {
 
     async fn abort(&self) -> Result<()> {
         let mut running = self.running_child.lock().await;
-        if let Some(ref mut child) = *running {
-            let pid = child.id();
-            info!("sending SIGTERM to pi process: pid={}", pid);
-            // Send SIGTERM first, then SIGKILL if needed
-            #[cfg(unix)]
-            {
-                unsafe { libc::kill(pid as i32, libc::SIGTERM); }
-            }
-        } else {
+        let Some(child) = running.as_mut() else {
             warn!("abort called but no running process");
+            return Ok(());
+        };
+        let pid = child.id();
+        info!("sending SIGTERM to pi process: pid={}", pid);
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(pid as i32, libc::SIGTERM);
         }
-        Ok(())
+        // Wait for pi to go: it writes the aborted turn to the session file before
+        // it exits, and the caller appends the note the next turn reads.
+        let waited = smol::future::or(
+            async { Some(child.status().await) },
+            async {
+                smol::Timer::after(Duration::from_secs(10)).await;
+                None
+            },
+        )
+        .await;
+        match waited {
+            Some(status) => {
+                let status = status.map_err(|e| {
+                    TelePiError::PiProcess(format!("pi process error: {e}"))
+                })?;
+                info!("pi process exited after abort: status={status}");
+                Ok(())
+            }
+            None => {
+                warn!("pi did not exit within 10s after SIGTERM");
+                Ok(())
+            }
+        }
     }
 
     async fn set_model(&self, model: &str) -> Result<()> {
@@ -687,6 +732,27 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn test_message_text_reads_only_text_blocks() {
+        let message: JsonMessage = serde_json::from_value(json!({
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "hmm"},
+                {"type": "text", "text": "the "},
+                {"type": "text", "text": "answer"},
+            ]
+        }))
+        .expect("message");
+        assert_eq!(message_text(&message).as_deref(), Some("the answer"));
+
+        let tool_only: JsonMessage = serde_json::from_value(json!({
+            "role": "assistant",
+            "content": [{"type": "toolCall", "name": "bash"}]
+        }))
+        .expect("message");
+        assert_eq!(message_text(&tool_only), None);
+    }
+
+    #[test]
     fn test_summary_names_the_command_or_path() {
         assert_eq!(
             tool_summary("bash", Some(&json!({"command": "cargo test"}))).as_deref(),
@@ -699,16 +765,20 @@ mod tests {
     }
 
     #[test]
-    fn test_summary_folds_a_multi_line_command_into_one_line() {
+    fn test_summary_keeps_a_multi_line_command() {
         let args = json!({"command": "cd /tmp &&\n  ls -l\n  make"});
-        assert_eq!(tool_summary("bash", Some(&args)).as_deref(), Some("cd /tmp && ls -l make"));
+        assert_eq!(
+            tool_summary("bash", Some(&args)).as_deref(),
+            Some("cd /tmp &&\n  ls -l\n  make")
+        );
     }
 
     #[test]
-    fn test_summary_is_cut_to_the_limit() {
-        let args = json!({"command": "x".repeat(400)});
+    fn test_summary_keeps_the_whole_command() {
+        let command = "x".repeat(400);
+        let args = json!({"command": command});
         let summary = tool_summary("bash", Some(&args)).expect("summary");
-        assert_eq!(summary.chars().count(), SUMMARY_LIMIT);
+        assert_eq!(summary, command);
     }
 
     #[test]

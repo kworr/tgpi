@@ -29,7 +29,7 @@ All commands use `/command` syntax, case-insensitive. Commands are auto-register
 | `/new` | Create a fresh session | Disposes existing session for this chat, creates a new Pi session, reports workspace path |
 | `/sessions` | List all active sessions | Shows session ID and workspace for each active session |
 | `/handback` | Resume session in terminal | Prints `PI_SESSION_PATH=<path> pi` command for terminal resumption |
-| `/abort` | Cancel running operation | Aborts the current Pi prompt (TODO: not yet implemented) |
+| `/abort` | Cancel running operation | Aborts the current Pi prompt, then appends a `telepi_abort` note to the session so the next turn knows the user cancelled it |
 | `/retry` | Re-send last prompt | Re-sends the last prompt text from this chat's history |
 | `/model` | Show current AI model | Displays the active model name, or "using default" |
 | `/context` | Show context window usage | Reports session ID, message count, tokens in/out |
@@ -161,10 +161,11 @@ Events emitted during streaming prompt execution, delivered via `mpsc::Sender<Pi
 ```rust
 pub enum PiEvent {
     ThinkingDelta { delta: String },
+    ThinkingEnd,
     TextDelta { delta: String },
-    ToolStart { tool_name: String, tool_call_id: String },
+    ToolStart { tool_name: String, tool_call_id: String, summary: Option<String> },
     ToolOutput { tool_call_id: String, output: String, is_error: bool },
-    ToolEnd { tool_call_id: String },
+    ToolEnd { tool_call_id: String, is_error: Option<bool>, duration_ms: Option<u64> },
     Usage { tokens_in: u64, tokens_out: u64, cost: f64, model: String },
     TurnEnd { text: String },
     Error { message: String },

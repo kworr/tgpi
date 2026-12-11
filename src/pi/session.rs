@@ -58,9 +58,11 @@ pub struct SessionStats {
 pub enum PiEvent {
     /// Thinking/reasoning content (streaming delta).
     ThinkingDelta { delta: String },
+    /// The current reasoning block ended; post what was accumulated.
+    ThinkingEnd,
     /// Text content (streaming delta).
     TextDelta { delta: String },
-    /// A tool call started; `summary` is its main argument, when known.
+    /// A tool call started; `summary` is its full main argument, when known.
     ToolStart {
         tool_name: String,
         tool_call_id: String,
