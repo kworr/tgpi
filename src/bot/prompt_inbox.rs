@@ -53,13 +53,12 @@ async fn poll_inbox_once(inbox_dir: &PathBuf, state: &HandlerState) -> crate::er
     while let Some(entry) = smol::stream::StreamExt::next(&mut dir).await {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("txt") {
-            if let Ok(meta) = entry.metadata().await {
-                if meta.len() > 0 {
-                    entries.push((path, meta.modified().unwrap_or(std::time::UNIX_EPOCH)));
-                }
-            }
-        }
+        if path.extension().and_then(|e| e.to_str()) == Some("txt")
+			&& let Ok(meta) = entry.metadata().await
+			&& meta.len() > 0
+		{
+			entries.push((path, meta.modified().unwrap_or(std::time::UNIX_EPOCH)));
+		}
     }
 
     if entries.is_empty() {

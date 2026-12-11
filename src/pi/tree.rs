@@ -118,32 +118,32 @@ fn extract_text_preview(msg: &EntryMessage) -> String {
     // content is usually an array of content blocks
     if let Some(arr) = content.as_array() {
         for block in arr {
-            if let Some(obj) = block.as_object() {
-                if let Some(t) = obj.get("type").and_then(|v| v.as_str()) {
-                    match t {
-                        "text" => {
-                            if let Some(text) = obj.get("text").and_then(|v| v.as_str()) {
-                                return truncate(text, 60);
-                            }
-                        }
-                        "thinking" => {
-                            if let Some(thinking) = obj.get("thinking").and_then(|v| v.as_str()) {
-                                return format!("💭 {}", truncate(thinking, 50));
-                            }
-                        }
-                        "tool_use" => {
-                            if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
-                                return format!("🔧 {name}");
-                            }
-                        }
-                        "toolResult" => {
-                            if let Some(name) = obj.get("toolName").and_then(|v| v.as_str()) {
-                                return format!("📋 {name} result");
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+            if let Some(obj) = block.as_object()
+                && let Some(t) = obj.get("type").and_then(|v| v.as_str())
+			{
+				match t {
+					"text" => {
+						if let Some(text) = obj.get("text").and_then(|v| v.as_str()) {
+							return truncate(text, 60);
+						}
+					}
+					"thinking" => {
+						if let Some(thinking) = obj.get("thinking").and_then(|v| v.as_str()) {
+							return format!("💭 {}", truncate(thinking, 50));
+						}
+					}
+					"tool_use" => {
+						if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
+							return format!("🔧 {name}");
+						}
+					}
+					"toolResult" => {
+						if let Some(name) = obj.get("toolName").and_then(|v| v.as_str()) {
+							return format!("📋 {name} result");
+						}
+					}
+					_ => {}
+				}
             }
         }
     }
@@ -219,11 +219,11 @@ pub fn build_tree(entries: Vec<SessionEntry>) -> Vec<TreeNode> {
         .collect();
 
     for (parent_id, child_id) in child_ids {
-        if let Some(child) = node_map.remove(&child_id) {
-            if let Some(parent) = node_map.get_mut(&parent_id) {
-                parent.children.push(child);
-            }
-        }
+        if let Some(child) = node_map.remove(&child_id)
+            && let Some(parent) = node_map.get_mut(&parent_id)
+		{
+			parent.children.push(child);
+		}
     }
 
     // Collect roots
@@ -323,13 +323,11 @@ pub fn find_latest_session_file(session_dir: &Path) -> Option<PathBuf> {
                         continue;
                     }
                     let jsonl = run_path.join("session.jsonl");
-                    if jsonl.exists() {
-                        if let Ok(meta) = std::fs::metadata(&jsonl) {
-                            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                            if latest.is_none() || modified > latest.as_ref().unwrap().0 {
-                                latest = Some((modified, jsonl));
-                            }
-                        }
+                    if jsonl.exists() && let Ok(meta) = std::fs::metadata(&jsonl) {
+						let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+						if latest.is_none() || modified > latest.as_ref().unwrap().0 {
+							latest = Some((modified, jsonl));
+						}
                     }
                 }
             }

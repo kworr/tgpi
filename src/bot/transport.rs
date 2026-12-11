@@ -100,12 +100,10 @@ pub async fn send_text(
         if let Some(thread) = thread {
             request = request.with_message_thread_id(thread);
         }
-        if i == 0 {
-            if let Some(msg_id) = reply_to {
-                request = request
-                    .with_reply_parameters(ReplyParameters::default().with_message_id(msg_id));
-            }
-        }
+        if i == 0 && let Some(msg_id) = reply_to {
+			request = request
+				.with_reply_parameters(ReplyParameters::default().with_message_id(msg_id));
+		}
         last = Some(bot.execute(request).await?);
     }
 
@@ -200,13 +198,13 @@ fn split_text(text: &str, limit: usize) -> Vec<String> {
 
     while start < text.len() {
         let end = std::cmp::min(start + limit, text.len());
-        if end < text.len() {
-            if let Some(newline_pos) = text[start..end].rfind('\n') {
-                chunks.push(text[start..start + newline_pos + 1].to_string());
-                start += newline_pos + 1;
-                continue;
-            }
-        }
+        if end < text.len()
+			&& let Some(newline_pos) = text[start..end].rfind('\n')
+		{
+			chunks.push(text[start..start + newline_pos + 1].to_string());
+			start += newline_pos + 1;
+			continue;
+		}
         chunks.push(text[start..end].to_string());
         start = end;
     }

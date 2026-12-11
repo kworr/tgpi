@@ -923,7 +923,10 @@ async fn process_prompt(
             smol::Timer::after(std::time::Duration::from_secs(60)).await;
             None
         },
-        async { Some(edit_task.await) },
+        async {
+			let _: () = edit_task.await;
+			Some(())
+		},
     )
     .await;
     if drained.is_none() {

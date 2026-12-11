@@ -75,7 +75,7 @@ pub async fn cmd_tree(
     let text = format!("🌳 <b>Session Tree</b>\n\n<pre>{rendered}</pre>");
 
     transport::send_text(
-        &bot,
+        bot,
         tg::chat_id(msg),
         tg::thread_id(msg),
         Some(msg.id),
