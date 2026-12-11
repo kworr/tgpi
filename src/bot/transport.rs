@@ -7,7 +7,7 @@ use log::warn;
 use tgbot::api::{Client, ExecuteError};
 use tgbot::types::{
     ChatAction, ChatPeerId, EditMessageText, InlineKeyboardMarkup, InputText, Integer, Message,
-    ParseMode, ReplyParameters, SendChatAction, SendMessage,
+    ParseMode, ReactionType, ReplyParameters, SendChatAction, SendMessage, SetMessageReaction,
 };
 
 /// Telegram message length limit.
@@ -157,6 +157,22 @@ pub async fn edit_text(
         }
         Err(e) => Err(e),
     }
+}
+
+/// Replace the bot's reaction on a message with `emoji`.
+///
+/// Telegram keeps one reaction per bot and message, so the answer replaces the
+/// acknowledgement instead of adding another reaction.
+pub async fn react(
+    bot: &Client,
+    chat: ChatId,
+    message_id: MessageId,
+    emoji: &str,
+) -> Result<(), ExecuteError> {
+    let request = SetMessageReaction::new(chat, message_id)
+        .with_reaction([ReactionType::emoji(emoji)]);
+    bot.execute(request).await?;
+    Ok(())
 }
 
 /// Send a "typing" chat action.

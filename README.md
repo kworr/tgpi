@@ -180,7 +180,7 @@ docker compose up -d
 ## Features
 
 - **Per-chat sessions** — isolated conversation state per Telegram chat
-- **Streaming responses** — real-time progress updates as Pi generates output
+- **Streaming responses** — the answer edits in place, each reasoning block is a folded quote, and every tool call is its own notification with the full command
 - **Voice transcription** — send voice messages, get transcribed and processed
 - **Image processing** — send photos for visual analysis
 - **Model picker** — switch AI models via inline keyboard

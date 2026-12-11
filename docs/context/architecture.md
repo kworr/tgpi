@@ -113,25 +113,26 @@ error.rs ──► thiserror, stacked_errors, teloxide
    └─ process_prompt()
        │
 4. process_prompt:                                                   ▼
+   ├─ react 👁 to the prompt message
    ├─ state::chat_key_to_context(key) → SessionContext
    ├─ sessions.get_or_create(ctx)
    │      └─ first call: CliSession::create(config, ctx)
    │           └─ creates session dir or uses bootstrap path
-   ├─ bot.send_message("🤔 Thinking...")
    ├─ create mpsc::channel::<PiEvent>(256)
-   ├─ spawn tokio task for streaming edits (1.5s debounce)
-   │      ├─ ThinkingDelta → (suppressed, too noisy for Telegram)
-   │      ├─ TextDelta → accumulate + debounced edit ("🔄" indicator)
-   │      ├─ ToolStart → show "🔧 <tool_name>..."
-   │      ├─ ToolEnd → restore to accumulated text
-   │      ├─ TurnEnd → final edit with complete response
+   ├─ spawn task for streaming edits (4s debounce)
+   │      ├─ ThinkingDelta → accumulate; ThinkingEnd posts it as an expandable blockquote
+   │      ├─ TextDelta → accumulate; the first text creates the answer message, later edits are debounced
+   │      ├─ ToolStart → post a separate notification with the full command
+   │      ├─ ToolEnd → edit that notification with the result and output tail
+   │      ├─ TurnEnd → final answer edit
    │      └─ Error → append error indicator
    ├─ session.prompt_streaming(prompt, tx)
    │      └─ CliSession: spawns `pi --mode json --print <text>`
    │           └─ stdout parsed line-by-line as JSON events
    │           └─ JsonEvent → PiEvent mapping via mpsc channel
    ├─ wait for edit task (5s timeout)
-   └─ format::markdown_to_telegram_html(response) → transport::edit_text(final)
+   ├─ refresh the pinned status line
+   └─ react ✔️ to the prompt message
 
 5. state.end_processing(key)
 ```
@@ -183,13 +184,13 @@ error.rs ──► thiserror, stacked_errors, teloxide
 | Decision | Choice | Rationale |
 |---|---|---|
 | Session abstraction | `PiSession` trait (async_trait) | Allows future direct-protocol impl beyond CLI subprocess |
-| Streaming events | `PiEvent` enum + mpsc channel | Real-time progress to Telegram; thinking/tool/text deltas |
+| Streaming events | `PiEvent` enum + mpsc channel | Real-time progress to Telegram; reasoning is posted folded, tool calls as separate notifications |
 | JSON event parsing | `pi --mode json --print` → line-by-line serde | Structured streaming from CLI; maps directly to `PiEvent` |
-| Debounced edits | 1.5s interval, skip if text unchanged | Avoid Telegram rate limits; reduce API calls during streaming |
+| Debounced edits | 4s interval, skip if text unchanged | Avoid Telegram rate limits; reduce API calls during streaming |
 | Per-chat session | `HashMap<SessionContext, Arc<dyn PiSession>>` | Each Telegram chat/thread gets isolated Pi state |
 | Bootstrap session | First-created session consumes `PI_SESSION_PATH` | Enables resuming an existing Pi session |
 | Chat busy guard | `BotChatState` with `Arc<Mutex<>>` | Prevents concurrent prompts per chat (Pi CLI is single-threaded) |
-| Process abort | SIGTERM via `libc::kill` (Unix) | Graceful termination of running `pi` subprocess |
+| Process abort | SIGTERM via `libc::kill` (Unix), then wait for exit | pi records `stopReason: aborted`; telepi then appends a `telepi_abort` custom message so the next turn's model context knows the user cancelled the work |
 | Message splitting | `transport::split_text` at 4096 chars, newline-aware | Telegram API limit compliance |
 | Config resolution | `telepi.toml` → env vars → .env | TOML as primary config; env vars override; `.env` as fallback |
 | Voice backends | Priority: Parakeet > Sherpa-ONNX > OpenAI Whisper | Local-first, cloud fallback |
@@ -246,7 +247,7 @@ pi --mode json --print <text>
 | Voice: Sherpa-ONNX | Stub | `transcribe_sherpa()` returns error |
 | Voice: OpenAI Whisper | Working | Uses `OPENAI_API_KEY`, multipart upload |
 | Photo handler | Working | Downloads image, calls `prompt_with_images()` |
-| Abort | Working (Unix) | Sends SIGTERM to child process PID |
+| Abort | Working (Unix) | Sends SIGTERM to child process PID, waits for exit, appends the abort note to the session |
 | /tree | Working | Parses session JSONL, renders tree via `pi/tree.rs` |
 | /branch | Stub | "coming soon" — would navigate tree entries |
 | /label | Stub | "coming soon" — would label tree entries |

@@ -1,9 +1,12 @@
-//! The progress line of a streaming answer: what the running tool does.
+//! Streaming messages: the answer, the reasoning and the tool calls.
 //!
-//! One line per tool call, so a long `bash` never leaves the chat on a bare
-//! "🔧 bash..." with nothing to say what is running. `pi.tool_verbosity` decides how
-//! much of that line the chat sees, and a failed call always carries its output.
+//! Each part is its own Telegram message. The streamed answer edits one
+//! placeholder in place; a reasoning block becomes an expandable blockquote, so
+//! Telegram folds it; a tool call becomes a notification with its full command.
+//! `pi.tool_verbosity` decides how much of a tool call the chat sees, and a
+//! failed call always carries its output.
 
+use crate::bot::transport::TELEGRAM_MESSAGE_LIMIT;
 use crate::config::ToolVerbosity;
 use crate::format::{escape_html, markdown_to_telegram_html};
 
@@ -11,15 +14,17 @@ use crate::format::{escape_html, markdown_to_telegram_html};
 const TAIL_LINE_LIMIT: usize = 120;
 /// How many output lines the tail keeps.
 const TAIL_LINES: usize = 5;
-/// Longest argument summary shown after the tool name.
-const SUMMARY_LIMIT: usize = 100;
+/// Longest escaped command chunk: the header and the output tail need the rest.
+const COMMAND_CHUNK: usize = 3000;
+/// Longest escaped reasoning chunk: the blockquote tags need the rest.
+const THINKING_CHUNK: usize = 3500;
 
-/// A tool call as the progress line shows it.
+/// A tool call as the chat shows it.
 #[derive(Debug, Clone)]
 pub struct ToolCall {
     pub id: String,
     pub name: String,
-    /// Main argument of the call: the command of `bash`, the path of `read`.
+    /// Main argument of the call: the full command of `bash`, the path of `read`.
     pub summary: Option<String>,
     /// `None` while it runs, then whether it failed.
     pub is_error: Option<bool>,
@@ -39,53 +44,90 @@ impl ToolCall {
     }
 }
 
-/// The line of one tool call, `None` when the verbosity hides it.
-pub fn tool_line(verbosity: ToolVerbosity, call: &ToolCall, tail: &[String]) -> Option<String> {
-    if verbosity == ToolVerbosity::None {
-        return None;
+/// Whether the verbosity shows this call at all.
+pub fn is_visible(verbosity: ToolVerbosity, call: &ToolCall) -> bool {
+    match verbosity {
+        ToolVerbosity::None => false,
+        ToolVerbosity::ErrorsOnly => call.is_error == Some(true),
+        ToolVerbosity::Summary | ToolVerbosity::All => true,
     }
-    if verbosity == ToolVerbosity::ErrorsOnly && call.is_error != Some(true) {
-        return None;
-    }
+}
 
+/// The header line: status icon, tool name and duration.
+pub fn tool_header(call: &ToolCall) -> String {
     let icon = match call.is_error {
         None => "🔧",
         Some(true) => "❌",
         Some(false) => "✅",
     };
-    let mut line = format!("{icon} <i>{}</i>", escape_html(&call.name));
-    if let Some(summary) = &call.summary {
-        let summary: String = summary.trim().chars().take(SUMMARY_LIMIT).collect();
-        if !summary.is_empty() {
-            line.push_str(&format!(" · <code>{}</code>", escape_html(&summary)));
-        }
-    }
+    let mut line = format!("{icon} <b>{}</b>", escape_html(&call.name));
     if let Some(duration_ms) = call.duration_ms {
         line.push_str(&format!(" · {:.1}s", duration_ms as f64 / 1000.0));
     }
-    // `all` keeps the output tail; a failure shows it at any verbosity.
-    if !tail.is_empty() && (verbosity == ToolVerbosity::All || call.is_error == Some(true)) {
-        line.push_str("\n<pre>");
-        for (index, output) in tail.iter().enumerate() {
-            if index > 0 {
-                line.push('\n');
-            }
-            line.push_str(&escape_html(output));
-        }
-        line.push_str("</pre>");
-    }
-    Some(line)
+    line
 }
 
-/// The whole streaming message: the answer so far and the tool line under it.
-pub fn message(accumulated: &str, tool: Option<&str>) -> String {
-    let text = markdown_to_telegram_html(accumulated);
-    let text = text.trim_end();
-    match (text.is_empty(), tool) {
-        (true, Some(tool)) => tool.to_string(),
-        (true, None) => "<b>Pi:</b> 🔄".to_string(),
-        (false, Some(tool)) => format!("<b>Pi:</b> 🔄\n{text}\n\n{tool}"),
-        (false, None) => format!("<b>Pi:</b> 🔄\n{text}"),
+/// One tool notification: header, a command chunk and the output tail.
+///
+/// `command` is the first chunk of [`command_chunks`]; the other chunks go out
+/// as separate [`command_message`]s, so a long command stays whole.
+pub fn tool_message(
+    call: &ToolCall,
+    command: Option<&str>,
+    tail: &[String],
+    verbosity: ToolVerbosity,
+) -> String {
+    let mut message = tool_header(call);
+    if let Some(command) = command.map(str::trim).filter(|text| !text.is_empty()) {
+        message.push_str(&format!("\n<pre>{}</pre>", escape_html(command)));
+    }
+    // `all` keeps the output tail; a failure shows it at any verbosity.
+    if !tail.is_empty() && (verbosity == ToolVerbosity::All || call.is_error == Some(true)) {
+        let tail_html = format!("\n<pre>{}</pre>", escape_html(&tail.join("\n")));
+        if message.len() + tail_html.len() <= TELEGRAM_MESSAGE_LIMIT {
+            message.push_str(&tail_html);
+        }
+    }
+    message
+}
+
+/// A continuation message for a command too long for one notification.
+pub fn command_message(command: &str) -> String {
+    format!("<pre>{}</pre>", escape_html(command))
+}
+
+/// Split the full command into chunks that fit one message once escaped.
+pub fn command_chunks(command: Option<&str>) -> Vec<String> {
+    let Some(command) = command.map(str::trim).filter(|text| !text.is_empty()) else {
+        return Vec::new();
+    };
+    split_escaped(command, COMMAND_CHUNK)
+}
+
+/// Each reasoning chunk as an expandable blockquote: Telegram folds a long one.
+pub fn thinking_messages(text: &str) -> Vec<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Vec::new();
+    }
+    split_escaped(text, THINKING_CHUNK)
+        .into_iter()
+        .map(|chunk| format!("<blockquote expandable>{}</blockquote>", escape_html(&chunk)))
+        .collect()
+}
+
+/// The streamed answer without a placeholder.
+pub fn answer_body(accumulated: &str) -> String {
+    markdown_to_telegram_html(accumulated).trim_end().to_string()
+}
+
+/// The streamed answer, with a placeholder while it is still empty.
+pub fn answer(accumulated: &str) -> String {
+    let text = answer_body(accumulated);
+    if text.is_empty() {
+        "🔄".to_string()
+    } else {
+        text
     }
 }
 
@@ -104,6 +146,37 @@ pub fn push_tail(tail: &mut Vec<String>, output: &str) {
     }
 }
 
+/// Split raw text into chunks whose escaped form fits `limit` bytes, preferring
+/// a line break when there is one.
+fn split_escaped(text: &str, limit: usize) -> Vec<String> {
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    while start < text.len() {
+        let mut escaped_len = 0;
+        let mut end = start;
+        let mut last_newline = None;
+        for (index, ch) in text[start..].char_indices() {
+            let escaped = escape_html(&ch.to_string()).len();
+            if escaped_len + escaped > limit && index > 0 {
+                break;
+            }
+            if ch == '\n' {
+                last_newline = Some(start + index + ch.len_utf8());
+            }
+            escaped_len += escaped;
+            end = start + index + ch.len_utf8();
+        }
+        if end < text.len()
+            && let Some(newline) = last_newline
+        {
+            end = newline;
+        }
+        chunks.push(text[start..end].to_string());
+        start = end;
+    }
+    chunks
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -113,15 +186,16 @@ mod tests {
     }
 
     #[test]
-    fn test_running_call_shows_the_command() {
-        let line = tool_line(
-            ToolVerbosity::Summary,
+    fn test_running_call_shows_the_full_command() {
+        let message = tool_message(
             &call("bash", Some("grep -in telepi /var/log/messages")),
+            Some("grep -in telepi /var/log/messages"),
             &[],
+            ToolVerbosity::Summary,
         );
         assert_eq!(
-            line.as_deref(),
-            Some("🔧 <i>bash</i> · <code>grep -in telepi /var/log/messages</code>")
+            message,
+            "🔧 <b>bash</b>\n<pre>grep -in telepi /var/log/messages</pre>"
         );
     }
 
@@ -131,26 +205,26 @@ mod tests {
         call.is_error = Some(false);
         call.duration_ms = Some(1_240);
         assert_eq!(
-            tool_line(ToolVerbosity::Summary, &call, &[]).as_deref(),
-            Some("✅ <i>read</i> · <code>src/main.rs</code> · 1.2s")
+            tool_message(&call, Some("src/main.rs"), &[], ToolVerbosity::Summary),
+            "✅ <b>read</b> · 1.2s\n<pre>src/main.rs</pre>"
         );
     }
 
     #[test]
     fn test_none_hides_every_call() {
-        assert_eq!(
-            tool_line(ToolVerbosity::None, &call("bash", Some("ls")), &[]),
-            None
-        );
+        assert!(!is_visible(
+            ToolVerbosity::None,
+            &call("bash", Some("ls"))
+        ));
     }
 
     #[test]
     fn test_errors_only_hides_a_healthy_call() {
         let mut call = call("bash", Some("ls"));
         call.is_error = Some(false);
-        assert_eq!(tool_line(ToolVerbosity::ErrorsOnly, &call, &[]), None);
+        assert!(!is_visible(ToolVerbosity::ErrorsOnly, &call));
         call.is_error = Some(true);
-        assert!(tool_line(ToolVerbosity::ErrorsOnly, &call, &[]).is_some());
+        assert!(is_visible(ToolVerbosity::ErrorsOnly, &call));
     }
 
     #[test]
@@ -159,8 +233,8 @@ mod tests {
         call.is_error = Some(true);
         let tail = vec!["exit status 1".to_string()];
         assert_eq!(
-            tool_line(ToolVerbosity::Summary, &call, &tail).as_deref(),
-            Some("❌ <i>bash</i> · <code>false</code>\n<pre>exit status 1</pre>")
+            tool_message(&call, Some("false"), &tail, ToolVerbosity::Summary),
+            "❌ <b>bash</b>\n<pre>false</pre>\n<pre>exit status 1</pre>"
         );
     }
 
@@ -168,35 +242,64 @@ mod tests {
     fn test_output_tail_belongs_to_all() {
         let call = call("bash", Some("make"));
         let tail = vec!["line".to_string()];
-        assert!(!tool_line(ToolVerbosity::Summary, &call, &tail)
-            .expect("line")
-            .contains("<pre>"));
-        assert!(tool_line(ToolVerbosity::All, &call, &tail)
-            .expect("line")
-            .contains("<pre>line</pre>"));
-    }
-
-    #[test]
-    fn test_summary_is_escaped_and_cut() {
-        let long = "a".repeat(400);
-        let line = tool_line(ToolVerbosity::Summary, &call("bash", Some(&long)), &[])
-            .expect("line");
-        assert!(line.contains(&"a".repeat(SUMMARY_LIMIT)));
-        assert!(!line.contains(&"a".repeat(SUMMARY_LIMIT + 1)));
-        assert!(tool_line(ToolVerbosity::Summary, &call("bash", Some("a < b && c")), &[])
-            .expect("line")
-            .contains("a &lt; b &amp;&amp; c"));
-    }
-
-    #[test]
-    fn test_message_shows_text_and_tool_line() {
-        assert_eq!(message("", None), "<b>Pi:</b> 🔄");
-        assert_eq!(message("  ", Some("🔧 x")), "🔧 x");
-        assert_eq!(message("hi", None), "<b>Pi:</b> 🔄\nhi");
-        assert_eq!(
-            message("hi", Some("🔧 x")),
-            "<b>Pi:</b> 🔄\nhi\n\n🔧 x"
+        assert!(!tool_message(&call, Some("make"), &tail, ToolVerbosity::Summary).contains("<pre>line"));
+        assert!(
+            tool_message(&call, Some("make"), &tail, ToolVerbosity::All).contains("<pre>line</pre>")
         );
+    }
+
+    #[test]
+    fn test_command_is_escaped_and_kept_whole() {
+        let long = "a".repeat(400);
+        let message = tool_message(
+            &call("bash", Some(&long)),
+            Some(&long),
+            &[],
+            ToolVerbosity::Summary,
+        );
+        assert!(message.contains(&long));
+        assert!(
+            tool_message(
+                &call("bash", Some("a < b && c")),
+                Some("a < b && c"),
+                &[],
+                ToolVerbosity::Summary
+            )
+            .contains("a &lt; b &amp;&amp; c")
+        );
+    }
+
+    #[test]
+    fn test_a_long_command_is_split_into_valid_messages() {
+        let command = (0..300)
+            .map(|index| format!("echo line {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let chunks = command_chunks(Some(&command));
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.concat(), command);
+        for chunk in &chunks {
+            let message = command_message(chunk);
+            assert!(message.len() <= TELEGRAM_MESSAGE_LIMIT);
+        }
+    }
+
+    #[test]
+    fn test_reasoning_is_a_folded_blockquote() {
+        let messages = thinking_messages("  weigh the options\nand choose  ");
+        assert_eq!(
+            messages,
+            vec!["<blockquote expandable>weigh the options\nand choose</blockquote>"]
+        );
+        assert!(thinking_messages("  ").is_empty());
+    }
+
+    #[test]
+    fn test_answer_shows_a_placeholder_only_while_empty() {
+        assert_eq!(answer(""), "🔄");
+        assert_eq!(answer("  "), "🔄");
+        assert_eq!(answer("hi"), "hi");
+        assert_eq!(answer("**hi**"), "<b>hi</b>");
     }
 
     #[test]
