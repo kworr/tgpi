@@ -8,6 +8,7 @@
 //! key = "101::5"
 //! session_path = "/home/rock/.local/share/telepi/sessions/…/session.jsonl"
 //! status_message_id = 42
+//! topic_name = "Fix the status line"
 //! ```
 
 use std::path::{Path, PathBuf};
@@ -24,6 +25,9 @@ pub struct ChatState {
     pub session_path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_message_id: Option<i64>,
+    /// Title of the forum topic as the bot last saw it: Telegram cannot read it back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic_name: Option<String>,
 }
 
 /// The whole state file.
@@ -94,6 +98,16 @@ impl ChatStore {
     pub async fn get(&self, key: &str) -> Option<ChatState> {
         let inner = self.inner.lock().await;
         inner.chats.iter().find(|chat| chat.key == key).cloned()
+    }
+
+    /// The chat whose status message is `message_id`, if any.
+    pub async fn status_owner(&self, message_id: i64) -> Option<ChatState> {
+        let inner = self.inner.lock().await;
+        inner
+            .chats
+            .iter()
+            .find(|chat| chat.status_message_id == Some(message_id))
+            .cloned()
     }
 
     /// Apply `change` to one chat's state and save. Returns the updated state.
@@ -179,12 +193,15 @@ mod tests {
                 .update("101::5", |chat| {
                     chat.session_path = Some(PathBuf::from("/tmp/s.jsonl"));
                     chat.status_message_id = Some(42);
+                    chat.topic_name = Some("Fix the status line".to_string());
                 })
                 .await;
             let reloaded = ChatStore::load(dir.path().join("state.toml"));
             let chat = reloaded.get("101::5").await.expect("stored chat");
             assert_eq!(chat.session_path, Some(PathBuf::from("/tmp/s.jsonl")));
             assert_eq!(chat.status_message_id, Some(42));
+            assert_eq!(chat.topic_name.as_deref(), Some("Fix the status line"));
+            assert_eq!(reloaded.status_owner(42).await.map(|chat| chat.key), Some("101::5".to_string()));
         });
     }
 

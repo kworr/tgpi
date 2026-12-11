@@ -33,6 +33,8 @@ pub struct StatusSnapshot {
     pub auto_compact: bool,
     pub provider: Option<String>,
     pub model: Option<String>,
+    /// Display name the user gave the session; an empty name clears it.
+    pub session_name: Option<String>,
 }
 
 /// Usage of one accounting unit: an assistant response, a tool result, a compaction.
@@ -88,6 +90,11 @@ pub fn read_session_status(session_path: &Path) -> StatusSnapshot {
             .and_then(Value::as_str)
             .unwrap_or_default()
         {
+            "session_info" => {
+                snapshot.session_name = string_field(&value, "name")
+                    .map(|name| name.trim().to_string())
+                    .filter(|name| !name.is_empty());
+            }
             "model_change" => {
                 if let Some(provider) = string_field(&value, "provider") {
                     snapshot.provider = Some(provider);
@@ -315,6 +322,26 @@ mod tests {
         let snapshot = read_session_status(file.path());
         assert_eq!(snapshot, StatusSnapshot::default());
         assert_eq!(render(&snapshot), "↑0 ↓0 $0.000 ?/?");
+    }
+
+    #[test]
+    fn test_session_name_comes_from_the_latest_session_info() {
+        let file = write_session(&[
+            r#"{"type":"session","id":"s1"}"#,
+            r#"{"type":"session_info","name":" first "}"#,
+            r#"{"type":"session_info","name":"second"}"#,
+        ]);
+        let snapshot = read_session_status(file.path());
+        assert_eq!(snapshot.session_name.as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn test_empty_session_name_clears_it() {
+        let file = write_session(&[
+            r#"{"type":"session_info","name":"first"}"#,
+            r#"{"type":"session_info","name":""}"#,
+        ]);
+        assert_eq!(read_session_status(file.path()).session_name, None);
     }
 
     #[test]

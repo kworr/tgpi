@@ -477,6 +477,7 @@ pub async fn photo_handler(
             state,
             &key,
             tg::chat_id(msg),
+            tg::thread_id(msg),
             message_id,
             &info.session_path,
         )
@@ -598,6 +599,7 @@ async fn process_prompt(
                             &status_state,
                             &chat_key,
                             chat_id,
+                            thread_id,
                             message_id,
                             &status_path,
                         )
@@ -690,6 +692,7 @@ async fn process_prompt(
             state,
             key,
             chat_id,
+            thread_id,
             message_id,
             &info.session_path,
         )

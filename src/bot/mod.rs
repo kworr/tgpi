@@ -5,6 +5,7 @@ pub mod prompt_inbox;
 pub mod state;
 pub mod status;
 pub mod tg;
+pub mod topic;
 pub mod transport;
 
 use std::collections::HashMap;
@@ -56,6 +57,18 @@ impl BotHandler {
     }
 
     async fn dispatch_message(&self, msg: &Message) {
+        // Service messages that only mirror bot actions: the pin notice is deleted, and a
+        // topic title is kept for the rename check. Neither is a prompt.
+        if let Some(pinned) = tg::pinned_message_id(msg) {
+            status::drop_pin_notice(&self.tg, &self.state, msg, pinned).await;
+            return;
+        }
+        if let Some(name) = tg::topic_name(msg) {
+            let key = state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
+            topic::remember(&self.state, &key, name).await;
+            return;
+        }
+
         let result = match tg::text(msg).and_then(commands::Command::parse) {
             Some(cmd) => commands::dispatch(&self.tg, msg, cmd, &self.state).await,
             None if tg::is_voice(msg) => handler::voice_handler(&self.tg, msg, &self.state).await,

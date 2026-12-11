@@ -4,7 +4,7 @@
 //! conversation it belongs to, and what it carries — and tgbot spreads those
 //! over `sender`, `chat`/`message_thread_id` and the `MessageData` enum.
 
-use tgbot::types::{Message, MessageData, MessageSender};
+use tgbot::types::{MaybeInaccessibleMessage, Message, MessageData, MessageSender};
 
 /// Chat id of the message.
 pub fn chat_id(msg: &Message) -> i64 {
@@ -61,6 +61,26 @@ pub fn image_file_id(msg: &Message) -> Option<&str> {
     match &msg.data {
         MessageData::Photo(attachment) => attachment.data.last().map(|p| p.file_id.as_str()),
         MessageData::Document(attachment) => Some(attachment.data.file_id.as_str()),
+        _ => None,
+    }
+}
+
+/// Id of the message a "pinned a message" service message announces.
+pub fn pinned_message_id(msg: &Message) -> Option<i64> {
+    match &msg.data {
+        MessageData::PinnedMessage(pinned) => Some(match pinned {
+            MaybeInaccessibleMessage::Message(message) => message.id,
+            MaybeInaccessibleMessage::InaccessibleMessage(message) => message.message_id,
+        }),
+        _ => None,
+    }
+}
+
+/// Title a topic service message reports: a created topic, or an edited one.
+pub fn topic_name(msg: &Message) -> Option<&str> {
+    match &msg.data {
+        MessageData::ForumTopicCreated(created) => Some(created.name.as_str()),
+        MessageData::ForumTopicEdited(edited) => edited.name.as_deref(),
         _ => None,
     }
 }
