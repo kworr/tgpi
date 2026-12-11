@@ -44,8 +44,12 @@ impl Command {
     }
 
     /// Parse `/command` (with optional `@botname` and arguments).
+    ///
+    /// A command must start with `/`. Without that check an ordinary prompt
+    /// such as `new task please` would parse as [`Command::New`] and reset the
+    /// chat's session instead of reaching pi.
     pub fn parse(text: &str) -> Option<Command> {
-        let name = text.split_whitespace().next()?.trim_start_matches('/');
+        let name = text.split_whitespace().next()?.strip_prefix('/')?;
         let name = name.split('@').next()?.to_ascii_lowercase();
         Command::all()
             .iter()

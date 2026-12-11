@@ -231,4 +231,24 @@ mod tests {
         assert_eq!(commands::Command::parse("hello"), None);
         assert_eq!(commands::Command::parse("/nope"), None);
     }
+
+    /// A prompt that merely opens with a command word is not a command.
+    #[test]
+    fn test_commands_parse_requires_slash() {
+        assert_eq!(
+            commands::Command::parse("/new"),
+            Some(commands::Command::New)
+        );
+        assert_eq!(
+            commands::Command::parse("/NEW"),
+            Some(commands::Command::New)
+        );
+        assert_eq!(commands::Command::parse("new task please"), None);
+        assert_eq!(commands::Command::parse("new"), None);
+        assert_eq!(commands::Command::parse("abort please"), None);
+        assert_eq!(commands::Command::parse("help me"), None);
+        assert_eq!(commands::Command::parse("context?"), None);
+        assert_eq!(commands::Command::parse("/"), None);
+        assert_eq!(commands::Command::parse("//new"), None);
+    }
 }
