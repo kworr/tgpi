@@ -1,5 +1,5 @@
 use std::path::PathBuf;
-use tokio::sync::mpsc;
+use smol::channel as mpsc;
 
 /// Identifies a Telegram chat context that owns a Pi session.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -58,14 +58,24 @@ pub struct SessionStats {
 pub enum PiEvent {
     /// Thinking/reasoning content (streaming delta).
     ThinkingDelta { delta: String },
+    /// The current reasoning block ended; post what was accumulated.
+    ThinkingEnd,
     /// Text content (streaming delta).
     TextDelta { delta: String },
-    /// A tool call started.
-    ToolStart { tool_name: String, tool_call_id: String },
+    /// A tool call started; `summary` is its full main argument, when known.
+    ToolStart {
+        tool_name: String,
+        tool_call_id: String,
+        summary: Option<String>,
+    },
     /// Tool call output.
     ToolOutput { tool_call_id: String, output: String, is_error: bool },
-    /// A tool call ended.
-    ToolEnd { tool_call_id: String },
+    /// A tool call ended; `is_error` is `None` when the event carries no verdict.
+    ToolEnd {
+        tool_call_id: String,
+        is_error: Option<bool>,
+        duration_ms: Option<u64>,
+    },
     /// Usage statistics (emitted at end).
     Usage { tokens_in: u64, tokens_out: u64, cost: f64, model: String },
     /// Turn ended with the final accumulated text.
@@ -78,6 +88,9 @@ pub enum PiEvent {
 ///
 /// Implementations can use the Pi CLI as a subprocess, or in the future,
 /// implement the Pi agent protocol directly.
+// async-trait pushes a bare `#[must_use]` onto every async method it expands,
+// which trips double_must_use on the boxed futures it returns.
+#[allow(clippy::double_must_use)]
 #[async_trait::async_trait]
 pub trait PiSession: Send + Sync {
     /// Get session metadata.

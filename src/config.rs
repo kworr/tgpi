@@ -8,19 +8,14 @@ use crate::paths;
 // ─── Tool Verbosity ──────────────────────────────────────────────────────────
 
 /// Tool output verbosity level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ToolVerbosity {
     All,
+    #[default]
     Summary,
     ErrorsOnly,
     None,
-}
-
-impl Default for ToolVerbosity {
-    fn default() -> Self {
-        Self::Summary
-    }
 }
 
 impl ToolVerbosity {
@@ -56,6 +51,7 @@ pub struct TomlConfig {
     pub pi: PiSection,
     pub prompt_inbox: PromptInboxSection,
     pub voice: VoiceSection,
+    pub status: StatusSection,
     pub proxy: Option<String>,
     pub log_level: Option<String>,
 }
@@ -74,6 +70,7 @@ pub struct PiSection {
     pub model: Option<String>,
     pub session_path: Option<PathBuf>,
     pub tool_verbosity: Option<ToolVerbosity>,
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -89,6 +86,17 @@ pub struct VoiceSection {
     pub openai_api_key: Option<String>,
     pub sherpa_onnx_model_dir: Option<PathBuf>,
     pub sherpa_onnx_num_threads: Option<u32>,
+}
+
+/// The pinned status message each chat keeps on top.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct StatusSection {
+    pub enabled: Option<bool>,
+    /// Tool steps between two status updates; 0 turns mid-turn updates off.
+    pub update_every: Option<u64>,
+    /// Pin the status message on creation.
+    pub pin: Option<bool>,
 }
 
 // ─── Resolved Config ─────────────────────────────────────────────────────────
@@ -117,6 +125,14 @@ pub struct TelePiConfig {
     pub sherpa_onnx_num_threads: u32,
     pub pi_session_path: Option<PathBuf>,
     pub pi_model: Option<String>,
+    /// How long one pi turn may run before telepi kills it.
+    pub pi_timeout_secs: u64,
+    /// Keep a status message per chat, mirroring pi's status line.
+    pub status_enabled: bool,
+    /// Tool steps between two status updates; 0 turns mid-turn updates off.
+    pub status_update_every: u64,
+    /// Pin the status message when it is created.
+    pub status_pin: bool,
     pub config_source: ConfigSource,
 }
 
@@ -141,6 +157,9 @@ pub fn load_config() -> Result<TelePiConfig> {
     let (toml_config, config_source) = load_toml_config()?;
 
     // Build resolved config, with env vars overriding TOML values
+    let pi_timeout_secs = env_override("PI_TIMEOUT_SECS")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or_else(|| resolve_pi_timeout(&toml_config));
     let telegram_bot_token = env_override("TELEGRAM_BOT_TOKEN")
         .or(toml_config.telegram.bot_token)
         .ok_or(TelePiError::InvalidConfig("missing required field: telegram.bot_token".into()))?;
@@ -171,6 +190,7 @@ pub fn load_config() -> Result<TelePiConfig> {
         })
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
+
 
     let tool_verbosity = env_override("TOOL_VERBOSITY")
         .map(|s| ToolVerbosity::from_str_loose(&s))
@@ -214,6 +234,19 @@ pub fn load_config() -> Result<TelePiConfig> {
         .or(toml_config.log_level)
         .unwrap_or_else(|| "info".to_string());
 
+    let status_enabled = env_bool("TELEPI_STATUS_ENABLED")
+        .or(toml_config.status.enabled)
+        .unwrap_or(true);
+
+    let status_update_every = env_override("TELEPI_STATUS_EVERY")
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .or(toml_config.status.update_every)
+        .unwrap_or(DEFAULT_STATUS_UPDATE_EVERY);
+
+    let status_pin = env_bool("TELEPI_STATUS_PIN")
+        .or(toml_config.status.pin)
+        .unwrap_or(true);
+
     Ok(TelePiConfig {
         telegram_bot_token,
         telegram_allowed_user_ids,
@@ -228,8 +261,20 @@ pub fn load_config() -> Result<TelePiConfig> {
         sherpa_onnx_num_threads,
         pi_session_path,
         pi_model,
+        pi_timeout_secs,
+        status_enabled,
+        status_update_every,
+        status_pin,
         config_source,
     })
+}
+
+/// Tool steps between two status updates when the config does not say.
+pub const DEFAULT_STATUS_UPDATE_EVERY: u64 = 8;
+
+/// Timeout for one pi turn, from `[pi] timeout_secs`; thirty minutes otherwise.
+fn resolve_pi_timeout(toml_config: &TomlConfig) -> u64 {
+    toml_config.pi.timeout_secs.unwrap_or(1800)
 }
 
 // ─── TOML File Resolution ────────────────────────────────────────────────────
@@ -299,6 +344,15 @@ fn env_override(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Read an optional boolean environment variable.
+fn env_bool(name: &str) -> Option<bool> {
+    match env_override(name)?.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 /// Parse comma-separated Telegram user IDs.
 fn parse_allowed_user_ids(raw: &str) -> Result<Vec<u64>> {
     raw.split(',')
@@ -347,6 +401,24 @@ mod tests {
     }
 
     #[test]
+    fn test_toml_parse_timeout() {
+        let toml_str = r#"
+[pi]
+timeout_secs = 900
+"#;
+        let config: TomlConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.pi.timeout_secs, Some(900));
+    }
+
+    #[test]
+    fn test_timeout_defaults_to_thirty_minutes() {
+        let config: TomlConfig = toml::from_str("").unwrap();
+        assert_eq!(config.pi.timeout_secs, None);
+        let resolved = resolve_pi_timeout(&config);
+        assert_eq!(resolved, 1800);
+    }
+
+    #[test]
     fn test_toml_parse() {
         let toml_str = r#"
 [telegram]
@@ -383,5 +455,30 @@ bot_token = "test-token"
         let config: TomlConfig = toml::from_str("").unwrap();
         assert!(config.telegram.bot_token.is_none());
         assert!(config.telegram.allowed_user_ids.is_empty());
+    }
+
+    #[test]
+    fn test_toml_parse_status_section() {
+        let config: TomlConfig = toml::from_str(
+            r#"
+[status]
+enabled = false
+update_every = 3
+pin = false
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.status.enabled, Some(false));
+        assert_eq!(config.status.update_every, Some(3));
+        assert_eq!(config.status.pin, Some(false));
+    }
+
+    #[test]
+    fn test_status_defaults() {
+        let config: TomlConfig = toml::from_str("").unwrap();
+        assert_eq!(config.status.enabled, None);
+        assert_eq!(config.status.update_every, None);
+        assert_eq!(config.status.pin, None);
+        assert_eq!(DEFAULT_STATUS_UPDATE_EVERY, 8);
     }
 }

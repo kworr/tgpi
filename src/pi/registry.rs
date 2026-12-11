@@ -1,11 +1,12 @@
+use smol::lock::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 use crate::config::TelePiConfig;
 use crate::error::Result;
-use crate::pi::session::{SessionContext, SessionInfo, PiSession};
 use crate::pi::cli_session::CliSession;
+use crate::pi::session::{PiSession, SessionContext, SessionInfo};
+use crate::store::ChatStore;
 
 /// Manages per-chat Pi sessions.
 ///
@@ -15,6 +16,8 @@ use crate::pi::cli_session::CliSession;
 pub struct SessionRegistry {
     inner: Arc<RwLock<SessionRegistryInner>>,
     config: Arc<TelePiConfig>,
+    /// Durable chat state: a restarted bot resumes the session each chat had.
+    store: Arc<ChatStore>,
 }
 
 impl std::fmt::Debug for SessionRegistry {
@@ -29,7 +32,7 @@ struct SessionRegistryInner {
 }
 
 impl SessionRegistry {
-    pub fn new(config: Arc<TelePiConfig>) -> Self {
+    pub fn new(config: Arc<TelePiConfig>, store: Arc<ChatStore>) -> Self {
         let bootstrap = config.pi_session_path.clone();
         Self {
             inner: Arc::new(RwLock::new(SessionRegistryInner {
@@ -37,6 +40,7 @@ impl SessionRegistry {
                 bootstrap_session_path: bootstrap,
             })),
             config,
+            store,
         }
     }
 
@@ -58,14 +62,18 @@ impl SessionRegistry {
             return Ok(session.clone());
         }
 
-        // Consume bootstrap path on first call
-        let bootstrap = inner.bootstrap_session_path.take();
+        // Consume bootstrap path on first call, else resume what this chat had.
+        let bootstrap = match inner.bootstrap_session_path.take() {
+            Some(path) => Some(path),
+            None => self
+                .store
+                .get(&ctx.to_string())
+                .await
+                .and_then(|chat| chat.session_path)
+                .filter(|path| path.exists()),
+        };
 
-        let session = CliSession::create(
-            self.config.clone(),
-            ctx.clone(),
-            bootstrap,
-        ).await?;
+        let session = CliSession::create(self.config.clone(), ctx.clone(), bootstrap).await?;
 
         let session: Arc<dyn PiSession> = Arc::new(session);
         inner.sessions.insert(ctx.clone(), session.clone());

@@ -32,13 +32,10 @@ pub enum TelePiError {
 
     #[error("serde error: {0}")]
     Serde(#[from] serde_json::Error),
-
-    #[error("{0}")]
-    Other(#[from] anyhow::Error),
 }
 
-impl From<teloxide::RequestError> for TelePiError {
-    fn from(err: teloxide::RequestError) -> Self {
+impl From<tgbot::api::ExecuteError> for TelePiError {
+    fn from(err: tgbot::api::ExecuteError) -> Self {
         TelePiError::Telegram(format!("{err}"))
     }
 }
@@ -60,6 +57,5 @@ pub fn to_friendly_error(err: &TelePiError) -> String {
         TelePiError::Io(e) => format!("IO error: {e}"),
         TelePiError::Http(e) => format!("Network error: {e}"),
         TelePiError::Serde(e) => format!("Data format error: {e}"),
-        TelePiError::Other(e) => format!("{e}"),
     }
 }

@@ -15,6 +15,10 @@ pub struct SessionEntry {
     pub parent_id: Option<String>,
     pub timestamp: Option<String>,
     pub message: Option<EntryMessage>,
+    /// `custom_message` content: a string or a list of content blocks.
+    pub content: Option<serde_json::Value>,
+    #[serde(rename = "customType")]
+    pub custom_type: Option<String>,
     #[serde(rename = "modelId")]
     pub model_id: Option<String>,
     pub provider: Option<String>,
@@ -71,6 +75,13 @@ impl TreeNode {
                     "💬 Message".to_string()
                 }
             }
+            "custom_message" => match self.entry.custom_type.as_deref() {
+                Some("telepi_abort") => "⛔ Turn aborted by the user".to_string(),
+                _ => match self.entry.content.as_ref().map(value_preview) {
+                    Some(preview) if !preview.is_empty() => format!("💬 {preview}"),
+                    _ => "💬 Message".to_string(),
+                },
+            },
             other => format!("❓ {other}"),
         }
     }
@@ -85,6 +96,18 @@ impl TreeNode {
     }
 }
 
+/// First text of a `custom_message` content value.
+fn value_preview(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(text) => truncate(text, 60),
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .find_map(|block| block.get("text").and_then(|text| text.as_str()))
+            .map_or_else(String::new, |text| truncate(text, 60)),
+        _ => String::new(),
+    }
+}
+
 /// Extract a text preview from a message entry.
 fn extract_text_preview(msg: &EntryMessage) -> String {
     let content = match &msg.content {
@@ -95,32 +118,32 @@ fn extract_text_preview(msg: &EntryMessage) -> String {
     // content is usually an array of content blocks
     if let Some(arr) = content.as_array() {
         for block in arr {
-            if let Some(obj) = block.as_object() {
-                if let Some(t) = obj.get("type").and_then(|v| v.as_str()) {
-                    match t {
-                        "text" => {
-                            if let Some(text) = obj.get("text").and_then(|v| v.as_str()) {
-                                return truncate(text, 60);
-                            }
-                        }
-                        "thinking" => {
-                            if let Some(thinking) = obj.get("thinking").and_then(|v| v.as_str()) {
-                                return format!("💭 {}", truncate(thinking, 50));
-                            }
-                        }
-                        "tool_use" => {
-                            if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
-                                return format!("🔧 {name}");
-                            }
-                        }
-                        "toolResult" => {
-                            if let Some(name) = obj.get("toolName").and_then(|v| v.as_str()) {
-                                return format!("📋 {name} result");
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+            if let Some(obj) = block.as_object()
+                && let Some(t) = obj.get("type").and_then(|v| v.as_str())
+			{
+				match t {
+					"text" => {
+						if let Some(text) = obj.get("text").and_then(|v| v.as_str()) {
+							return truncate(text, 60);
+						}
+					}
+					"thinking" => {
+						if let Some(thinking) = obj.get("thinking").and_then(|v| v.as_str()) {
+							return format!("💭 {}", truncate(thinking, 50));
+						}
+					}
+					"tool_use" => {
+						if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
+							return format!("🔧 {name}");
+						}
+					}
+					"toolResult" => {
+						if let Some(name) = obj.get("toolName").and_then(|v| v.as_str()) {
+							return format!("📋 {name} result");
+						}
+					}
+					_ => {}
+				}
             }
         }
     }
@@ -196,11 +219,11 @@ pub fn build_tree(entries: Vec<SessionEntry>) -> Vec<TreeNode> {
         .collect();
 
     for (parent_id, child_id) in child_ids {
-        if let Some(child) = node_map.remove(&child_id) {
-            if let Some(parent) = node_map.get_mut(&parent_id) {
-                parent.children.push(child);
-            }
-        }
+        if let Some(child) = node_map.remove(&child_id)
+            && let Some(parent) = node_map.get_mut(&parent_id)
+		{
+			parent.children.push(child);
+		}
     }
 
     // Collect roots
@@ -300,13 +323,11 @@ pub fn find_latest_session_file(session_dir: &Path) -> Option<PathBuf> {
                         continue;
                     }
                     let jsonl = run_path.join("session.jsonl");
-                    if jsonl.exists() {
-                        if let Ok(meta) = std::fs::metadata(&jsonl) {
-                            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                            if latest.is_none() || modified > latest.as_ref().unwrap().0 {
-                                latest = Some((modified, jsonl));
-                            }
-                        }
+                    if jsonl.exists() && let Ok(meta) = std::fs::metadata(&jsonl) {
+						let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+						if latest.is_none() || modified > latest.as_ref().unwrap().0 {
+							latest = Some((modified, jsonl));
+						}
                     }
                 }
             }

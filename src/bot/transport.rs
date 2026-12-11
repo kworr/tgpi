@@ -1,166 +1,257 @@
-use teloxide::prelude::*;
-use teloxide::types::{ChatAction, ChatId, MessageId, ParseMode};
+//! Telegram delivery on top of tgbot.
+//!
+//! Every outbound message carries the forum topic it answers: without
+//! `message_thread_id` Telegram delivers it to the General topic.
+
+use log::warn;
+use tgbot::api::{Client, ExecuteError};
+use tgbot::types::{
+    ChatAction, ChatPeerId, EditMessageText, InlineKeyboardMarkup, InputText, Integer, Message,
+    ParseMode, ReactionType, ReplyMarkup, ReplyParameters, SendChatAction, SendMessage,
+    SetMessageReaction,
+};
 
 /// Telegram message length limit.
 pub const TELEGRAM_MESSAGE_LIMIT: usize = 4096;
 
-/// Maximum retry attempts for network errors.
-const MAX_RETRIES: u32 = 3;
+/// Telegram chat identifier, as a plain integer.
+pub type ChatId = i64;
+/// Telegram message identifier.
+pub type MessageId = Integer;
+/// Forum topic identifier.
+pub type ThreadId = Integer;
 
-/// Base delay for exponential backoff (multiplied by attempt number).
-const BASE_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+fn is_not_modified(err: &ExecuteError) -> bool {
+    err.to_string().contains("message is not modified")
+}
 
-/// Retry a request up to MAX_RETRIES times with exponential backoff.
-async fn with_retry<T, F, Fut>(f: F) -> Result<T, teloxide::RequestError>
-where
-    F: Fn() -> Fut,
-    Fut: std::future::Future<Output = Result<T, teloxide::RequestError>>,
-{
-    let mut last_err = None;
-    for attempt in 0..MAX_RETRIES {
-        match f().await {
-            Ok(val) => return Ok(val),
-            Err(e) => {
-                // Only retry on network errors, not API errors
-                if matches!(e, teloxide::RequestError::Network(_)) && attempt < MAX_RETRIES - 1 {
-                    let delay = BASE_DELAY * (attempt + 1);
-                    tracing::warn!(attempt, delay = ?delay, error = %e, "request failed, retrying...");
-                    tokio::time::sleep(delay).await;
-                    last_err = Some(e);
-                } else {
-                    return Err(e);
-                }
-            }
-        }
-    }
-    Err(last_err.unwrap())
+fn is_parse_error(err: &ExecuteError) -> bool {
+    err.to_string().contains("can't parse entities")
+}
+
+/// Build a client for `token`.
+pub fn client(token: &str) -> Result<Client, tgbot::api::ClientError> {
+    Client::new(token)
 }
 
 /// Send one message into the chat, landing in the forum topic when one is set.
-///
-/// Every outbound message must carry the topic it answers: without
-/// `message_thread_id` Telegram delivers it to the General topic.
 pub async fn send_in(
-    bot: &Bot,
-    chat_id: ChatId,
-    thread: Option<teloxide::types::ThreadId>,
+    bot: &Client,
+    chat: ChatId,
+    thread: Option<ThreadId>,
     text: impl Into<String>,
-) -> Result<Message, teloxide::RequestError> {
-    let mut send = bot.send_message(chat_id, text);
-    if let Some(thread) = thread {
-        send = send.message_thread_id(thread);
-    }
-    send.await
+) -> Result<Message, ExecuteError> {
+    send_input(bot, chat, thread, InputText::from(text.into())).await
 }
 
-/// Send one HTML message into the chat, landing in the forum topic when one is set.
+/// Send one HTML message into the chat.
 pub async fn send_in_html(
-    bot: &Bot,
-    chat_id: ChatId,
-    thread: Option<teloxide::types::ThreadId>,
+    bot: &Client,
+    chat: ChatId,
+    thread: Option<ThreadId>,
     text: impl Into<String>,
-) -> Result<Message, teloxide::RequestError> {
-    let mut send = bot.send_message(chat_id, text).parse_mode(ParseMode::Html);
-    if let Some(thread) = thread {
-        send = send.message_thread_id(thread);
-    }
-    send.await
+) -> Result<Message, ExecuteError> {
+    let text = InputText::from(text.into()).with_format(ParseMode::Html);
+    send_input(bot, chat, thread, text).await
 }
 
-/// Send one HTML message with an inline keyboard into the chat's forum topic when set.
-///
-/// The text is expected to carry Telegram HTML (`<b>`, `<code>`, ...); callers
-/// that pass plain text are still fine, since plain text has no tags to parse.
+/// Send one HTML message with an inline keyboard.
 pub async fn send_in_markup(
-    bot: &Bot,
-    chat_id: ChatId,
-    thread: Option<teloxide::types::ThreadId>,
+    bot: &Client,
+    chat: ChatId,
+    thread: Option<ThreadId>,
     text: impl Into<String>,
-    markup: teloxide::types::InlineKeyboardMarkup,
-) -> Result<Message, teloxide::RequestError> {
-    let mut send = bot
-        .send_message(chat_id, text)
-        .parse_mode(ParseMode::Html)
-        .reply_markup(markup);
-    if let Some(thread) = thread {
-        send = send.message_thread_id(thread);
-    }
-    send.await
+    markup: InlineKeyboardMarkup,
+) -> Result<Message, ExecuteError> {
+    send_in_with_markup(
+        bot,
+        chat,
+        thread,
+        text,
+        ReplyMarkup::InlineKeyboardMarkup(markup),
+    )
+    .await
 }
 
-/// Send a text reply to a message, splitting if necessary.
+/// Send one HTML message with any reply markup (inline keyboard or ForceReply).
+pub async fn send_in_with_markup(
+    bot: &Client,
+    chat: ChatId,
+    thread: Option<ThreadId>,
+    text: impl Into<String>,
+    markup: ReplyMarkup,
+) -> Result<Message, ExecuteError> {
+    let text = InputText::from(text.into()).with_format(ParseMode::Html);
+    let mut request = SendMessage::new(ChatPeerId::from(chat), text).with_reply_markup(markup);
+    if let Some(thread) = thread {
+        request = request.with_message_thread_id(thread);
+    }
+    bot.execute(request).await
+}
+
+async fn send_input(
+    bot: &Client,
+    chat: ChatId,
+    thread: Option<ThreadId>,
+    text: InputText,
+) -> Result<Message, ExecuteError> {
+    let mut request = SendMessage::new(ChatPeerId::from(chat), text);
+    if let Some(thread) = thread {
+        request = request.with_message_thread_id(thread);
+    }
+    bot.execute(request).await
+}
+
+/// Send a reply to a message, splitting it so each part fits Telegram's limit.
 pub async fn send_text(
-    bot: &Bot,
-    chat_id: ChatId,
-    thread: Option<teloxide::types::ThreadId>,
+    bot: &Client,
+    chat: ChatId,
+    thread: Option<ThreadId>,
     reply_to: Option<MessageId>,
     text: &str,
-) -> Result<Message, teloxide::RequestError> {
+) -> Result<Message, ExecuteError> {
     let chunks = split_text(text, TELEGRAM_MESSAGE_LIMIT);
-    let mut last_msg = None;
+    let mut last = None;
 
     for (i, chunk) in chunks.iter().enumerate() {
-        let mut send = bot
-            .send_message(chat_id, chunk.clone())
-            .parse_mode(ParseMode::Html);
+        let input = InputText::from(chunk.clone()).with_format(ParseMode::Html);
+        let mut request = SendMessage::new(ChatPeerId::from(chat), input);
         if let Some(thread) = thread {
-            send = send.message_thread_id(thread);
+            request = request.with_message_thread_id(thread);
         }
-
-        if i == 0 {
-            if let Some(msg_id) = reply_to {
-                send = send.reply_parameters(
-                    teloxide::types::ReplyParameters::new(msg_id),
-                );
-            }
-        }
-
-        let bot = bot.clone();
-        let chat_id = chat_id;
-        let chunk = chunk.clone();
-        let reply_to = if i == 0 { reply_to } else { None };
-        let thread = thread;
-        last_msg = Some(with_retry(|| {
-            let mut s = bot.send_message(chat_id, chunk.clone()).parse_mode(ParseMode::Html);
-            if let Some(thread) = thread {
-                s = s.message_thread_id(thread);
-            }
-            if let Some(msg_id) = reply_to {
-                s = s.reply_parameters(teloxide::types::ReplyParameters::new(msg_id));
-            }
-            s.send()
-        }).await?);
+        if i == 0 && let Some(msg_id) = reply_to {
+			request = request
+				.with_reply_parameters(ReplyParameters::default().with_message_id(msg_id));
+		}
+        last = Some(bot.execute(request).await?);
     }
 
-    Ok(last_msg.expect("at least one chunk"))
+    Ok(last.expect("at least one chunk"))
+}
+
+/// Send text as new messages, split at the Telegram limit.
+///
+/// HTML is tried first; a payload Telegram rejects is resent as plain text, so
+/// no piece of an answer is lost. Nothing is edited: every piece stays final.
+pub async fn send_html_split(
+    bot: &Client,
+    chat: ChatId,
+    thread: Option<ThreadId>,
+    text: &str,
+) -> Result<Option<Message>, ExecuteError> {
+    let mut last = None;
+    for chunk in split_text(text, TELEGRAM_MESSAGE_LIMIT) {
+        let input = InputText::from(chunk.clone()).with_format(ParseMode::Html);
+        let mut request = SendMessage::new(ChatPeerId::from(chat), input);
+        if let Some(thread) = thread {
+            request = request.with_message_thread_id(thread);
+        }
+        match bot.execute(request).await {
+            Ok(message) => last = Some(message),
+            Err(e) if is_parse_error(&e) => {
+                warn!("HTML rejected, sending the piece as plain text: error={}", e);
+                let plain = InputText::from(crate::format::strip_html_tags(&chunk));
+                let mut request = SendMessage::new(ChatPeerId::from(chat), plain);
+                if let Some(thread) = thread {
+                    request = request.with_message_thread_id(thread);
+                }
+                last = Some(bot.execute(request).await?);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(last)
 }
 
 /// Edit an existing message's text.
+///
+/// tgbot's client retries rate limits itself. A rejected HTML payload is
+/// resent as plain text, and "message is not modified" means the chat already
+/// shows the wanted text, so neither may fail the turn.
 pub async fn edit_text(
-    bot: &Bot,
-    chat_id: ChatId,
+    bot: &Client,
+    chat: ChatId,
     message_id: MessageId,
     text: &str,
-) -> Result<(), teloxide::RequestError> {
+) -> Result<(), ExecuteError> {
+    edit_text_and_markup(bot, chat, message_id, text, None).await
+}
+
+/// Edit an existing message's text and inline keyboard together.
+pub async fn edit_text_markup(
+    bot: &Client,
+    chat: ChatId,
+    message_id: MessageId,
+    text: &str,
+    markup: InlineKeyboardMarkup,
+) -> Result<(), ExecuteError> {
+    edit_text_and_markup(bot, chat, message_id, text, Some(markup)).await
+}
+
+async fn edit_text_and_markup(
+    bot: &Client,
+    chat: ChatId,
+    message_id: MessageId,
+    text: &str,
+    markup: Option<InlineKeyboardMarkup>,
+) -> Result<(), ExecuteError> {
     let chunks = split_text(text, TELEGRAM_MESSAGE_LIMIT);
-    if let Some(first) = chunks.first() {
-        let bot = bot.clone();
-        let text = first.clone();
-        with_retry(|| {
-            bot.edit_message_text(chat_id, message_id, text.clone())
-                .parse_mode(ParseMode::Html)
-                .send()
-        }).await?;
+    let Some(first) = chunks.first() else {
+        return Ok(());
+    };
+
+    let request = |input: InputText| {
+        let request = EditMessageText::for_chat_message(ChatPeerId::from(chat), message_id, input);
+        match &markup {
+            Some(markup) => request.with_reply_markup(markup.clone()),
+            None => request,
+        }
+    };
+
+    let html = InputText::from(first.clone()).with_format(ParseMode::Html);
+    match bot.execute(request(html)).await {
+        Ok(_) => Ok(()),
+        Err(e) if is_not_modified(&e) => Ok(()),
+        Err(e) if is_parse_error(&e) => {
+            warn!("HTML rejected, retrying edit as plain text: error={}", e);
+            let plain = InputText::from(crate::format::strip_html_tags(first));
+            match bot.execute(request(plain)).await {
+                Ok(_) => Ok(()),
+                Err(e) if is_not_modified(&e) => Ok(()),
+                Err(e) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
     }
+}
+
+/// Replace the bot's reaction on a message with `emoji`.
+///
+/// Telegram keeps one reaction per bot and message, so the answer replaces the
+/// acknowledgement instead of adding another reaction.
+pub async fn react(
+    bot: &Client,
+    chat: ChatId,
+    message_id: MessageId,
+    emoji: &str,
+) -> Result<(), ExecuteError> {
+    let request = SetMessageReaction::new(chat, message_id)
+        .with_reaction([ReactionType::emoji(emoji)]);
+    bot.execute(request).await?;
     Ok(())
 }
 
 /// Send a "typing" chat action.
-pub async fn send_typing(bot: &Bot, chat_id: ChatId) -> Result<(), teloxide::RequestError> {
-    let bot = bot.clone();
-    with_retry(|| {
-        bot.send_chat_action(chat_id, ChatAction::Typing).send()
-    }).await?;
+pub async fn send_typing(
+    bot: &Client,
+    chat: ChatId,
+    thread: Option<ThreadId>,
+) -> Result<(), ExecuteError> {
+    let mut request = SendChatAction::new(ChatPeerId::from(chat), ChatAction::Typing);
+    if let Some(thread) = thread {
+        request = request.with_message_thread_id(thread);
+    }
+    bot.execute(request).await?;
     Ok(())
 }
 
@@ -175,16 +266,34 @@ fn split_text(text: &str, limit: usize) -> Vec<String> {
 
     while start < text.len() {
         let end = std::cmp::min(start + limit, text.len());
-        if end < text.len() {
-            if let Some(newline_pos) = text[start..end].rfind('\n') {
-                chunks.push(text[start..start + newline_pos + 1].to_string());
-                start += newline_pos + 1;
-                continue;
-            }
-        }
+        if end < text.len()
+			&& let Some(newline_pos) = text[start..end].rfind('\n')
+		{
+			chunks.push(text[start..start + newline_pos + 1].to_string());
+			start += newline_pos + 1;
+			continue;
+		}
         chunks.push(text[start..end].to_string());
         start = end;
     }
 
     chunks
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_split_short_text() {
+        assert_eq!(split_text("hello", 4096), vec!["hello".to_string()]);
+    }
+
+    #[test]
+    fn test_split_prefers_newline() {
+        let text = format!("{}\n{}", "a".repeat(10), "b".repeat(10));
+        let chunks = split_text(&text, 12);
+        assert_eq!(chunks[0], format!("{}\n", "a".repeat(10)));
+        assert_eq!(chunks[1], "b".repeat(10));
+    }
 }

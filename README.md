@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/badge/license-MIT-22C55E?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%20·%20Linux-8B5CF6?style=flat-square)]()
 
-**Telegram bridge for the Pi coding agent.** Send messages to a Telegram bot, get streamed responses from `pi` CLI. Built on teloxide + tokio. Supports per-chat sessions, voice transcription, image processing, and background service management.
+**Telegram bridge for the Pi coding agent.** Send messages to a Telegram bot, get streamed responses from `pi` CLI. Built on smol + tgbot. Supports per-chat sessions, voice transcription, image processing, and background service management.
 
 [🔧 Quick Start](#quick-start) · [📡 Commands](#commands) · [⚙️ Configuration](#configuration) · [🏗️ Architecture](#architecture) · [🔧 Building](#building)
 
@@ -87,7 +87,12 @@ bot_token = "your-bot-token"
 allowed_user_ids = [123456789]
 
 [pi]
-tool_verbosity = "summary"  # all, summary, errors-only, none
+# What the streaming message says about tool calls:
+#   all         tool, its argument, duration, and the last output lines
+#   summary     tool and its argument, plus the output of a failure
+#   errors-only failed calls only
+#   none        no tool lines at all
+tool_verbosity = "summary"
 
 [voice]
 backend = "openai-whisper"  # openai-whisper, parakeet, sherpa-onnx
@@ -95,7 +100,35 @@ backend = "openai-whisper"  # openai-whisper, parakeet, sherpa-onnx
 [prompt_inbox]
 enabled = false
 poll_interval_secs = 5
+
+[status]
+# One pinned message per chat mirrors pi's status line:
+# ↑input ↓output R/W cache · CH cache hit · session cost · context use;
+# the model and 📊 session tag sit on the second line.
+enabled = true
+# Tool steps between two status updates; 0 turns mid-turn updates off.
+update_every = 8
+# Pin the message when it is created (needs admin rights in groups).
+pin = true
 ```
+
+### Status message
+
+The status message is created on the first turn of a chat and pinned, so it stays at the
+top of the topic. Later turns edit that one message instead of pinning more. Its text is
+read from the pi session file: the model the session runs, token totals, cache hit rate,
+session cost and context use. The model and the 📊 session tag are printed at the end of
+a second line, and every number is monospaced. The context percentage is marked `~` because pi estimates the
+projected context more precisely than telepi's latest-response approximation.
+
+`/new` starts a fresh status message: the old one stays in the chat, the new one is posted
+and pinned for the new session, so `/new` answers with the fresh status line instead of a
+separate confirmation. A session that has not answered yet still renders its counters
+(`↑0 ↓0 $0.000 ?/?`); before the session file names a model, pi's default model from
+`settings.json` is shown.
+
+Chat bindings and status message ids live in `state.toml` (in the platform data
+directory, e.g. `~/.local/share/telepi/state.toml`).
 
 ## Architecture
 
@@ -107,7 +140,7 @@ poll_interval_secs = 5
 ┌──────────────────▼──────────────────────────┐
 │               Bot Layer                      │
 │  commands/  handler  state  transport        │
-│  prompt_inbox/  model picker  streaming      │
+│  progress/  status  topic  prompt_inbox      │
 └──────────────────┬──────────────────────────┘
                    │  PiSession trait
 ┌──────────────────▼──────────────────────────┐
@@ -119,6 +152,7 @@ poll_interval_secs = 5
 ┌──────────────────▼──────────────────────────┐
 │            Support Modules                    │
 │  config  paths  error  install  voice  format│
+│  store  status.rs  title  version            │
 └─────────────────────────────────────────────┘
 ```
 
@@ -138,21 +172,18 @@ cargo build --release
 
 # Run tests
 cargo test
-
-# Docker
-docker build -t telepi .
-docker compose up -d
 ```
 
 ## Features
 
 - **Per-chat sessions** — isolated conversation state per Telegram chat
-- **Streaming responses** — real-time progress updates as Pi generates output
+- **Streaming responses** — the answer edits in place, each reasoning block is a folded quote, and every tool call is its own notification with the full command
 - **Voice transcription** — send voice messages, get transcribed and processed
 - **Image processing** — send photos for visual analysis
 - **Model picker** — switch AI models via inline keyboard
 - **Prompt inbox** — inject prompts from filesystem (`.txt` polling)
 - **Background service** — launchd (macOS) / systemd (Linux) integration
+- **Status message** — one pinned message per chat mirrors pi's footer numbers
 - **Conversation tree** — view full session history with box-drawing rendering
 
 ## License

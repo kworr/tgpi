@@ -1,9 +1,10 @@
 use clap::Parser;
-use tracing::info;
-use tracing_subscriber::EnvFilter;
+use log::info;
+use stacked_errors::StackableErr;
 
 use telepi::cli::{Cli, Commands, GatewayCommand};
 use telepi::config;
+use telepi::version;
 
 /// Kill any existing telepi processes to ensure a clean start.
 fn kill_existing_processes() {
@@ -16,11 +17,11 @@ fn kill_existing_processes() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     for line in stdout.lines() {
-        if let Ok(pid) = line.trim().parse::<u32>() {
-            if pid != self_pid {
-                eprintln!("killing previous telepi process (pid {pid})...");
-                let _ = Command::new("kill").arg(pid.to_string()).status();
-            }
+        if let Ok(pid) = line.trim().parse::<u32>()
+            && pid != self_pid
+		{
+			eprintln!("killing previous telepi process (pid {pid})...");
+			let _ = Command::new("kill").arg(pid.to_string()).status();
         }
     }
 
@@ -31,12 +32,12 @@ fn kill_existing_processes() {
     std::thread::sleep(std::time::Duration::from_secs(1));
 }
 
-fn main() -> anyhow::Result<()> {
+fn main() -> stacked_errors::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
         Some(Commands::Start) | None => {
-            let cfg = config::load_config()?;
+            let cfg = config::load_config().stack()?;
 
             // Clean up any previous instances
             kill_existing_processes();
@@ -44,25 +45,25 @@ fn main() -> anyhow::Result<()> {
             // Proxy is now configured on reqwest::Client in bot/mod.rs
             // No need to set env vars
 
-            // Build tokio runtime
-            let rt = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()?;
-
-            rt.block_on(async {
+            // smol drives the executor; async-compat gives reqwest the tokio
+            // reactor it needs underneath.
+            smol::block_on(async_compat::Compat::new(async {
                 // Initialize logging with config log level
-                tracing_subscriber::fmt()
-                    .with_env_filter(EnvFilter::new(&cfg.log_level))
+                env_logger::Builder::new()
+                    .parse_filters(&cfg.log_level)
                     .init();
 
-                info!(proxy = ?cfg.proxy, log_level = %cfg.log_level, "loading configuration...");
                 info!(
-                    workspace = %cfg.workspace.display(),
-                    allowed_users = cfg.telegram_allowed_user_ids.len(),
-                    "configuration loaded"
+                    "starting telepi {} commit={} dirty={}",
+                    version::VERSION,
+                    version::COMMIT,
+                    version::DIRTY
                 );
+                info!("loading configuration...: proxy={:?} log_level={}", cfg.proxy, cfg.log_level);
+                info!("configuration loaded: workspace={} allowed_users={}", cfg.workspace.display(), cfg.telegram_allowed_user_ids.len());
                 telepi::bot::run(cfg).await
-            })?;
+            }))
+            .stack()?;
         }
         Some(Commands::Setup {
             bot_token: _,
@@ -133,11 +134,7 @@ tool_verbosity = "summary"
             }
         }
         Some(Commands::Status) => {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-
-            rt.block_on(async {
+            smol::block_on(async_compat::Compat::new(async {
                 let status = telepi::install::get_status().await;
                 println!("TelePi v{}", status.version);
                 println!();
@@ -170,7 +167,7 @@ tool_verbosity = "summary"
                         println!("Extension path: {}", path.display());
                     }
                 }
-            });
+            }));
         }
     }
 

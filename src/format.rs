@@ -27,6 +27,16 @@ const PASSTHROUGH_TAGS: [&str; 12] = [
     "blockquote",
 ];
 
+/// Remove the tags `markdown_to_telegram_html` produced, for the plain-text
+/// fallback used when Telegram refuses a message's entities.
+///
+/// Literal `<` characters were already escaped to `&lt;`, so every `<...>` left
+/// in the string is one of our own tags.
+pub fn strip_html_tags(html: &str) -> String {
+    static TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"</?[a-zA-Z][^>]*>").unwrap());
+    TAG_RE.replace_all(html, "").into_owned()
+}
+
 /// Whether a URL from a literal `<a href="...">` may be sent to Telegram.
 fn is_supported_href(href: &str) -> bool {
     let lower = href.trim().to_ascii_lowercase();
@@ -78,8 +88,10 @@ fn restore_telegram_html_tags(text: &str) -> String {
 
 /// Convert Markdown to Telegram HTML.
 ///
-/// Supports: code blocks, inline code, bold, italic, links, blockquotes, plus
-/// balanced pairs of Telegram HTML tags the agent wrote literally.
+/// Supports: code blocks, inline code, headings, bullet lists, horizontal
+/// rules, bold, italic, strikethrough, links, blockquotes, plus balanced pairs
+/// of Telegram HTML tags the agent wrote literally. Every produced tag is one
+/// Telegram accepts, so the result is safe to send with `ParseMode::Html`.
 pub fn markdown_to_telegram_html(markdown: &str) -> String {
     // Step 1: Escape HTML entities in the raw markdown
     let mut text = escape_html(markdown);
@@ -124,7 +136,28 @@ pub fn markdown_to_telegram_html(markdown: &str) -> String {
     // Step 4: Restore balanced Telegram HTML tags the agent wrote literally
     text = restore_telegram_html_tags(&text);
 
-    // Step 5: Bold (**text** or __text__)
+    // Step 5: Headings (# text) — Telegram has no heading entity, use bold
+    static HEADING_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^#{1,6}[ \t]+(.+?)[ \t]*$").unwrap());
+    text = HEADING_RE
+        .replace_all(&text, |caps: &regex::Captures| {
+            format!("<b>{}</b>", &caps[1])
+        })
+        .into_owned();
+
+    // Step 6: Horizontal rules (---, ***, ___) — no entity, use a rule of dashes
+    static RULE_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$").unwrap());
+    text = RULE_RE.replace_all(&text, "────────").into_owned();
+
+    // Step 7: Bullet list items (-, *, +) become a real bullet character
+    static BULLET_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(?m)^([ \t]*)[-*+][ \t]+").unwrap());
+    text = BULLET_RE
+        .replace_all(&text, |caps: &regex::Captures| format!("{}• ", &caps[1]))
+        .into_owned();
+
+    // Step 8: Bold (**text** or __text__)
     static BOLD_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\*\*(.+?)\*\*|__(.+?)__").unwrap());
     text = BOLD_RE
@@ -134,17 +167,41 @@ pub fn markdown_to_telegram_html(markdown: &str) -> String {
         })
         .into_owned();
 
-    // Step 6: Italic (*text* or _text_)
-    static ITALIC_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\*([^*\n]+?)\*").unwrap());
-    text = ITALIC_RE
+    // Step 9: Strikethrough (~~text~~)
+    static STRIKE_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"~~(.+?)~~").unwrap());
+    text = STRIKE_RE
         .replace_all(&text, |caps: &regex::Captures| {
-            let content = caps.get(1).or(caps.get(2)).unwrap().as_str();
-            format!("<i>{content}</i>")
+            format!("<s>{}</s>", &caps[1])
         })
         .into_owned();
 
-    // Step 7: Links [text](url)
+    // Step 10: Italic (*text*) — content must touch both asterisks, so "2 * 3 * 4"
+    // and a lone asterisk stay literal.
+    static ITALIC_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"\*(\S(?:[^*\n]*?\S)?)\*").unwrap());
+    text = ITALIC_RE
+        .replace_all(&text, |caps: &regex::Captures| {
+            format!("<i>{}</i>", &caps[1])
+        })
+        .into_owned();
+
+    // Step 11: Italic (_text_) — only when the underscore starts a word and ends
+    // one, so snake_case identifiers are left alone.
+    // The closing delimiter is captured and re-emitted, so the pattern cannot use
+    // look-ahead (unsupported here); that makes adjacent pairs share a separator,
+    // and a second pass picks up the pair the first one consumed the space before.
+    static UNDERSCORE_ITALIC_RE: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"(^|[^\w])_([^\s_](?:[^_\n]*[^\s_])?)_($|[^\w])").unwrap());
+    for _ in 0..2 {
+        text = UNDERSCORE_ITALIC_RE
+            .replace_all(&text, |caps: &regex::Captures| {
+                format!("{}<i>{}</i>{}", &caps[1], &caps[2], &caps[3])
+            })
+            .into_owned();
+    }
+
+    // Step 12: Links [text](url)
     static LINK_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\[([^\]]+)\]\(([^)]+)\)").unwrap());
     text = LINK_RE
@@ -155,21 +212,21 @@ pub fn markdown_to_telegram_html(markdown: &str) -> String {
         })
         .into_owned();
 
-    // Step 8: Blockquotes (> text)
+    // Step 13: Blockquotes (> text)
     static BLOCKQUOTE_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?m)^&gt;\s?(.*)$").unwrap());
+        LazyLock::new(|| Regex::new(r"(?m)^&gt;[ \t]?(.*)$").unwrap());
     text = BLOCKQUOTE_RE
         .replace_all(&text, |caps: &regex::Captures| {
             format!("<blockquote>{}</blockquote>", &caps[1])
         })
         .into_owned();
 
-    // Step 9: Restore inline code placeholders
+    // Step 14: Restore inline code placeholders
     for (idx, code) in inline_codes.iter().enumerate() {
         text = text.replace(&format!("\u{E000}IC{idx}\u{E000}"), code);
     }
 
-    // Step 10: Restore code block placeholders
+    // Step 15: Restore code block placeholders
     for (idx, block) in code_blocks.iter().enumerate() {
         text = text.replace(&format!("\u{E000}CB{idx}\u{E000}"), block);
     }
@@ -259,5 +316,67 @@ mod tests {
         let input = "[Rust](https://rust-lang.org)";
         let result = markdown_to_telegram_html(input);
         assert!(result.contains("<a href=\"https://rust-lang.org\">Rust</a>"));
+    }
+
+    #[test]
+    fn test_heading_becomes_bold() {
+        let result = markdown_to_telegram_html("# Title\n\nbody");
+        assert!(result.contains("<b>Title</b>"));
+        assert!(!result.contains('#'));
+    }
+
+    #[test]
+    fn test_bullet_list() {
+        let result = markdown_to_telegram_html("- one\n- two");
+        assert!(result.contains("• one"));
+        assert!(result.contains("• two"));
+    }
+
+    #[test]
+    fn test_strikethrough() {
+        let result = markdown_to_telegram_html("~~gone~~");
+        assert_eq!(result, "<s>gone</s>");
+    }
+
+    #[test]
+    fn test_underscore_italic() {
+        let result = markdown_to_telegram_html("this is _emphasised_ text");
+        assert!(result.contains("<i>emphasised</i>"));
+    }
+
+    #[test]
+    fn test_snake_case_underscores_stay_literal() {
+        for input in ["markdown_to_telegram_html", "MY_CONSTANT value", "a_b"] {
+            let result = markdown_to_telegram_html(input);
+            assert!(result.contains(input), "{input} was rewritten to {result}");
+        }
+    }
+
+    #[test]
+    fn test_arithmetic_asterisks_stay_literal() {
+        let result = markdown_to_telegram_html("2 * 3 * 4");
+        assert!(!result.contains("<i>"));
+    }
+
+    #[test]
+    fn test_horizontal_rule() {
+        let result = markdown_to_telegram_html("a\n\n---\n\nb");
+        assert!(!result.contains("---"));
+        assert!(result.contains('─'));
+    }
+
+    #[test]
+    fn test_strip_html_tags() {
+        let html = markdown_to_telegram_html("# T\n**b** and `c`");
+        let plain = strip_html_tags(&html);
+        assert_eq!(plain, "T\nb and c");
+    }
+
+    #[test]
+    fn test_markdown_in_fenced_code_stays_literal() {
+        let input = "```\n# not a heading\n- not a bullet\n```";
+        let result = markdown_to_telegram_html(input);
+        assert!(result.contains("# not a heading"));
+        assert!(result.contains("- not a bullet"));
     }
 }

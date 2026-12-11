@@ -5,7 +5,7 @@ pub mod systemd;
 use crate::install::platform::{ExtensionStatus, Platform, ServiceStatus, TelePiStatus};
 
 /// Install and start the gateway service for the current platform.
-pub fn gateway_install(telepi_bin: &str, config_path: &str, log_dir: &std::path::PathBuf) -> Result<(), String> {
+pub fn gateway_install(telepi_bin: &str, config_path: &str, log_dir: &std::path::Path) -> Result<(), String> {
     let platform = platform::detect_platform()
         .ok_or("unsupported platform — only macOS and Linux are supported")?;
 
@@ -62,7 +62,7 @@ pub fn gateway_is_running() -> bool {
 
 /// Get the current TelePi installation status.
 pub async fn get_status() -> TelePiStatus {
-    let version = env!("CARGO_PKG_VERSION").to_string();
+    let version = crate::version::VERSION.to_string();
     let config_path = crate::paths::default_config_path();
     let config_path = if config_path.exists() {
         Some(config_path)

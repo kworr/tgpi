@@ -7,48 +7,54 @@
 | What | Value |
 |------|-------|
 | Language | Rust (edition 2024) |
-| Framework | teloxide 0.13 |
-| Runtime | tokio (full features) |
+| Framework | tgbot 0.49 |
+| Runtime | smol 2, with async-compat 0.2 for Tokio-based tgbot/reqwest |
 | Package Manager | cargo |
-| Entry Point | `src/main.rs` |
+| Entry Point | `src/main.rs` (binary), `src/lib.rs` (library) |
 | Test Command | `cargo test` |
 | Dev Command | `cargo run` |
 
 ## Overview
 
-TelePi is a Rust binary that bridges Telegram messages to the Pi coding agent CLI. Users send messages to a Telegram bot, which spawns `pi` CLI subprocesses and returns formatted responses. Supports per-chat sessions, service installation (launchd/systemd), voice transcription backends, Docker deployment, and a filesystem-based prompt inbox for external tool integration.
+TelePi is a Rust binary that bridges Telegram messages to the Pi coding agent CLI. Users send messages to a Telegram bot, which spawns `pi --mode json` subprocesses and returns formatted responses. Supports per-chat sessions, service installation (launchd/systemd), voice transcription backends, and a filesystem-based prompt inbox for external tool integration.
 
 ## Architecture Overview
 
-Three-layer design: CLI entry (`main.rs`, `cli.rs`) → Bot layer (`bot/`) → Session layer (`pi/`). Bot layer handles Telegram commands and messages, manages per-chat busy state, streams real-time progress to Telegram, and splits long messages. Session layer abstracts Pi agent interactions via `PiSession` trait (currently backed by CLI subprocess with JSON streaming protocol). Support modules provide TOML + env config loading, platform-aware path resolution, error handling, and platform-specific service installation. Prompt inbox enables external tools to inject prompts via filesystem polling.
-
-→ [Full architecture analysis](docs/context/architecture.md)
+Three-layer design: CLI entry (`main.rs`, `cli.rs`) → Bot layer (`bot/`) → Session layer (`pi/`). Bot layer handles Telegram updates, manages per-chat busy state, streams the answer, the reasoning and each tool call, and keeps one pinned status message per chat. Session layer abstracts Pi agent interactions via `PiSession` trait (currently backed by CLI subprocess with JSON streaming protocol). Support modules provide TOML + env config loading, platform-aware path resolution, error handling, durable chat state in `state.toml`, the pi status line, and platform-specific service installation. Prompt inbox lets external tools inject prompts via filesystem polling.
 
 ## Key Modules
 
-| Module | Purpose | Details |
-|--------|---------|---------|
-| `bot/` | Telegram bot handler, commands, state, transport, prompt inbox | [→ modules.md](docs/context/modules.md) |
-| `pi/` | Pi agent session management (trait + CLI impl + registry + tree) | [→ modules.md](docs/context/modules.md) |
-| `install/` | Service installation for launchd/systemd | [→ modules.md](docs/context/modules.md) |
-| `voice/` | Voice message transcription (3 backends) | [→ modules.md](docs/context/modules.md) |
-| `cli.rs` | CLI argument parsing (clap) | [→ modules.md](docs/context/modules.md) |
-| `config.rs` | TOML + env config loading, validation | [→ modules.md](docs/context/modules.md) |
+| Module | Path | Purpose |
+|--------|------|---------|
+| `bot/` | `src/bot/` | Update handler, commands, per-chat state, transport, progress stream, status message, forum topic titles, prompt inbox |
+| `pi/` | `src/pi/` | Pi agent session management (trait + CLI impl + registry + tree + notes) |
+| `install/` | `src/install/` | Gateway service installation for launchd/systemd |
+| `voice/` | `src/voice/` | Voice message transcription (3 backends, only OpenAI wired) |
+| `cli.rs` | `src/cli.rs` | CLI argument parsing (clap) |
+| `config.rs` | `src/config.rs` | TOML + env config loading, validation |
+| `store.rs` | `src/store.rs` | Durable per-chat state in `state.toml`: session path, status message id, topic title |
+| `status.rs` | `src/status.rs` | The pi status line from a session file: token totals, cache hit, cost, context use |
+| `title.rs` | `src/title.rs` | Names a session after its first prompt (`session_info` entry) |
+| `version.rs` | `src/version.rs` | Version plus git commit, stamped by `build.rs` |
+| `error.rs` | `src/error.rs` | Error types (thiserror + stacked_errors), friendly display |
+| `format.rs` | `src/format.rs` | Markdown → Telegram HTML for every answer |
+| `paths.rs` | `src/paths.rs` | Platform-aware path resolution |
 
 ## Tech Stack
 
 | Category | Choice | Version |
 |----------|--------|---------|
-| Language | Rust | edition 2024, rust-version 1.85 |
-| Async Runtime | tokio | 1 (full features) |
-| Telegram Bot | teloxide | 0.13 (macros) |
-| HTTP Client | reqwest | 0.11 (json, multipart, stream, socks) |
+| Language | Rust | edition 2024 |
+| Async Runtime | smol | 2 |
+| Tokio bridge | async-compat | 0.2 |
+| Telegram Bot | tgbot | 0.49 |
+| HTTP Client | reqwest | 0.13 (json, multipart, socks, rustls) |
 | CLI | clap | 4 (derive) |
-| Error Handling | thiserror + anyhow | 2 + 1 |
-| Logging | tracing + tracing-subscriber | 0.1 + 0.3 |
+| Error Handling | thiserror + stacked_errors | 2 + 0.8 |
+| Logging | log + env_logger | 0.4 + 0.11 |
 | Config | dotenvy + toml | 0.15 + 0.8 |
 
-→ [Full dependency analysis](docs/context/tech-stack.md)
+Release profile: `panic = "abort"`, `opt-level = "z"`.
 
 ## Commands
 
@@ -57,32 +63,29 @@ Three-layer design: CLI entry (`main.rs`, `cli.rs`) → Bot layer (`bot/`) → S
 cargo build --release
 
 # Run
-cargo run -- start    # Start the bot (default)
-cargo run -- setup    # Interactive setup (--bot-token, --user-ids, --workspace)
-cargo run -- status   # Show installation status
+cargo run -- start      # Start the bot (default)
+cargo run -- setup      # Print the config template
+cargo run -- status     # Show installation status
+cargo run -- gateway start|stop|restart
 
 # Test
 cargo test
 
-# Docker
-docker build -t telepi .
-docker compose up -d
-
 # Environment
 cp telepi.toml ~/.pi/telepi/config.toml  # TOML config (primary)
-cp .env.example .env  # Or use .env as fallback
+cp .env.example .env                     # Or use .env as fallback
 ```
 
 ## Conventions
 
 - **Config resolution**: `TELEPI_CONFIG` env → `./telepi.toml` → `~/.pi/telepi/config.toml`; env vars override individual TOML fields
-- **Error handling**: `thiserror` enum (`TelePiError`) with `to_friendly_error()` for user-facing messages
-- **Session management**: per-chat isolation via `SessionRegistry` (HashMap + RwLock)
-- **Busy guard**: prevents concurrent prompts per chat with `BotChatState` (Arc<Mutex>)
-- **Streaming**: `PiEvent` enum + mpsc channel for real-time Telegram progress updates
+- **Error handling**: `thiserror` enum (`TelePiError`) with `to_friendly_error()`; `From<tgbot::api::ExecuteError>` for API errors; only `main()` uses `stacked_errors`
+- **Session management**: per-chat isolation via `SessionRegistry` (HashMap + `Arc<RwLock>`)
+- **Busy guard**: prevents concurrent prompts per chat with `BotChatState` (`Arc<Mutex>`)
+- **Streaming**: `PiEvent` enum + mpsc channel; `bot/progress.rs` sends the answer, each reasoning block and every tool call as separate messages
+- **Status message**: one pinned message per chat key, edited in place; `/new` posts a fresh one
 - **Prompt inbox**: filesystem polling for `.txt` files, configurable interval
-
-→ [Full conventions](docs/context/conventions.md)
+- **Proxy**: set on the shared `reqwest::Client` in `bot/mod.rs`, not via env vars
 
 ## Public Interfaces
 
@@ -91,8 +94,9 @@ cp .env.example .env  # Or use .env as fallback
 | Command | Description |
 |---------|-------------|
 | `telepi start` | Start the Telegram bot (default) |
-| `telepi setup` | Interactive setup (`--bot-token`, `--user-ids`, `--workspace`) |
+| `telepi setup` | Print the `telepi.toml` template (interactive setup is not implemented) |
 | `telepi status` | Show version, config, service status |
+| `telepi gateway start/stop/restart` | Install and control the background service |
 
 ### Telegram Bot Commands
 
@@ -104,21 +108,23 @@ cp .env.example .env  # Or use .env as fallback
 | `/handback` | Resume session in terminal |
 | `/abort` | Cancel running operation |
 | `/retry` | Re-send last prompt |
-| `/model` | Show/set current AI model (inline keyboard picker) |
+| `/model [filter]` | Model picker: filter, ten per page, Back / Search / Next |
 | `/context` | Show session stats |
 | `/tree` | View conversation tree |
-
-→ [Full API reference](docs/context/api.md)
 
 ## Gotchas
 
 - **Dead code**: `commands/tree.rs` defines `cmd_branch` and `cmd_label` stubs not wired into the `Command` enum
 - **Bootstrap path**: `PI_SESSION_PATH` is consumed by first session creation, then ignored
-- **Unimplemented features**: voice Parakeet/Sherpa-ONNX backends are stubs, stats returns zeros, set_model is no-op
-- **Docker**: Dockerfile and docker-compose.yml present for container deployment
-- **14 unit tests**: across `config.rs` (7), `format.rs` (5), `pi/tree.rs` (2) — no integration tests
-- **409 Conflict retry**: bot retries Telegram 409 errors up to 5× with 3s delay (handles competing instances)
+- **Unimplemented features**: voice Parakeet/Sherpa-ONNX backends are stubs, `stats()` returns zeros, `set_model()` is a no-op, `telepi setup` only prints a template
+- **Gateway status**: service running check is still a stub (`running: false`)
+- **Tests**: 96 `#[test]` functions across 16 files (config, status, store, title, version, transport, keyboard, progress, model, tree, session file, note, format); no integration tests
+- **Version stamping**: `build.rs` sets `TELEPI_VERSION` = `<cargo version>+<short sha>[-dirty]`; `src/version.rs` re-exports it. The startup log line carries `commit=` and `dirty=`. Without `.git` the version falls back to the plain package version. A debug build reports `-dirty` until the tree is committed; `-dirty` also flips on untracked files.
+- **Retries**: startup (webhook clear + command menu) retries forever with exponential backoff (4s, capped at 4^6); if `LongPoll::run` returns, the bot restarts polling up to 5× with a 3s delay — this covers a competing instance's 409 Conflict
+- **Status message**: one pinned message per chat key, created on the first turn and edited after that; `/new` forgets it and posts a fresh one for the new session, leaving the old message in the chat. The text carries pi's footer numbers on the first line (always printed, so a new session shows `↑0 ↓0 $0.000 ?/?`), the model and the 📊 session tag at the end of the second line, and every number in monospace. Pinning needs `can_pin_messages` in supergroups; a failed pin only logs, the message is still edited. There is no `/status` command; the message maintains itself.
+- **smol → tokio bridge**: tgbot/reqwest need a Tokio reactor. Wrapping `bot::run` in `block_on(Compat::new(..))` is not enough — every `smol::spawn`ed future that touches them must also be wrapped: `smol::spawn(Compat::new(async move { .. }))`. Otherwise a smol worker thread panics with `there is no reactor running` in hyper-util's DNS resolver. Same pattern as rsstg and diggabot.
+- **No Docker**: the Dockerfile and docker-compose.yml were removed; deploy with `cargo build --release` plus `telepi gateway start`.
 
 ---
 
-*Generated by /init-local on 2026-06-05.*
+*Original analysis generated by /init-local on 2026-06-05; rewritten 2026-12-11 to match the smol + tgbot stack.*

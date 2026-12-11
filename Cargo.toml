@@ -4,7 +4,6 @@ version = "0.2.1"
 edition = "2024"
 description = "Telegram bridge for the Pi coding agent — Rust implementation"
 license = "MIT"
-rust-version = "1.85"
 
 [[bin]]
 name = "telepi"
@@ -12,42 +11,49 @@ path = "src/main.rs"
 
 [dependencies]
 # Async runtime
-tokio = { version = "1", features = ["full"] }
+smol = "2"
+async-compat = "0.2"
 
 # Telegram bot
-teloxide = { version = "0.13", features = ["macros"] }
+tgbot = "0.49"
 
 # Serialization
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# HTTP client (for OpenAI Whisper, etc.)
-reqwest = { version = "0.11", features = ["json", "multipart", "stream", "socks"] }
+# HTTP client (for OpenAI Whisper, etc.). Keep the version tgbot uses, so only one
+# hyper/TLS stack is built; 0.11 pulled a second one (hyper 0.14 + h2 0.3 + native-tls
+# + tracing). TLS comes from the "rustls" feature tgbot already enables.
+reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "socks", "rustls"] }
 
 # CLI
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 
 # Logging
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+log = "0.4"
+env_logger = { version = "0.11", default-features = false, features = ["humantime"] }
 
 # Error handling
-anyhow = "1"
 thiserror = "2"
 
 # Config
 dotenvy = "0.15"
-toml = "0.8"
+toml = "1.2"
 
 # Utilities
 uuid = { version = "1", features = ["v4"] }
-chrono = { version = "0.4", features = ["serde"] }
 regex = "1"
-which = "7"
+which = "8"
 
-dirs = "6"
+dirs = "7"
 libc = "0.2"
 async-trait = "0.1"
+stacked_errors = "0.8.0"
+
 
 [dev-dependencies]
-tokio-test = "0.4"
+tempfile = "3"
+
+[profile.release]
+panic = "abort"
+opt-level = "z"

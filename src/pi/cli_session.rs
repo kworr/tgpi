@@ -4,10 +4,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
-use tokio::sync::{mpsc, Mutex};
-use tracing::{error, info, warn};
+use smol::io::{AsyncBufReadExt, BufReader};
+use smol::process::{Child, Command};
+use smol::channel as mpsc;
+use smol::lock::Mutex;
+use smol::stream::StreamExt;
+use log::{error, info, warn};
 
 use crate::config::TelePiConfig;
 use crate::error::{Result, TelePiError};
@@ -66,6 +68,7 @@ enum JsonEvent {
         tool_call_id: Option<String>,
         #[serde(rename = "toolName")]
         tool_name: Option<String>,
+        args: Option<serde_json::Value>,
     },
     #[serde(rename = "tool_execution_update")]
     ToolExecutionUpdate {
@@ -81,6 +84,8 @@ enum JsonEvent {
         result: Option<serde_json::Value>,
         #[serde(rename = "isError")]
         is_error: Option<bool>,
+        #[serde(rename = "durationMs")]
+        duration_ms: Option<u64>,
     },
     /// Catch-all for unknown events.
     #[serde(other)]
@@ -172,6 +177,38 @@ struct ToolCallInfo {
     tool_call_id: Option<String>,
 }
 
+/// The main argument of a tool call: the full command of `bash`, the path of
+/// `read`. Line breaks are kept, so the chat shows the command as it is.
+fn tool_summary(tool_name: &str, args: Option<&serde_json::Value>) -> Option<String> {
+    let args = args?;
+    let key = match tool_name {
+        "bash" => "command",
+        "read" | "write" | "edit" => "path",
+        "grep" | "glob" => "pattern",
+        _ => "",
+    };
+    let named = args.get(key).and_then(serde_json::Value::as_str);
+    // Unknown tools still say something: their first string argument.
+    let first = || args.as_object()?.values().find_map(serde_json::Value::as_str);
+    let text = named.or_else(first)?.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+/// Text blocks of an assistant message; `None` when it carries no text.
+fn message_text(message: &JsonMessage) -> Option<String> {
+    let items = message.content.as_ref()?.as_array()?;
+    let text: String = items
+        .iter()
+        .filter(|item| item.get("type").and_then(|kind| kind.as_str()) == Some("text"))
+        .filter_map(|item| item.get("text").and_then(|text| text.as_str()))
+        .collect();
+    (!text.is_empty()).then_some(text)
+}
+
 /// Extract the text of a pi tool result or partial result.
 fn tool_result_text(value: &serde_json::Value) -> Option<String> {
     if let Some(items) = value.get("content").and_then(|c| c.as_array()) {
@@ -245,7 +282,7 @@ impl CliSession {
         // If we have a bootstrap session path, use it; otherwise create a new one
         let session_path = match bootstrap_session_path {
             Some(p) if p.exists() => {
-                info!(path = %p.display(), "using bootstrap session");
+                info!("using bootstrap session: path={}", p.display());
                 p
             }
             _ => {
@@ -256,7 +293,7 @@ impl CliSession {
                     .join("telepi")
                     .join("sessions")
                     .join(&session_id);
-                tokio::fs::create_dir_all(&session_dir).await?;
+                smol::fs::create_dir_all(&session_dir).await?;
                 session_dir.join("session.jsonl")
             }
         };
@@ -279,7 +316,7 @@ impl CliSession {
 
     /// List available models from `pi --list-models`.
     pub async fn list_models() -> Result<Vec<ModelInfo>> {
-        let output = tokio::process::Command::new("pi")
+        let output = smol::process::Command::new("pi")
             .arg("--list-models")
             .output()
             .await
@@ -303,11 +340,7 @@ impl CliSession {
         let pi_bin = which::which("pi")
             .map_err(|_| TelePiError::PiProcess("`pi` CLI not found on PATH".into()))?;
 
-        info!(
-            session_id = %self.session_id,
-            args = ?args,
-            "spawning pi CLI in streaming mode"
-        );
+        info!("spawning pi CLI in streaming mode: session_id={} args={:?}", self.session_id, args);
 
         let mut cmd = Command::new(&pi_bin);
         cmd.args(&args)
@@ -343,10 +376,14 @@ impl CliSession {
 
         let stdout = stdout.ok_or_else(|| TelePiError::PiProcess("no stdout from pi".into()))?;
 
-        // Wrap the entire streaming + wait in a 10-minute timeout
-        let timeout_result = tokio::time::timeout(Duration::from_secs(600), async {
+        // One turn may take long when it builds or tests; the limit is configurable.
+        let timeout_secs = self.config.pi_timeout_secs;
+        let work = async {
             // Read JSON events line by line
             let mut accumulated_text = String::new();
+            // The last assistant message's own text: providers that do not stream
+            // deltas put the answer only here, and the answer must not be lost.
+            let mut final_text: Option<String> = None;
             let mut tokens_in: u64 = 0;
             let mut tokens_out: u64 = 0;
             let mut cost: f64 = 0.0;
@@ -355,9 +392,10 @@ impl CliSession {
         let reader = BufReader::new(stdout);
         let mut lines = reader.lines();
 
-        while let Some(line) = lines.next_line().await.map_err(|e| {
-            TelePiError::PiProcess(format!("failed to read pi output: {e}"))
-        })? {
+        while let Some(line) = lines.next().await {
+            let line = line.map_err(|e| {
+                TelePiError::PiProcess(format!("failed to read pi output: {e}"))
+            })?;
             // Skip empty lines
             if line.trim().is_empty() {
                 continue;
@@ -372,6 +410,9 @@ impl CliSession {
                                 AssistantMessageEvent::ThinkingDelta { delta, .. } => {
                                     tx.send(PiEvent::ThinkingDelta { delta }).await.ok();
                                 }
+                                AssistantMessageEvent::ThinkingEnd { .. } => {
+                                    tx.send(PiEvent::ThinkingEnd).await.ok();
+                                }
                                 AssistantMessageEvent::TextDelta { delta, .. } => {
                                     accumulated_text.push_str(&delta);
                                     tx.send(PiEvent::TextDelta { delta }).await.ok();
@@ -382,12 +423,15 @@ impl CliSession {
                                     tx.send(PiEvent::ToolStart {
                                         tool_name: name,
                                         tool_call_id: id,
+                                        summary: None,
                                     }).await.ok();
                                 }
-                                AssistantMessageEvent::ToolEnd { tool_call_id, is_error: _, .. } => {
+                                AssistantMessageEvent::ToolEnd { tool_call_id, .. } => {
                                     let id = tool_call_id.unwrap_or_else(|| "unknown".into());
                                     tx.send(PiEvent::ToolEnd {
                                         tool_call_id: id,
+                                        is_error: None,
+                                        duration_ms: None,
                                     }).await.ok();
                                 }
                                 _ => {
@@ -406,6 +450,11 @@ impl CliSession {
                                 tokens_out = usage.output.unwrap_or(0);
                                 cost = usage.cost.as_ref().and_then(|c| c.total).unwrap_or(0.0);
                             }
+                            if message.role.as_deref() == Some("assistant") {
+                                // A new assistant message replaces the previous one: an
+                                // aborted empty message clears the fallback again.
+                                final_text = message_text(&message);
+                            }
                         }
                         JsonEvent::TurnEnd { message } => {
                             // Extract final usage if available
@@ -415,11 +464,18 @@ impl CliSession {
                                     tokens_out = usage.output.unwrap_or(0);
                                     cost = usage.cost.as_ref().and_then(|c| c.total).unwrap_or(0.0);
                                 }
+                                if msg.role.as_deref() == Some("assistant")
+                                    && let Some(text) = message_text(msg)
+                                {
+                                    final_text = Some(text);
+                                }
                             }
                         }
-                        JsonEvent::ToolExecutionStart { tool_call_id, tool_name } => {
+                        JsonEvent::ToolExecutionStart { tool_call_id, tool_name, args } => {
+                            let name = tool_name.unwrap_or_else(|| "unknown".into());
                             tx.send(PiEvent::ToolStart {
-                                tool_name: tool_name.unwrap_or_else(|| "unknown".into()),
+                                summary: tool_summary(&name, args.as_ref()),
+                                tool_name: name,
                                 tool_call_id: tool_call_id.unwrap_or_else(|| "unknown".into()),
                             }).await.ok();
                         }
@@ -432,7 +488,7 @@ impl CliSession {
                                 }).await.ok();
                             }
                         }
-                        JsonEvent::ToolExecutionEnd { tool_call_id, result, is_error } => {
+                        JsonEvent::ToolExecutionEnd { tool_call_id, result, is_error, duration_ms } => {
                             let id = tool_call_id.unwrap_or_else(|| "unknown".into());
                             if let Some(text) = result.as_ref().and_then(tool_result_text) {
                                 tx.send(PiEvent::ToolOutput {
@@ -441,7 +497,11 @@ impl CliSession {
                                     is_error: is_error.unwrap_or(false),
                                 }).await.ok();
                             }
-                            tx.send(PiEvent::ToolEnd { tool_call_id: id }).await.ok();
+                            tx.send(PiEvent::ToolEnd {
+                                tool_call_id: id,
+                                is_error: Some(is_error.unwrap_or(false)),
+                                duration_ms,
+                            }).await.ok();
                         }
                         JsonEvent::Session { .. }
                         | JsonEvent::AgentStart
@@ -472,7 +532,7 @@ impl CliSession {
         let exit_status = {
             let mut running = self.running_child.lock().await;
             if let Some(ref mut child) = *running {
-                child.wait().await.map_err(|e| {
+                child.status().await.map_err(|e| {
                     TelePiError::PiProcess(format!("pi process error: {e}"))
                 })?
             } else {
@@ -502,39 +562,43 @@ impl CliSession {
             model: model_name,
         }).await.ok();
 
+        // The final message text wins: some providers stream no text deltas, and a
+        // streamed message and its final copy always say the same thing.
+        let answer_text = final_text
+            .filter(|text| !text.is_empty())
+            .unwrap_or(accumulated_text);
+
         // Send turn end event
         tx.send(PiEvent::TurnEnd {
-            text: accumulated_text.clone(),
+            text: answer_text.clone(),
         }).await.ok();
 
-        info!(
-            text_len = accumulated_text.len(),
-            tokens_in,
-            tokens_out,
-            "streaming complete"
-        );
+        info!("streaming complete: text_len={} tokens_in={} tokens_out={}", answer_text.len(), tokens_in, tokens_out);
 
             Ok(PromptResponse {
-                text: accumulated_text,
+                text: answer_text,
                 tool_calls: vec![],
             })
-        }).await;
+        };
 
-        match timeout_result {
-            Ok(result) => result,
-            Err(_elapsed) => {
-                warn!(
-                    session_id = %self.session_id,
-                    "pi process timed out after 600s, killing"
-                );
+        // `or` polls the work future first and only then waits on the timer, and
+        // dropping the loser cancels it, so a hung pi process cannot outlive the turn.
+        let timeout = async {
+            smol::Timer::after(Duration::from_secs(timeout_secs)).await;
+            None
+        };
+        match smol::future::or(async { Some(work.await) }, timeout).await {
+            Some(result) => result,
+            None => {
+                warn!("pi process timed out, killing: session_id={} timeout_secs={}", self.session_id, timeout_secs);
                 let mut running = self.running_child.lock().await;
                 if let Some(ref mut child) = *running {
-                    child.kill().await.ok();
+                    child.kill().ok();
                 }
                 *running = None;
-                Err(TelePiError::PiProcess(
-                    "pi process timed out after 10 minutes".into()
-                ))
+                Err(TelePiError::PiProcess(format!(
+                    "pi process timed out after {timeout_secs}s"
+                )))
             }
         }
     }
@@ -547,7 +611,7 @@ impl PiSession for CliSession {
             session_id: self.session_id.clone(),
             session_path: self.session_path.clone(),
             workspace: self.workspace.clone(),
-            model: self.model.try_lock().ok().and_then(|g| g.clone()),
+            model: self.model.try_lock().and_then(|g| g.clone()),
             session_name: None,
         }
     }
@@ -564,7 +628,7 @@ impl PiSession for CliSession {
     }
 
     async fn prompt(&self, text: &str) -> Result<PromptResponse> {
-        let (tx, _rx) = mpsc::channel(256);
+        let (tx, _rx) = mpsc::bounded(256);
         let args = vec![
             "--mode".to_string(), "json".to_string(),
             "--print".to_string(),
@@ -580,7 +644,7 @@ impl PiSession for CliSession {
             return self.prompt(text).await;
         }
 
-        let (tx, _rx) = mpsc::channel(256);
+        let (tx, _rx) = mpsc::bounded(256);
 
         // Build args with @file syntax for images
         let mut args = vec![
@@ -614,30 +678,117 @@ impl PiSession for CliSession {
 
     async fn abort(&self) -> Result<()> {
         let mut running = self.running_child.lock().await;
-        if let Some(ref mut child) = *running {
-            if let Some(pid) = child.id() {
-                info!(pid, "sending SIGTERM to pi process");
-                // Send SIGTERM first, then SIGKILL if needed
-                #[cfg(unix)]
-                {
-                    unsafe { libc::kill(pid as i32, libc::SIGTERM); }
-                }
-            }
-        } else {
+        let Some(child) = running.as_mut() else {
             warn!("abort called but no running process");
+            return Ok(());
+        };
+        let pid = child.id();
+        info!("sending SIGTERM to pi process: pid={}", pid);
+        #[cfg(unix)]
+        unsafe {
+            libc::kill(pid as i32, libc::SIGTERM);
         }
-        Ok(())
+        // Wait for pi to go: it writes the aborted turn to the session file before
+        // it exits, and the caller appends the note the next turn reads.
+        let waited = smol::future::or(
+            async { Some(child.status().await) },
+            async {
+                smol::Timer::after(Duration::from_secs(10)).await;
+                None
+            },
+        )
+        .await;
+        match waited {
+            Some(status) => {
+                let status = status.map_err(|e| {
+                    TelePiError::PiProcess(format!("pi process error: {e}"))
+                })?;
+                info!("pi process exited after abort: status={status}");
+                Ok(())
+            }
+            None => {
+                warn!("pi did not exit within 10s after SIGTERM");
+                Ok(())
+            }
+        }
     }
 
     async fn set_model(&self, model: &str) -> Result<()> {
         let mut guard = self.model.lock().await;
         *guard = Some(model.to_string());
-        info!(model = model, "model set");
+        info!("model set: model={}", model);
         Ok(())
     }
 
     async fn dispose(&self) -> Result<()> {
-        info!(session_id = %self.session_id, "disposing session");
+        info!("disposing session: session_id={}", self.session_id);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_message_text_reads_only_text_blocks() {
+        let message: JsonMessage = serde_json::from_value(json!({
+            "role": "assistant",
+            "content": [
+                {"type": "thinking", "thinking": "hmm"},
+                {"type": "text", "text": "the "},
+                {"type": "text", "text": "answer"},
+            ]
+        }))
+        .expect("message");
+        assert_eq!(message_text(&message).as_deref(), Some("the answer"));
+
+        let tool_only: JsonMessage = serde_json::from_value(json!({
+            "role": "assistant",
+            "content": [{"type": "toolCall", "name": "bash"}]
+        }))
+        .expect("message");
+        assert_eq!(message_text(&tool_only), None);
+    }
+
+    #[test]
+    fn test_summary_names_the_command_or_path() {
+        assert_eq!(
+            tool_summary("bash", Some(&json!({"command": "cargo test"}))).as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            tool_summary("read", Some(&json!({"path": "src/main.rs"}))).as_deref(),
+            Some("src/main.rs")
+        );
+    }
+
+    #[test]
+    fn test_summary_keeps_a_multi_line_command() {
+        let args = json!({"command": "cd /tmp &&\n  ls -l\n  make"});
+        assert_eq!(
+            tool_summary("bash", Some(&args)).as_deref(),
+            Some("cd /tmp &&\n  ls -l\n  make")
+        );
+    }
+
+    #[test]
+    fn test_summary_keeps_the_whole_command() {
+        let command = "x".repeat(400);
+        let args = json!({"command": command});
+        let summary = tool_summary("bash", Some(&args)).expect("summary");
+        assert_eq!(summary, command);
+    }
+
+    #[test]
+    fn test_summary_falls_back_to_the_first_string_argument() {
+        let args = json!({"url": "https://example.com", "depth": 2});
+        assert_eq!(
+            tool_summary("fetch", Some(&args)).as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(tool_summary("fetch", None), None);
+        assert_eq!(tool_summary("fetch", Some(&json!({"depth": 2}))), None);
     }
 }
