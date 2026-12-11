@@ -29,33 +29,47 @@ pub struct HandlerState {
     pub chat_state: BotChatState,
     /// Shared HTTP client with timeouts and proxy configured.
     pub http: reqwest::Client,
-    /// Model lists cached per chat for callback handling.
-    pub model_lists:
-        Arc<smol::lock::Mutex<HashMap<ChatKey, Vec<crate::pi::cli_session::ModelInfo>>>>,
+    /// /model pickers cached per chat for callback handling.
+    pub model_pickers: Arc<smol::lock::Mutex<HashMap<ChatKey, ModelPicker>>>,
     /// Durable chat state: session path and status message id per chat.
     pub store: Arc<ChatStore>,
 }
 
+/// One chat's `/model` picker: the full list, the active filter and the page.
+#[derive(Clone, Debug, Default)]
+pub struct ModelPicker {
+    /// Every model `pi --list-models` reported when `/model` was run.
+    pub models: Vec<crate::pi::cli_session::ModelInfo>,
+    /// Case-insensitive filter typed with `/model <text>` or in the search prompt.
+    pub filter: String,
+    /// Zero-based page, clamped when rendered.
+    pub page: usize,
+    /// Message that carries the keyboard; page and filter changes edit it.
+    pub message_id: Option<transport::MessageId>,
+    /// Search prompts waiting for a reply; only a reply to one sets the filter.
+    pub prompt_ids: Vec<transport::MessageId>,
+}
+
 impl HandlerState {
-    pub async fn set_model_list(
+    pub async fn set_model_picker(
         &self,
         chat_id: i64,
         thread_id: Option<i64>,
-        models: Vec<crate::pi::cli_session::ModelInfo>,
+        picker: ModelPicker,
     ) {
         let key = state::chat_key(chat_id, thread_id);
-        let mut lists = self.model_lists.lock().await;
-        lists.insert(key, models);
+        let mut pickers = self.model_pickers.lock().await;
+        pickers.insert(key, picker);
     }
 
-    pub async fn get_model_list(
+    pub async fn model_picker(
         &self,
         chat_id: i64,
         thread_id: Option<i64>,
-    ) -> Option<Vec<crate::pi::cli_session::ModelInfo>> {
+    ) -> Option<ModelPicker> {
         let key = state::chat_key(chat_id, thread_id);
-        let lists = self.model_lists.lock().await;
-        lists.get(&key).cloned()
+        let pickers = self.model_pickers.lock().await;
+        pickers.get(&key).cloned()
     }
 }
 

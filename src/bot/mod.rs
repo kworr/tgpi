@@ -70,6 +70,11 @@ impl BotHandler {
             return;
         }
 
+        // A reply to the /model search prompt is a filter, never a prompt for pi.
+        if commands::model::consume_filter_reply(&self.tg, msg, &self.state).await {
+            return;
+        }
+
         let result = match tg::text(msg).and_then(commands::Command::parse) {
             Some(cmd) => commands::dispatch(&self.tg, msg, cmd, &self.state).await,
             None if tg::is_voice(msg) => handler::voice_handler(&self.tg, msg, &self.state).await,
@@ -155,7 +160,7 @@ pub async fn run(config: TelePiConfig) -> crate::error::Result<()> {
         sessions,
         chat_state,
         http: http_client,
-        model_lists: Arc::new(smol::lock::Mutex::new(HashMap::new())),
+        model_pickers: Arc::new(smol::lock::Mutex::new(HashMap::new())),
         store,
     };
 
