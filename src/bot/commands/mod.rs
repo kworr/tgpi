@@ -43,14 +43,25 @@ impl Command {
         ]
     }
 
-    /// Parse `/command` (with optional `@botname` and arguments).
+    /// Parse a `/command` from a message, using Telegram's `bot_command` entity.
     ///
-    /// A command must start with `/`. Without that check an ordinary prompt
-    /// such as `new task please` would parse as [`Command::New`] and reset the
-    /// chat's session instead of reaching pi.
-    pub fn parse(text: &str) -> Option<Command> {
-        let name = text.split_whitespace().next()?.strip_prefix('/')?;
-        let name = name.split('@').next()?.to_ascii_lowercase();
+    /// The entity is what makes the text a command: Telegram marks only a
+    /// leading `/word`, so an ordinary prompt such as `new task please` never
+    /// parses as [`Command::New`]. `me` is this bot's own username from
+    /// `getMe`; it is compared with an explicit `@recipient`, so a command
+    /// addressed to another bot in a shared chat stays a prompt for us.
+    pub fn parse(msg: &Message, me: Option<&str>) -> Option<Command> {
+        let command = msg.get_text()?.get_bot_commands()?.into_iter().next()?;
+        // An unknown own username keeps the permissive behaviour: a failed
+        // `getMe` must not lock every command out.
+        let addressed_to_us = match (&command.bot_name, me) {
+            (Some(recipient), Some(me)) => me.eq_ignore_ascii_case(recipient),
+            _ => true,
+        };
+        if !addressed_to_us {
+            return None;
+        }
+        let name = command.command.strip_prefix('/')?.to_ascii_lowercase();
         Command::all()
             .iter()
             .find(|(_, n, _)| *n == name)

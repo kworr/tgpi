@@ -15,7 +15,7 @@ use std::sync::Arc;
 use async_compat::Compat;
 use log::{info, warn};
 use tgbot::handler::{LongPoll, UpdateHandler};
-use tgbot::types::{CallbackQuery, DeleteWebhook, Message, Update, UpdateType};
+use tgbot::types::{CallbackQuery, DeleteWebhook, GetBot, Message, Update, UpdateType};
 
 use crate::config::TelePiConfig;
 use crate::pi::registry::SessionRegistry;
@@ -75,7 +75,7 @@ impl BotHandler {
             return;
         }
 
-        let result = match tg::text(msg).and_then(commands::Command::parse) {
+        let result = match commands::Command::parse(msg, self.state.bot_username.as_deref()) {
             Some(cmd) => commands::dispatch(&self.tg, msg, cmd, &self.state).await,
             None if tg::is_voice(msg) => handler::voice_handler(&self.tg, msg, &self.state).await,
             None if tg::is_image(msg) => handler::photo_handler(&self.tg, msg, &self.state).await,
@@ -122,7 +122,7 @@ pub async fn run(config: TelePiConfig) -> crate::error::Result<()> {
     let config = Arc::new(config);
 
     // Startup: retry until Telegram is reachable (network/proxy may be temporarily down)
-    {
+    let bot_username: Option<String> = {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
@@ -131,12 +131,23 @@ pub async fn run(config: TelePiConfig) -> crate::error::Result<()> {
                 info!("cleared existing webhook");
                 commands::register_menu(&tg).await?;
                 info!("registered telegram bot commands");
-                Ok::<(), crate::error::TelePiError>(())
+                // Our own @username: a command addressed to another bot is not ours.
+                let username = match tg.execute(GetBot).await {
+                    Ok(bot) => bot.username,
+                    Err(e) => {
+                        warn!(
+                            "cannot read the bot username, commands addressed to another bot are accepted: error={}",
+                            e
+                        );
+                        None
+                    }
+                };
+                Ok::<_, crate::error::TelePiError>(username)
             }
             .await;
 
             match result {
-                Ok(()) => break,
+                Ok(username) => break username,
                 Err(e) => {
                     let delay = std::time::Duration::from_secs(4u64.saturating_pow(attempt.min(6)));
                     warn!(
@@ -149,7 +160,7 @@ pub async fn run(config: TelePiConfig) -> crate::error::Result<()> {
                 }
             }
         }
-    }
+    };
 
     let store = Arc::new(ChatStore::load(ChatStore::default_path()));
     let sessions = SessionRegistry::new(config.clone(), store.clone());
@@ -162,6 +173,7 @@ pub async fn run(config: TelePiConfig) -> crate::error::Result<()> {
         http: http_client,
         model_pickers: Arc::new(smol::lock::Mutex::new(HashMap::new())),
         store,
+        bot_username,
     };
 
     let bot_handler = BotHandler {
@@ -218,37 +230,103 @@ mod tests {
         assert_eq!(tg::text(&msg), Some("hi"));
     }
 
+    /// The bot's own username, as `getMe` reports it.
+    const ME: Option<&str> = Some("mauliebot");
+
+    /// Build a message; `entities` is the raw JSON of the `entities` field.
+    fn message(text: &str, entities: Option<&str>) -> Message {
+        let text = serde_json::to_string(text).expect("json text");
+        let entities = match entities {
+            Some(entities) => format!(r#","entities":{entities}"#),
+            None => String::new(),
+        };
+        serde_json::from_str(&format!(
+            r#"{{"message_id":1,"date":1700000000,"chat":{{"id":-1001,"type":"supergroup","title":"T","is_forum":true}},"message_thread_id":7,"is_topic_message":true,"from":{{"id":5,"is_bot":false,"first_name":"A"}},"text":{text}{entities}}}"#
+        ))
+        .expect("valid message json")
+    }
+
+    /// A message whose leading word Telegram marked as a `bot_command`.
+    fn command(text: &str) -> Message {
+        let length = text
+            .split_whitespace()
+            .next()
+            .map_or(0, |head| head.encode_utf16().count());
+        message(
+            text,
+            Some(&format!(
+                r#"[{{"type":"bot_command","offset":0,"length":{length}}}]"#
+            )),
+        )
+    }
+
     #[test]
     fn test_commands_parse() {
         assert_eq!(
-            commands::Command::parse("/model"),
+            commands::Command::parse(&command("/model"), ME),
             Some(commands::Command::Model)
         );
         assert_eq!(
-            commands::Command::parse("/model@mauliebot gpt"),
+            commands::Command::parse(&command("/model@mauliebot gpt"), ME),
             Some(commands::Command::Model)
         );
-        assert_eq!(commands::Command::parse("hello"), None);
-        assert_eq!(commands::Command::parse("/nope"), None);
+        assert_eq!(commands::Command::parse(&message("hello", None), ME), None);
+        assert_eq!(commands::Command::parse(&command("/nope"), ME), None);
+        assert_eq!(commands::Command::parse(&command("//new"), ME), None);
+        assert_eq!(commands::Command::parse(&command("/"), ME), None);
+        assert_eq!(
+            commands::Command::parse(&command("/NEW"), ME),
+            Some(commands::Command::New)
+        );
     }
 
-    /// A prompt that merely opens with a command word is not a command.
+    /// Only a `bot_command` entity makes a message a command: a prompt that
+    /// merely opens with a command word must reach pi, not `cmd_new`.
     #[test]
-    fn test_commands_parse_requires_slash() {
+    fn test_commands_parse_requires_entity() {
+        for text in [
+            "new task please",
+            "new",
+            "abort please",
+            "help me",
+            "context?",
+        ] {
+            assert_eq!(
+                commands::Command::parse(&message(text, None), ME),
+                None,
+                "{text}"
+            );
+        }
         assert_eq!(
-            commands::Command::parse("/new"),
+            commands::Command::parse(&command("/new"), ME),
+            Some(commands::Command::New)
+        );
+    }
+
+    /// A command addressed to another bot is not ours.
+    #[test]
+    fn test_commands_parse_recipient() {
+        assert_eq!(
+            commands::Command::parse(&command("/new@mauliebot"), ME),
             Some(commands::Command::New)
         );
         assert_eq!(
-            commands::Command::parse("/NEW"),
+            commands::Command::parse(&command("/new@MAULIEBOT"), ME),
             Some(commands::Command::New)
         );
-        assert_eq!(commands::Command::parse("new task please"), None);
-        assert_eq!(commands::Command::parse("new"), None);
-        assert_eq!(commands::Command::parse("abort please"), None);
-        assert_eq!(commands::Command::parse("help me"), None);
-        assert_eq!(commands::Command::parse("context?"), None);
-        assert_eq!(commands::Command::parse("/"), None);
-        assert_eq!(commands::Command::parse("//new"), None);
+        assert_eq!(
+            commands::Command::parse(&command("/new@otherbot"), ME),
+            None
+        );
+        // No `bot_command` entity: not a command at all.
+        assert_eq!(
+            commands::Command::parse(&message("/new@otherbot", None), ME),
+            None
+        );
+        // An unknown own username stays permissive instead of dropping every command.
+        assert_eq!(
+            commands::Command::parse(&command("/new@otherbot"), None),
+            Some(commands::Command::New)
+        );
     }
 }

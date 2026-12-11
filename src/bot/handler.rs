@@ -33,6 +33,9 @@ pub struct HandlerState {
     pub model_pickers: Arc<smol::lock::Mutex<HashMap<ChatKey, ModelPicker>>>,
     /// Durable chat state: session path and status message id per chat.
     pub store: Arc<ChatStore>,
+    /// This bot's own username from `getMe`, used to ignore commands addressed
+    /// to another bot in a shared chat. `None` when `getMe` failed at startup.
+    pub bot_username: Option<String>,
 }
 
 /// One chat's `/model` picker: the full list, the active filter and the page.

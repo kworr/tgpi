@@ -177,7 +177,7 @@ pub async fn consume_filter_reply(bot: &Client, msg: &Message, state: &HandlerSt
         return false;
     };
     // A command typed as a reply still runs as a command.
-    if crate::bot::commands::Command::parse(text).is_some() {
+    if crate::bot::commands::Command::parse(msg, state.bot_username.as_deref()).is_some() {
         return false;
     }
     let Some(reply_to) = reply_to_id(msg) else {
