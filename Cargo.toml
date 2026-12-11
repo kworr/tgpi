@@ -38,14 +38,14 @@ thiserror = "2"
 
 # Config
 dotenvy = "0.15"
-toml = "0.8"
+toml = "1.2"
 
 # Utilities
 uuid = { version = "1", features = ["v4"] }
 regex = "1"
-which = "7"
+which = "8"
 
-dirs = "6"
+dirs = "7"
 libc = "0.2"
 async-trait = "0.1"
 stacked_errors = "0.8.0"

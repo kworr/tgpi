@@ -17,11 +17,11 @@ fn kill_existing_processes() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     for line in stdout.lines() {
-        if let Ok(pid) = line.trim().parse::<u32>() {
-            if pid != self_pid {
-                eprintln!("killing previous telepi process (pid {pid})...");
-                let _ = Command::new("kill").arg(pid.to_string()).status();
-            }
+        if let Ok(pid) = line.trim().parse::<u32>()
+            && pid != self_pid
+		{
+			eprintln!("killing previous telepi process (pid {pid})...");
+			let _ = Command::new("kill").arg(pid.to_string()).status();
         }
     }
 
