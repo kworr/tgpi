@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/badge/license-MIT-22C55E?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%20·%20Linux-8B5CF6?style=flat-square)]()
 
-**Telegram bridge for the Pi coding agent.** Send messages to a Telegram bot, get streamed responses from `pi` CLI. Built on teloxide + tokio. Supports per-chat sessions, voice transcription, image processing, and background service management.
+**Telegram bridge for the Pi coding agent.** Send messages to a Telegram bot, get streamed responses from `pi` CLI. Built on smol + tgbot. Supports per-chat sessions, voice transcription, image processing, and background service management.
 
 [🔧 Quick Start](#quick-start) · [📡 Commands](#commands) · [⚙️ Configuration](#configuration) · [🏗️ Architecture](#architecture) · [🔧 Building](#building)
 
@@ -140,7 +140,7 @@ directory, e.g. `~/.local/share/telepi/state.toml`).
 ┌──────────────────▼──────────────────────────┐
 │               Bot Layer                      │
 │  commands/  handler  state  transport        │
-│  prompt_inbox/  model picker  streaming      │
+│  progress/  status  topic  prompt_inbox      │
 └──────────────────┬──────────────────────────┘
                    │  PiSession trait
 ┌──────────────────▼──────────────────────────┐
@@ -152,6 +152,7 @@ directory, e.g. `~/.local/share/telepi/state.toml`).
 ┌──────────────────▼──────────────────────────┐
 │            Support Modules                    │
 │  config  paths  error  install  voice  format│
+│  store  status.rs  title  version            │
 └─────────────────────────────────────────────┘
 ```
 
@@ -171,10 +172,6 @@ cargo build --release
 
 # Run tests
 cargo test
-
-# Docker
-docker build -t telepi .
-docker compose up -d
 ```
 
 ## Features
@@ -186,6 +183,7 @@ docker compose up -d
 - **Model picker** — switch AI models via inline keyboard
 - **Prompt inbox** — inject prompts from filesystem (`.txt` polling)
 - **Background service** — launchd (macOS) / systemd (Linux) integration
+- **Status message** — one pinned message per chat mirrors pi's footer numbers
 - **Conversation tree** — view full session history with box-drawing rendering
 
 ## License

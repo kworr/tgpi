@@ -15,9 +15,6 @@ telepi.toml
 .DS_Store
 Thumbs.db
 
-# Docker
-docker-compose.override.yml
-
 # Temp files
 /tmp/
 null
