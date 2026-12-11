@@ -21,15 +21,17 @@ tgbot = "0.49"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-# HTTP client (for OpenAI Whisper, etc.)
-reqwest = { version = "0.11", features = ["json", "multipart", "stream", "socks"] }
+# HTTP client (for OpenAI Whisper, etc.). Keep the version tgbot uses, so only one
+# hyper/TLS stack is built; 0.11 pulled a second one (hyper 0.14 + h2 0.3 + native-tls
+# + tracing). TLS comes from the "rustls" feature tgbot already enables.
+reqwest = { version = "0.13", default-features = false, features = ["json", "multipart", "socks", "rustls"] }
 
 # CLI
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 
 # Logging
 log = "0.4"
-env_logger = "0.11"
+env_logger = { version = "0.11", default-features = false, features = ["humantime"] }
 
 # Error handling
 thiserror = "2"
