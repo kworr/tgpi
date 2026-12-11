@@ -87,7 +87,12 @@ bot_token = "your-bot-token"
 allowed_user_ids = [123456789]
 
 [pi]
-tool_verbosity = "summary"  # all, summary, errors-only, none
+# What the streaming message says about tool calls:
+#   all         tool, its argument, duration, and the last output lines
+#   summary     tool and its argument, plus the output of a failure
+#   errors-only failed calls only
+#   none        no tool lines at all
+tool_verbosity = "summary"
 
 [voice]
 backend = "openai-whisper"  # openai-whisper, parakeet, sherpa-onnx

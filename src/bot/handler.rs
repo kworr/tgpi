@@ -8,6 +8,7 @@ use smol::channel as mpsc;
 use tgbot::api::Client;
 use tgbot::types::{GetFile, Message};
 
+use crate::bot::progress::{self, ToolCall};
 use crate::bot::state::{self, BotChatState, ChatKey};
 use crate::bot::status;
 use crate::bot::tg;
@@ -512,6 +513,31 @@ fn log_edit(result: Result<(), tgbot::api::ExecuteError>) {
     }
 }
 
+/// Paint the streaming message: the answer so far and the current tool line.
+///
+/// Edits only when the text changes, so repeated tool announcements cost nothing.
+#[allow(clippy::too_many_arguments)]
+async fn show_progress(
+    bot: &Client,
+    chat_id: i64,
+    msg_id: i64,
+    accumulated: &str,
+    call: Option<&ToolCall>,
+    tail: &[String],
+    verbosity: crate::config::ToolVerbosity,
+    last_edit_text: &mut String,
+    last_edit_time: &mut std::time::Instant,
+) {
+    let line = call.and_then(|call| progress::tool_line(verbosity, call, tail));
+    let display = progress::message(accumulated, line.as_deref());
+    if display == *last_edit_text {
+        return;
+    }
+    log_edit(transport::edit_text(bot, chat_id, msg_id, &display).await);
+    *last_edit_text = display;
+    *last_edit_time = std::time::Instant::now();
+}
+
 /// Process a text prompt through the Pi session with streaming.
 async fn process_prompt(
     bot: &Client,
@@ -549,6 +575,7 @@ async fn process_prompt(
     let status_state = state.clone();
     let status_path = info.session_path.clone();
     let status_every = state.config.status_update_every;
+    let verbosity = state.config.tool_verbosity;
     let chat_key = key.clone();
     // Streaming edits go out over tgbot/reqwest, so the task needs the Tokio
     // reactor that Compat provides on a smol worker thread.
@@ -557,9 +584,9 @@ async fn process_prompt(
         let mut last_edit_time = std::time::Instant::now();
         let mut last_edit_text = String::new();
         let debounce_ms = 4000; // Edit at most every 4s: faster bursts hit Telegram rate limits
-        let mut _current_tool: Option<String> = None;
+        let mut current: Option<ToolCall> = None;
         let mut tool_output_lines: Vec<String> = Vec::new();
-        let mut tool_steps: u64 = 0;
+        let mut tool_steps: u64 = 0; // counts calls, not the two events one call sends
 
         while let Ok(event) = rx.recv().await {
             match event {
@@ -584,13 +611,28 @@ async fn process_prompt(
                         }
                     }
                 }
-                PiEvent::ToolStart { tool_name, .. } => {
-                    _current_tool = Some(tool_name.clone());
-                    tool_output_lines.clear();
+                PiEvent::ToolStart { tool_name, tool_call_id, summary } => {
+                    // One call sends two events: the streaming announcement, which
+                    // names the tool, and the execution start, which adds its
+                    // arguments. Only the first one counts as a new tool step.
+                    let repeated = current
+                        .as_ref()
+                        .is_some_and(|call| call.id == tool_call_id);
+                    let summary = summary.or_else(|| {
+                        current
+                            .as_ref()
+                            .filter(|call| call.id == tool_call_id)
+                            .and_then(|call| call.summary.clone())
+                    });
+                    if !repeated {
+                        tool_output_lines.clear();
+                        tool_steps += 1;
+                    }
+                    current = Some(ToolCall::new(tool_call_id, tool_name, summary));
 
                     // Every `status_every` tool steps the pinned status line follows.
-                    tool_steps += 1;
-                    if let Some(message_id) = status_id
+                    if !repeated
+                        && let Some(message_id) = status_id
                         && status_every > 0
                         && tool_steps.is_multiple_of(status_every)
                     {
@@ -606,33 +648,46 @@ async fn process_prompt(
                         .await;
                     }
 
-                    // Show tool call indicator
-                    let indicator = if accumulated.is_empty() {
-                        format!("🔧 <i>{}</i>...", escape_html(&tool_name))
-                    } else {
-                        format!(
-                            "<b>Pi:</b> 🔄\n{}\n\n🔧 <i>{}</i>...",
-                            markdown_to_telegram_html(&accumulated),
-                            escape_html(&tool_name)
-                        )
-                    };
-                    log_edit(transport::edit_text(&bot_clone, chat_id, msg_id, &indicator).await);
-                    last_edit_text = indicator;
-                    last_edit_time = std::time::Instant::now();
+                    show_progress(
+                        &bot_clone,
+                        chat_id,
+                        msg_id,
+                        &accumulated,
+                        current.as_ref(),
+                        &tool_output_lines,
+                        verbosity,
+                        &mut last_edit_text,
+                        &mut last_edit_time,
+                    )
+                    .await;
                 }
-                PiEvent::ToolEnd { .. } => {
-                    _current_tool = None;
-                    tool_output_lines.clear();
-
-                    // Restore to accumulated text
-                    let display =
-                        format!("<b>Pi:</b> 🔄\n{}", markdown_to_telegram_html(&accumulated));
-                    log_edit(transport::edit_text(&bot_clone, chat_id, msg_id, &display).await);
-                    last_edit_text = display;
-                    last_edit_time = std::time::Instant::now();
+                PiEvent::ToolEnd { tool_call_id, is_error, duration_ms } => {
+                    // A verdict only comes from the execution event; the streaming one
+                    // closes the same call without one.
+                    if is_error.is_none() {
+                        continue;
+                    }
+                    let Some(call) = current.as_mut().filter(|call| call.id == tool_call_id)
+                    else {
+                        continue;
+                    };
+                    call.is_error = is_error;
+                    call.duration_ms = duration_ms;
+                    show_progress(
+                        &bot_clone,
+                        chat_id,
+                        msg_id,
+                        &accumulated,
+                        Some(call),
+                        &tool_output_lines,
+                        verbosity,
+                        &mut last_edit_text,
+                        &mut last_edit_time,
+                    )
+                    .await;
                 }
                 PiEvent::ToolOutput { output, .. } => {
-                    tool_output_lines.push(output);
+                    progress::push_tail(&mut tool_output_lines, &output);
                 }
                 PiEvent::Usage {
                     tokens_in,
