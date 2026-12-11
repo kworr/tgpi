@@ -68,6 +68,7 @@ enum JsonEvent {
         tool_call_id: Option<String>,
         #[serde(rename = "toolName")]
         tool_name: Option<String>,
+        args: Option<serde_json::Value>,
     },
     #[serde(rename = "tool_execution_update")]
     ToolExecutionUpdate {
@@ -83,6 +84,8 @@ enum JsonEvent {
         result: Option<serde_json::Value>,
         #[serde(rename = "isError")]
         is_error: Option<bool>,
+        #[serde(rename = "durationMs")]
+        duration_ms: Option<u64>,
     },
     /// Catch-all for unknown events.
     #[serde(other)]
@@ -172,6 +175,36 @@ struct ToolCallInfo {
     name: Option<String>,
     #[serde(rename = "toolCallId")]
     tool_call_id: Option<String>,
+}
+
+/// Longest tool argument summary the progress line uses.
+const SUMMARY_LIMIT: usize = 100;
+
+/// The main argument of a tool call: the command of `bash`, the path of `read`.
+fn tool_summary(tool_name: &str, args: Option<&serde_json::Value>) -> Option<String> {
+    let args = args?;
+    let key = match tool_name {
+        "bash" => "command",
+        "read" | "write" | "edit" => "path",
+        "grep" | "glob" => "pattern",
+        _ => "",
+    };
+    if let Some(text) = args.get(key).and_then(serde_json::Value::as_str) {
+        return Some(one_line(text));
+    }
+    // Unknown tools still say something: their first string argument.
+    let first = args
+        .as_object()?
+        .values()
+        .find_map(serde_json::Value::as_str)?;
+    Some(one_line(first))
+}
+
+/// One line, single spaces, at most [`SUMMARY_LIMIT`] characters: a multi-line
+/// command keeps its beginning instead of its first line only.
+fn one_line(text: &str) -> String {
+    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.chars().take(SUMMARY_LIMIT).collect()
 }
 
 /// Extract the text of a pi tool result or partial result.
@@ -382,12 +415,15 @@ impl CliSession {
                                     tx.send(PiEvent::ToolStart {
                                         tool_name: name,
                                         tool_call_id: id,
+                                        summary: None,
                                     }).await.ok();
                                 }
                                 AssistantMessageEvent::ToolEnd { tool_call_id, .. } => {
                                     let id = tool_call_id.unwrap_or_else(|| "unknown".into());
                                     tx.send(PiEvent::ToolEnd {
                                         tool_call_id: id,
+                                        is_error: None,
+                                        duration_ms: None,
                                     }).await.ok();
                                 }
                                 _ => {
@@ -417,9 +453,11 @@ impl CliSession {
                                 }
                             }
                         }
-                        JsonEvent::ToolExecutionStart { tool_call_id, tool_name } => {
+                        JsonEvent::ToolExecutionStart { tool_call_id, tool_name, args } => {
+                            let name = tool_name.unwrap_or_else(|| "unknown".into());
                             tx.send(PiEvent::ToolStart {
-                                tool_name: tool_name.unwrap_or_else(|| "unknown".into()),
+                                summary: tool_summary(&name, args.as_ref()),
+                                tool_name: name,
                                 tool_call_id: tool_call_id.unwrap_or_else(|| "unknown".into()),
                             }).await.ok();
                         }
@@ -432,7 +470,7 @@ impl CliSession {
                                 }).await.ok();
                             }
                         }
-                        JsonEvent::ToolExecutionEnd { tool_call_id, result, is_error } => {
+                        JsonEvent::ToolExecutionEnd { tool_call_id, result, is_error, duration_ms } => {
                             let id = tool_call_id.unwrap_or_else(|| "unknown".into());
                             if let Some(text) = result.as_ref().and_then(tool_result_text) {
                                 tx.send(PiEvent::ToolOutput {
@@ -441,7 +479,11 @@ impl CliSession {
                                     is_error: is_error.unwrap_or(false),
                                 }).await.ok();
                             }
-                            tx.send(PiEvent::ToolEnd { tool_call_id: id }).await.ok();
+                            tx.send(PiEvent::ToolEnd {
+                                tool_call_id: id,
+                                is_error: Some(is_error.unwrap_or(false)),
+                                duration_ms,
+                            }).await.ok();
                         }
                         JsonEvent::Session { .. }
                         | JsonEvent::AgentStart
@@ -636,5 +678,47 @@ impl PiSession for CliSession {
     async fn dispose(&self) -> Result<()> {
         info!("disposing session: session_id={}", self.session_id);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn test_summary_names_the_command_or_path() {
+        assert_eq!(
+            tool_summary("bash", Some(&json!({"command": "cargo test"}))).as_deref(),
+            Some("cargo test")
+        );
+        assert_eq!(
+            tool_summary("read", Some(&json!({"path": "src/main.rs"}))).as_deref(),
+            Some("src/main.rs")
+        );
+    }
+
+    #[test]
+    fn test_summary_folds_a_multi_line_command_into_one_line() {
+        let args = json!({"command": "cd /tmp &&\n  ls -l\n  make"});
+        assert_eq!(tool_summary("bash", Some(&args)).as_deref(), Some("cd /tmp && ls -l make"));
+    }
+
+    #[test]
+    fn test_summary_is_cut_to_the_limit() {
+        let args = json!({"command": "x".repeat(400)});
+        let summary = tool_summary("bash", Some(&args)).expect("summary");
+        assert_eq!(summary.chars().count(), SUMMARY_LIMIT);
+    }
+
+    #[test]
+    fn test_summary_falls_back_to_the_first_string_argument() {
+        let args = json!({"url": "https://example.com", "depth": 2});
+        assert_eq!(
+            tool_summary("fetch", Some(&args)).as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(tool_summary("fetch", None), None);
+        assert_eq!(tool_summary("fetch", Some(&json!({"depth": 2}))), None);
     }
 }

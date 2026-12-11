@@ -60,12 +60,20 @@ pub enum PiEvent {
     ThinkingDelta { delta: String },
     /// Text content (streaming delta).
     TextDelta { delta: String },
-    /// A tool call started.
-    ToolStart { tool_name: String, tool_call_id: String },
+    /// A tool call started; `summary` is its main argument, when known.
+    ToolStart {
+        tool_name: String,
+        tool_call_id: String,
+        summary: Option<String>,
+    },
     /// Tool call output.
     ToolOutput { tool_call_id: String, output: String, is_error: bool },
-    /// A tool call ended.
-    ToolEnd { tool_call_id: String },
+    /// A tool call ended; `is_error` is `None` when the event carries no verdict.
+    ToolEnd {
+        tool_call_id: String,
+        is_error: Option<bool>,
+        duration_ms: Option<u64>,
+    },
     /// Usage statistics (emitted at end).
     Usage { tokens_in: u64, tokens_out: u64, cost: f64, model: String },
     /// Turn ended with the final accumulated text.

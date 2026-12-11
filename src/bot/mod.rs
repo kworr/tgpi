@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod handler;
 pub mod keyboard;
+pub mod progress;
 pub mod prompt_inbox;
 pub mod state;
 pub mod status;
