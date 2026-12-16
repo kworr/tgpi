@@ -1,26 +1,26 @@
 use std::path::{Path, PathBuf};
 
-/// systemd service name for TelePi.
-pub const SERVICE_NAME: &str = "telepi";
+/// systemd service name for tgpi.
+pub const SERVICE_NAME: &str = "tgpi";
 
-/// Build a systemd user unit file for TelePi.
+/// Build a systemd user unit file for tgpi.
 pub fn build_unit(
-    telepi_bin: &str,
+    tgpi_bin: &str,
     config_path: &str,
     log_dir: &Path,
 ) -> String {
-    let out_log = log_dir.join("telepi.out.log").display().to_string();
-    let err_log = log_dir.join("telepi.err.log").display().to_string();
+    let out_log = log_dir.join("tgpi.out.log").display().to_string();
+    let err_log = log_dir.join("tgpi.err.log").display().to_string();
 
     format!(
         r#"[Unit]
-Description=TelePi — Telegram bridge for the Pi coding agent
+Description=tgpi — Telegram bridge for the Pi coding agent
 After=network.target
 
 [Service]
 Type=simple
 ExecStart={bin} start
-Environment=TELEPI_CONFIG={config}
+Environment=TGPI_CONFIG={config}
 Restart=on-failure
 RestartSec=5
 StandardOutput=append:{out_log}
@@ -29,7 +29,7 @@ StandardError=append:{err_log}
 [Install]
 WantedBy=default.target
 "#,
-        bin = telepi_bin,
+        bin = tgpi_bin,
         config = config_path,
         out_log = out_log,
         err_log = err_log,
@@ -42,8 +42,8 @@ pub fn installed_unit_path() -> PathBuf {
 }
 
 /// Install the systemd user service: write unit file, enable and start it.
-pub fn install(telepi_bin: &str, config_path: &str, log_dir: &Path) -> Result<(), String> {
-    let unit_content = build_unit(telepi_bin, config_path, log_dir);
+pub fn install(tgpi_bin: &str, config_path: &str, log_dir: &Path) -> Result<(), String> {
+    let unit_content = build_unit(tgpi_bin, config_path, log_dir);
     let unit_path = installed_unit_path();
 
     if let Some(parent) = unit_path.parent() {
@@ -129,7 +129,7 @@ pub fn stop() -> Result<(), String> {
 pub fn start() -> Result<(), String> {
     let unit_path = installed_unit_path();
     if !unit_path.exists() {
-        return Err("service not installed — run `telepi gateway start` first".into());
+        return Err("service not installed — run `tgpi gateway start` first".into());
     }
 
     let status = std::process::Command::new("systemctl")

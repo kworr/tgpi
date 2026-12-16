@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::error::{Result, TelePiError};
+use crate::error::{Result, TgpiError};
 
 /// A single entry from a session JSONL file.
 #[derive(Debug, Clone, Deserialize)]
@@ -76,7 +76,7 @@ impl TreeNode {
                 }
             }
             "custom_message" => match self.entry.custom_type.as_deref() {
-                Some("telepi_abort") => "⛔ Turn aborted by the user".to_string(),
+                Some("tgpi_abort") => "⛔ Turn aborted by the user".to_string(),
                 _ => match self.entry.content.as_ref().map(value_preview) {
                     Some(preview) if !preview.is_empty() => format!("💬 {preview}"),
                     _ => "💬 Message".to_string(),
@@ -168,7 +168,7 @@ fn truncate(s: &str, max_len: usize) -> String {
 /// Parse a session JSONL file into a list of entries.
 pub fn parse_session_jsonl(path: &Path) -> Result<Vec<SessionEntry>> {
     let content = std::fs::read_to_string(path)
-        .map_err(|e| TelePiError::PiSession(format!("failed to read session file: {e}")))?;
+        .map_err(|e| TgpiError::PiSession(format!("failed to read session file: {e}")))?;
 
     let mut entries = Vec::new();
     for line in content.lines() {

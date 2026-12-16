@@ -11,8 +11,8 @@ use smol::lock::Mutex;
 use smol::stream::StreamExt;
 use log::{error, info, warn};
 
-use crate::config::TelePiConfig;
-use crate::error::{Result, TelePiError};
+use crate::config::TgpiConfig;
+use crate::error::{Result, TgpiError};
 use crate::pi::session::*;
 
 /// Pi session backed by the `pi` CLI subprocess.
@@ -21,7 +21,7 @@ use crate::pi::session::*;
 /// Each line from stdout is a JSON event that gets parsed into `PiEvent`s.
 #[allow(dead_code)]
 pub struct CliSession {
-    config: Arc<TelePiConfig>,
+    config: Arc<TgpiConfig>,
     ctx: SessionContext,
     session_path: PathBuf,
     workspace: PathBuf,
@@ -272,7 +272,7 @@ fn parse_model_list(output: &str) -> Vec<ModelInfo> {
 impl CliSession {
     /// Create a new CLI-backed Pi session.
     pub async fn create(
-        config: Arc<TelePiConfig>,
+        config: Arc<TgpiConfig>,
         ctx: SessionContext,
         bootstrap_session_path: Option<PathBuf>,
     ) -> Result<Self> {
@@ -290,7 +290,7 @@ impl CliSession {
                 // not the directory that holds it.
                 let session_dir = dirs::data_dir()
                     .unwrap_or_else(|| PathBuf::from("/tmp"))
-                    .join("telepi")
+                    .join("tgpi")
                     .join("sessions")
                     .join(&session_id);
                 smol::fs::create_dir_all(&session_dir).await?;
@@ -320,11 +320,11 @@ impl CliSession {
             .arg("--list-models")
             .output()
             .await
-            .map_err(|e| TelePiError::PiProcess(format!("failed to run pi --list-models: {e}")))?;
+            .map_err(|e| TgpiError::PiProcess(format!("failed to run pi --list-models: {e}")))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(TelePiError::PiProcess(format!("pi --list-models failed: {stderr}")));
+            return Err(TgpiError::PiProcess(format!("pi --list-models failed: {stderr}")));
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
@@ -338,7 +338,7 @@ impl CliSession {
         tx: &mpsc::Sender<PiEvent>,
     ) -> Result<PromptResponse> {
         let pi_bin = which::which("pi")
-            .map_err(|_| TelePiError::PiProcess("`pi` CLI not found on PATH".into()))?;
+            .map_err(|_| TgpiError::PiProcess("`pi` CLI not found on PATH".into()))?;
 
         info!("spawning pi CLI in streaming mode: session_id={} args={:?}", self.session_id, args);
 
@@ -355,7 +355,7 @@ impl CliSession {
         }
 
         let child = cmd.spawn()
-            .map_err(|e| TelePiError::PiProcess(format!("failed to spawn pi: {e}")))?;
+            .map_err(|e| TgpiError::PiProcess(format!("failed to spawn pi: {e}")))?;
 
         // Store the child PID for abort support
         let _child_id = child.id();
@@ -374,7 +374,7 @@ impl CliSession {
             running.as_mut().and_then(|c| c.stderr.take())
         };
 
-        let stdout = stdout.ok_or_else(|| TelePiError::PiProcess("no stdout from pi".into()))?;
+        let stdout = stdout.ok_or_else(|| TgpiError::PiProcess("no stdout from pi".into()))?;
 
         // One turn may take long when it builds or tests; the limit is configurable.
         let timeout_secs = self.config.pi_timeout_secs;
@@ -394,7 +394,7 @@ impl CliSession {
 
         while let Some(line) = lines.next().await {
             let line = line.map_err(|e| {
-                TelePiError::PiProcess(format!("failed to read pi output: {e}"))
+                TgpiError::PiProcess(format!("failed to read pi output: {e}"))
             })?;
             // Skip empty lines
             if line.trim().is_empty() {
@@ -533,10 +533,10 @@ impl CliSession {
             let mut running = self.running_child.lock().await;
             if let Some(ref mut child) = *running {
                 child.status().await.map_err(|e| {
-                    TelePiError::PiProcess(format!("pi process error: {e}"))
+                    TgpiError::PiProcess(format!("pi process error: {e}"))
                 })?
             } else {
-                return Err(TelePiError::PiProcess("child process disappeared".into()));
+                return Err(TgpiError::PiProcess("child process disappeared".into()));
             }
         };
 
@@ -549,7 +549,7 @@ impl CliSession {
         // If the process failed and we have no output, report error
         if !exit_status.success() && accumulated_text.is_empty() {
             error!("pi process exited with error");
-            return Err(TelePiError::PiProcess(
+            return Err(TgpiError::PiProcess(
                 "pi process failed — check pi CLI output".into()
             ));
         }
@@ -596,7 +596,7 @@ impl CliSession {
                     child.kill().ok();
                 }
                 *running = None;
-                Err(TelePiError::PiProcess(format!(
+                Err(TgpiError::PiProcess(format!(
                     "pi process timed out after {timeout_secs}s"
                 )))
             }
@@ -701,7 +701,7 @@ impl PiSession for CliSession {
         match waited {
             Some(status) => {
                 let status = status.map_err(|e| {
-                    TelePiError::PiProcess(format!("pi process error: {e}"))
+                    TgpiError::PiProcess(format!("pi process error: {e}"))
                 })?;
                 info!("pi process exited after abort: status={status}");
                 Ok(())

@@ -1,4 +1,4 @@
-# TelePi
+# tgpi
 
 > Telegram bridge for the Pi coding agent — Rust implementation
 
@@ -16,7 +16,7 @@
 
 ## Overview
 
-TelePi is a Rust binary that bridges Telegram messages to the Pi coding agent CLI. Users send messages to a Telegram bot, which spawns `pi --mode json` subprocesses and returns formatted responses. Supports per-chat sessions, service installation (launchd/systemd), voice transcription backends, and a filesystem-based prompt inbox for external tool integration.
+tgpi is a Rust binary that bridges Telegram messages to the Pi coding agent CLI. Users send messages to a Telegram bot, which spawns `pi --mode json` subprocesses and returns formatted responses. Supports per-chat sessions, service installation (launchd/systemd), voice transcription backends, and a filesystem-based prompt inbox for external tool integration.
 
 ## Architecture Overview
 
@@ -72,14 +72,14 @@ cargo run -- gateway start|stop|restart
 cargo test
 
 # Environment
-cp telepi.toml ~/.pi/telepi/config.toml  # TOML config (primary)
+cp tgpi.toml ~/.pi/tgpi/config.toml  # TOML config (primary)
 cp .env.example .env                     # Or use .env as fallback
 ```
 
 ## Conventions
 
-- **Config resolution**: `TELEPI_CONFIG` env → `./telepi.toml` → `~/.pi/telepi/config.toml`; env vars override individual TOML fields
-- **Error handling**: `thiserror` enum (`TelePiError`) with `to_friendly_error()`; `From<tgbot::api::ExecuteError>` for API errors; only `main()` uses `stacked_errors`
+- **Config resolution**: `TGPI_CONFIG` env → `./tgpi.toml` → `~/.pi/tgpi/config.toml`; env vars override individual TOML fields
+- **Error handling**: `thiserror` enum (`TgpiError`) with `to_friendly_error()`; `From<tgbot::api::ExecuteError>` for API errors; only `main()` uses `stacked_errors`
 - **Session management**: per-chat isolation via `SessionRegistry` (HashMap + `Arc<RwLock>`)
 - **Busy guard**: prevents concurrent prompts per chat with `BotChatState` (`Arc<Mutex>`)
 - **Streaming**: `PiEvent` enum + mpsc channel; `bot/progress.rs` sends the answer, each reasoning block and every tool call as separate messages
@@ -93,10 +93,10 @@ cp .env.example .env                     # Or use .env as fallback
 
 | Command | Description |
 |---------|-------------|
-| `telepi start` | Start the Telegram bot (default) |
-| `telepi setup` | Print the `telepi.toml` template (interactive setup is not implemented) |
-| `telepi status` | Show version, config, service status |
-| `telepi gateway start/stop/restart` | Install and control the background service |
+| `tgpi start` | Start the Telegram bot (default) |
+| `tgpi setup` | Print the `tgpi.toml` template (interactive setup is not implemented) |
+| `tgpi status` | Show version, config, service status |
+| `tgpi gateway start/stop/restart` | Install and control the background service |
 
 ### Telegram Bot Commands
 
@@ -116,14 +116,14 @@ cp .env.example .env                     # Or use .env as fallback
 
 - **Dead code**: `commands/tree.rs` defines `cmd_branch` and `cmd_label` stubs not wired into the `Command` enum
 - **Bootstrap path**: `PI_SESSION_PATH` is consumed by first session creation, then ignored
-- **Unimplemented features**: voice Parakeet/Sherpa-ONNX backends are stubs, `stats()` returns zeros, `set_model()` is a no-op, `telepi setup` only prints a template
+- **Unimplemented features**: voice Parakeet/Sherpa-ONNX backends are stubs, `stats()` returns zeros, `set_model()` is a no-op, `tgpi setup` only prints a template
 - **Gateway status**: service running check is still a stub (`running: false`)
 - **Tests**: 96 `#[test]` functions across 16 files (config, status, store, title, version, transport, keyboard, progress, model, tree, session file, note, format); no integration tests
-- **Version stamping**: `build.rs` sets `TELEPI_VERSION` = `<cargo version>+<short sha>[-dirty]`; `src/version.rs` re-exports it. The startup log line carries `commit=` and `dirty=`. Without `.git` the version falls back to the plain package version. A debug build reports `-dirty` until the tree is committed; `-dirty` also flips on untracked files.
+- **Version stamping**: `build.rs` sets `TGPI_VERSION` = `<cargo version>+<short sha>[-dirty]`; `src/version.rs` re-exports it. The startup log line carries `commit=` and `dirty=`. Without `.git` the version falls back to the plain package version. A debug build reports `-dirty` until the tree is committed; `-dirty` also flips on untracked files.
 - **Retries**: startup (webhook clear + command menu) retries forever with exponential backoff (4s, capped at 4^6); if `LongPoll::run` returns, the bot restarts polling up to 5× with a 3s delay — this covers a competing instance's 409 Conflict
 - **Status message**: one pinned message per chat key, created on the first turn and edited after that; `/new` forgets it and posts a fresh one for the new session, leaving the old message in the chat. The text carries pi's footer numbers on the first line (always printed, so a new session shows `↑0 ↓0 $0.000 ?/?`), the model and the 📊 session tag at the end of the second line, and every number in monospace. Pinning needs `can_pin_messages` in supergroups; a failed pin only logs, the message is still edited. There is no `/status` command; the message maintains itself.
 - **smol → tokio bridge**: tgbot/reqwest need a Tokio reactor. Wrapping `bot::run` in `block_on(Compat::new(..))` is not enough — every `smol::spawn`ed future that touches them must also be wrapped: `smol::spawn(Compat::new(async move { .. }))`. Otherwise a smol worker thread panics with `there is no reactor running` in hyper-util's DNS resolver. Same pattern as rsstg and diggabot.
-- **No Docker**: the Dockerfile and docker-compose.yml were removed; deploy with `cargo build --release` plus `telepi gateway start`.
+- **No Docker**: the Dockerfile and docker-compose.yml were removed; deploy with `cargo build --release` plus `tgpi gateway start`.
 
 ---
 

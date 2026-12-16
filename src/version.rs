@@ -3,13 +3,13 @@
 //! this binary was compiled from.
 
 /// Full version string, e.g. `0.2.1+cf6a3cd` or `0.2.1+cf6a3cd-dirty`.
-pub const VERSION: &str = env!("TELEPI_VERSION");
+pub const VERSION: &str = env!("TGPI_VERSION");
 
 /// Short git commit, or `unknown` when built without git metadata.
-pub const COMMIT: &str = env!("TELEPI_COMMIT");
+pub const COMMIT: &str = env!("TGPI_COMMIT");
 
 /// True when the working tree had uncommitted changes at build time.
-pub const DIRTY: bool = env!("TELEPI_DIRTY").as_bytes()[0] == b'1';
+pub const DIRTY: bool = env!("TGPI_DIRTY").as_bytes()[0] == b'1';
 
 #[cfg(test)]
 mod tests {

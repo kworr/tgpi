@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::error::{Result, TelePiError};
+use crate::error::{Result, TgpiError};
 
 /// Result of a voice transcription.
 #[derive(Debug, Clone)]
@@ -60,7 +60,7 @@ pub fn available_backends() -> Vec<VoiceBackend> {
 pub async fn transcribe(file_path: &Path) -> Result<TranscriptionResult> {
     let backends = available_backends();
     let backend = backends.first().copied().ok_or_else(|| {
-        TelePiError::Voice("no voice transcription backend available".into())
+        TgpiError::Voice("no voice transcription backend available".into())
     })?;
 
     match backend {
@@ -73,19 +73,19 @@ pub async fn transcribe(file_path: &Path) -> Result<TranscriptionResult> {
 /// Transcribe using Parakeet CoreML.
 async fn transcribe_parakeet(_file_path: &Path) -> Result<TranscriptionResult> {
     // TODO: Implement Parakeet CoreML transcription
-    Err(TelePiError::Voice("Parakeet transcription not yet implemented".into()))
+    Err(TgpiError::Voice("Parakeet transcription not yet implemented".into()))
 }
 
 /// Transcribe using Sherpa-ONNX.
 async fn transcribe_sherpa(_file_path: &Path) -> Result<TranscriptionResult> {
     // TODO: Implement Sherpa-ONNX transcription
-    Err(TelePiError::Voice("Sherpa-ONNX transcription not yet implemented".into()))
+    Err(TgpiError::Voice("Sherpa-ONNX transcription not yet implemented".into()))
 }
 
 /// Transcribe using OpenAI Whisper API.
 async fn transcribe_openai(file_path: &Path) -> Result<TranscriptionResult> {
     let api_key = std::env::var("OPENAI_API_KEY")
-        .map_err(|_| TelePiError::Voice("OPENAI_API_KEY not set".into()))?;
+        .map_err(|_| TgpiError::Voice("OPENAI_API_KEY not set".into()))?;
 
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
@@ -102,7 +102,7 @@ async fn transcribe_openai(file_path: &Path) -> Result<TranscriptionResult> {
     let file_part = reqwest::multipart::Part::bytes(file_bytes)
         .file_name(file_name.to_string())
         .mime_str("audio/ogg")
-        .map_err(|e| TelePiError::Voice(format!("invalid mime type: {e}")))?;
+        .map_err(|e| TgpiError::Voice(format!("invalid mime type: {e}")))?;
 
     let form = reqwest::multipart::Form::new()
         .part("file", file_part)
@@ -119,7 +119,7 @@ async fn transcribe_openai(file_path: &Path) -> Result<TranscriptionResult> {
     if !response.status().is_success() {
         let status = response.status();
         let body = response.text().await.unwrap_or_default();
-        return Err(TelePiError::Voice(format!(
+        return Err(TgpiError::Voice(format!(
             "OpenAI Whisper API error {status}: {body}"
         )));
     }

@@ -1,6 +1,6 @@
-# TelePi
+# tgpi
 
-[![Crates.io](https://img.shields.io/crates/v/telepi?style=flat-square&logo=rust)](https://crates.io/crates/telepi)
+[![Crates.io](https://img.shields.io/crates/v/tgpi?style=flat-square&logo=rust)](https://crates.io/crates/tgpi)
 [![Rust](https://img.shields.io/badge/rust-1.85+-ed8225?style=flat-square&logo=rust&logoColor=white)](https://rust-lang.org)
 [![License](https://img.shields.io/badge/license-MIT-22C55E?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%20·%20Linux-8B5CF6?style=flat-square)]()
@@ -13,11 +13,11 @@
 
 ```bash
 # Install from crates.io
-cargo install telepi
+cargo install tgpi
 
 # Create config
-mkdir -p ~/.pi/telepi
-cat > ~/.pi/telepi/config.toml << 'EOF'
+mkdir -p ~/.pi/tgpi
+cat > ~/.pi/tgpi/config.toml << 'EOF'
 [telegram]
 bot_token = "your-bot-token"
 allowed_user_ids = [your-user-id]
@@ -27,15 +27,15 @@ tool_verbosity = "summary"
 EOF
 
 # Run
-telepi start
+tgpi start
 ```
 
 Or run as a background service:
 
 ```bash
-telepi gateway start    # Install and start
-telepi gateway stop     # Stop
-telepi gateway restart  # Restart
+tgpi gateway start    # Install and start
+tgpi gateway stop     # Stop
+tgpi gateway restart  # Restart
 ```
 
 ## Commands
@@ -44,12 +44,12 @@ telepi gateway restart  # Restart
 
 | Command | Description |
 |---------|-------------|
-| `telepi start` | Start the Telegram bot (default) |
-| `telepi gateway start` | Install and start as background service |
-| `telepi gateway stop` | Stop the background service |
-| `telepi gateway restart` | Restart the background service |
-| `telepi status` | Show version, config, service status |
-| `telepi setup` | Show config template |
+| `tgpi start` | Start the Telegram bot (default) |
+| `tgpi gateway start` | Install and start as background service |
+| `tgpi gateway stop` | Stop the background service |
+| `tgpi gateway restart` | Restart the background service |
+| `tgpi status` | Show version, config, service status |
+| `tgpi setup` | Show config template |
 
 ### Telegram Bot
 
@@ -67,11 +67,11 @@ telepi gateway restart  # Restart
 
 ## Configuration
 
-TelePi loads config from (in order of priority):
+tgpi loads config from (in order of priority):
 
-1. `TELEPI_CONFIG` environment variable
-2. `./telepi.toml` (current directory)
-3. `~/.pi/telepi/config.toml`
+1. `TGPI_CONFIG` environment variable
+2. `./tgpi.toml` (current directory)
+3. `~/.pi/tgpi/config.toml`
 
 Environment variables override individual TOML fields.
 
@@ -119,7 +119,7 @@ top of the topic. Later turns edit that one message instead of pinning more. Its
 read from the pi session file: the model the session runs, token totals, cache hit rate,
 session cost and context use. The model and the 📊 session tag are printed at the end of
 a second line, and every number is monospaced. The context percentage is marked `~` because pi estimates the
-projected context more precisely than telepi's latest-response approximation.
+projected context more precisely than tgpi's latest-response approximation.
 
 `/new` starts a fresh status message: the old one stays in the chat, the new one is posted
 and pinned for the new session, so `/new` answers with the fresh status line instead of a
@@ -128,7 +128,7 @@ separate confirmation. A session that has not answered yet still renders its cou
 `settings.json` is shown.
 
 Chat bindings and status message ids live in `state.toml` (in the platform data
-directory, e.g. `~/.local/share/telepi/state.toml`).
+directory, e.g. `~/.local/share/tgpi/state.toml`).
 
 ## Architecture
 
@@ -161,7 +161,7 @@ Three-layer design: **CLI entry** → **Bot layer** (Telegram handling) → **Se
 ## Building
 
 - **Rust** ≥ 1.85 (edition 2024)
-- **No C library required** — TelePi is pure Rust
+- **No C library required** — tgpi is pure Rust
 
 ```bash
 # Debug build

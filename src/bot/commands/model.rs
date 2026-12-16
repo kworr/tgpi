@@ -358,7 +358,7 @@ async fn answer(
     bot: &Client,
     query: &CallbackQuery,
     text: &str,
-) -> Result<(), crate::error::TelePiError> {
+) -> Result<(), crate::error::TgpiError> {
     bot.execute(AnswerCallbackQuery::new(query.id.clone()).with_text(text))
         .await
         .map(|_: bool| ())

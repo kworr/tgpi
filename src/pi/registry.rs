@@ -2,7 +2,7 @@ use smol::lock::RwLock;
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::config::TelePiConfig;
+use crate::config::TgpiConfig;
 use crate::error::Result;
 use crate::pi::cli_session::CliSession;
 use crate::pi::session::{PiSession, SessionContext, SessionInfo};
@@ -15,7 +15,7 @@ use crate::store::ChatStore;
 #[derive(Clone)]
 pub struct SessionRegistry {
     inner: Arc<RwLock<SessionRegistryInner>>,
-    config: Arc<TelePiConfig>,
+    config: Arc<TgpiConfig>,
     /// Durable chat state: a restarted bot resumes the session each chat had.
     store: Arc<ChatStore>,
 }
@@ -32,7 +32,7 @@ struct SessionRegistryInner {
 }
 
 impl SessionRegistry {
-    pub fn new(config: Arc<TelePiConfig>, store: Arc<ChatStore>) -> Self {
+    pub fn new(config: Arc<TgpiConfig>, store: Arc<ChatStore>) -> Self {
         let bootstrap = config.pi_session_path.clone();
         Self {
             inner: Arc::new(RwLock::new(SessionRegistryInner {

@@ -17,7 +17,7 @@ use log::{info, warn};
 use tgbot::handler::{LongPoll, UpdateHandler};
 use tgbot::types::{CallbackQuery, DeleteWebhook, GetBot, Message, Update, UpdateType};
 
-use crate::config::TelePiConfig;
+use crate::config::TgpiConfig;
 use crate::pi::registry::SessionRegistry;
 use crate::store::ChatStore;
 
@@ -98,7 +98,7 @@ impl BotHandler {
 }
 
 /// Build and run the Telegram bot.
-pub async fn run(config: TelePiConfig) -> crate::error::Result<()> {
+pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
     // Build shared HTTP client with timeouts and proxy
     let mut http_builder = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
@@ -118,7 +118,7 @@ pub async fn run(config: TelePiConfig) -> crate::error::Result<()> {
         .unwrap_or_else(|_| reqwest::Client::new());
 
     let tg = tgbot::api::Client::new(config.telegram_bot_token.clone())
-        .map_err(|e| crate::error::TelePiError::Telegram(format!("bad bot token: {e}")))?;
+        .map_err(|e| crate::error::TgpiError::Telegram(format!("bad bot token: {e}")))?;
     let config = Arc::new(config);
 
     // Startup: retry until Telegram is reachable (network/proxy may be temporarily down)
@@ -142,7 +142,7 @@ pub async fn run(config: TelePiConfig) -> crate::error::Result<()> {
                         None
                     }
                 };
-                Ok::<_, crate::error::TelePiError>(username)
+                Ok::<_, crate::error::TgpiError>(username)
             }
             .await;
 

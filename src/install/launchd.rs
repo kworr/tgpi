@@ -1,16 +1,16 @@
 use std::path::{Path, PathBuf};
 
-/// launchd label for TelePi.
-pub const LABEL: &str = "com.telepi";
+/// launchd label for tgpi.
+pub const LABEL: &str = "com.tgpi";
 
-/// Build a launchd plist for TelePi.
+/// Build a launchd plist for tgpi.
 pub fn build_plist(
-    telepi_bin: &str,
+    tgpi_bin: &str,
     config_path: &str,
     log_dir: &Path,
 ) -> String {
-    let out_log = log_dir.join("telepi.out.log").display().to_string();
-    let err_log = log_dir.join("telepi.err.log").display().to_string();
+    let out_log = log_dir.join("tgpi.out.log").display().to_string();
+    let err_log = log_dir.join("tgpi.err.log").display().to_string();
 
     format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
@@ -26,7 +26,7 @@ pub fn build_plist(
     </array>
     <key>EnvironmentVariables</key>
     <dict>
-        <key>TELEPI_CONFIG</key>
+        <key>TGPI_CONFIG</key>
         <string>{config}</string>
         <key>PATH</key>
         <string>{path}</string>
@@ -46,7 +46,7 @@ pub fn build_plist(
 </plist>
 "#,
         label = LABEL,
-        bin = telepi_bin,
+        bin = tgpi_bin,
         config = config_path,
         path = std::env::var("PATH").unwrap_or_default(),
         out_log = out_log,
@@ -64,8 +64,8 @@ pub fn installed_plist_path() -> PathBuf {
 }
 
 /// Install the launchd agent: write plist and load it.
-pub fn install(telepi_bin: &str, config_path: &str, log_dir: &Path) -> Result<(), String> {
-    let plist_content = build_plist(telepi_bin, config_path, log_dir);
+pub fn install(tgpi_bin: &str, config_path: &str, log_dir: &Path) -> Result<(), String> {
+    let plist_content = build_plist(tgpi_bin, config_path, log_dir);
     let plist_path = installed_plist_path();
 
     // Ensure parent directory exists
@@ -146,7 +146,7 @@ pub fn stop() -> Result<(), String> {
 pub fn start() -> Result<(), String> {
     let plist_path = installed_plist_path();
     if !plist_path.exists() {
-        return Err("service not installed — run `telepi gateway start` first".into());
+        return Err("service not installed — run `tgpi gateway start` first".into());
     }
 
     let status = std::process::Command::new("launchctl")

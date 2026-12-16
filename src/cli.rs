@@ -1,8 +1,8 @@
 use clap::{Parser, Subcommand};
 
-/// TelePi — Telegram bridge for the Pi coding agent.
+/// tgpi — Telegram bridge for the Pi coding agent.
 #[derive(Parser, Debug)]
-#[command(name = "telepi", version = crate::version::VERSION, about, long_about = None)]
+#[command(name = "tgpi", version = crate::version::VERSION, about, long_about = None)]
 pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Commands>,

@@ -8,11 +8,11 @@ use std::time::Duration;
 
 use crate::bot::handler::HandlerState;
 use crate::bot::state;
-use crate::config::TelePiConfig;
+use crate::config::TgpiConfig;
 
 /// Start polling the prompt inbox directory for .txt files.
 pub fn start_prompt_inbox_polling(
-    config: Arc<TelePiConfig>,
+    config: Arc<TgpiConfig>,
     state: HandlerState,
 ) -> Option<smol::Task<()>> {
     let inbox_dir = config.prompt_inbox_dir.clone()?;

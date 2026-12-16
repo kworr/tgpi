@@ -1,12 +1,12 @@
 [package]
-name = "telepi"
+name = "tgpi"
 version = "0.2.1"
 edition = "2024"
 description = "Telegram bridge for the Pi coding agent — Rust implementation"
 license = "MIT"
 
 [[bin]]
-name = "telepi"
+name = "tgpi"
 path = "src/main.rs"
 
 [dependencies]

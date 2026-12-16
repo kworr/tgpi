@@ -1,12 +1,12 @@
 //! Persistent per-chat state in `state.toml`.
 //!
-//! Telepi keeps its chat bindings on disk so that a restart does not orphan the
+//! tgpi keeps its chat bindings on disk so that a restart does not orphan the
 //! session it was working in, nor lose the status message it pins.
 //!
 //! ```toml
 //! [[chat]]
 //! key = "101::5"
-//! session_path = "/home/rock/.local/share/telepi/sessions/…/session.jsonl"
+//! session_path = "/home/rock/.local/share/tgpi/sessions/…/session.jsonl"
 //! status_message_id = 42
 //! topic_name = "Fix the status line"
 //! ```
@@ -45,11 +45,11 @@ pub struct ChatStore {
 }
 
 impl ChatStore {
-    /// Default location: `<data dir>/telepi/state.toml`.
+    /// Default location: `<data dir>/tgpi/state.toml`.
     pub fn default_path() -> PathBuf {
         dirs::data_dir()
             .unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join("telepi")
+            .join("tgpi")
             .join("state.toml")
     }
 

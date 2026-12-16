@@ -1,6 +1,6 @@
 //! Helpers for the pi session JSONL file.
 //!
-//! telepi appends entries to a session that pi does not write itself: the topic
+//! tgpi appends entries to a session that pi does not write itself: the topic
 //! name after the first prompt, and the abort note the next turn reads.
 
 use std::time::{SystemTime, UNIX_EPOCH};

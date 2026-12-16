@@ -14,7 +14,7 @@ use crate::bot::state::{self, BotChatState, ChatKey};
 use crate::bot::status;
 use crate::bot::tg;
 use crate::bot::transport;
-use crate::config::TelePiConfig;
+use crate::config::TgpiConfig;
 use crate::error::to_friendly_error;
 use crate::format::escape_html;
 use crate::pi::registry::SessionRegistry;
@@ -24,7 +24,7 @@ use crate::store::ChatStore;
 /// Shared state passed to all handlers.
 #[derive(Clone)]
 pub struct HandlerState {
-    pub config: Arc<TelePiConfig>,
+    pub config: Arc<TgpiConfig>,
     pub sessions: SessionRegistry,
     pub chat_state: BotChatState,
     /// Shared HTTP client with timeouts and proxy configured.
@@ -230,7 +230,7 @@ pub async fn voice_handler(
     };
 
     // Download from Telegram
-    let temp_dir = std::env::temp_dir().join("telepi");
+    let temp_dir = std::env::temp_dir().join("tgpi");
     smol::fs::create_dir_all(&temp_dir).await.ok();
     let ogg_path = temp_dir.join(format!("voice_{}.ogg", msg.id));
     let tg_file = bot.execute(GetFile::new(file_id.as_str())).await?;
@@ -396,7 +396,7 @@ pub async fn photo_handler(
     .await?;
 
     // Download from Telegram
-    let temp_dir = std::env::temp_dir().join("telepi");
+    let temp_dir = std::env::temp_dir().join("tgpi");
     smol::fs::create_dir_all(&temp_dir).await.ok();
     let img_path = temp_dir.join(format!("photo_{}.jpg", msg.id));
     let tg_file = bot.execute(GetFile::new(file_id.as_str())).await?;

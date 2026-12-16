@@ -52,7 +52,7 @@ pub fn session_tag(session_path: &Path) -> String {
         .map(|stem| stem.to_string_lossy().to_string())
         .unwrap_or_default();
     let id = if stem == "session" {
-        // Telepi's own layout: `<session id>/session.jsonl`.
+        // tgpi's own layout: `<session id>/session.jsonl`.
         session_path
             .parent()
             .and_then(|dir| dir.file_name())
@@ -319,7 +319,7 @@ mod tests {
             ..status::StatusSnapshot::default()
         };
         let path =
-            Path::new("/data/telepi/sessions/01a260cc-fc4a-7408-8e6c-bd8d187fb875/session.jsonl");
+            Path::new("/data/tgpi/sessions/01a260cc-fc4a-7408-8e6c-bd8d187fb875/session.jsonl");
         assert_eq!(
             status_text(&snapshot, path),
             "↑<code>34k</code> ↓<code>20k</code> $<code>0.042</code> ~<code>5.1%/1.0M</code> (auto)\n\
@@ -330,7 +330,7 @@ mod tests {
     #[test]
     fn test_status_text_without_model_keeps_the_tag_then_line() {
         let snapshot = status::StatusSnapshot::default();
-        let path = Path::new("/data/telepi/sessions/01a260cc/session.jsonl");
+        let path = Path::new("/data/tgpi/sessions/01a260cc/session.jsonl");
         assert_eq!(
             status_text(&snapshot, path),
             "↑<code>0</code> ↓<code>0</code> $<code>0.000</code> ?/?\n📊 <code>01a260cc</code>"
@@ -341,7 +341,7 @@ mod tests {
     fn test_session_tag_is_stable_for_both_layouts() {
         assert_eq!(
             session_tag(Path::new(
-                "/data/telepi/sessions/01a260cc-fc4a/session.jsonl"
+                "/data/tgpi/sessions/01a260cc-fc4a/session.jsonl"
             )),
             "01a260cc"
         );

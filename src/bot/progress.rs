@@ -219,14 +219,14 @@ mod tests {
     #[test]
     fn test_running_call_shows_the_full_command() {
         let message = tool_message(
-            &call("bash", Some("grep -in telepi /var/log/messages")),
-            Some("grep -in telepi /var/log/messages"),
+            &call("bash", Some("grep -in tgpi /var/log/messages")),
+            Some("grep -in tgpi /var/log/messages"),
             &[],
             ToolVerbosity::Summary,
         );
         assert_eq!(
             message,
-            "🔧 <b>bash</b>\n<pre>grep -in telepi /var/log/messages</pre>"
+            "🔧 <b>bash</b>\n<pre>grep -in tgpi /var/log/messages</pre>"
         );
     }
 

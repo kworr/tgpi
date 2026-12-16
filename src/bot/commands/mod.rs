@@ -10,7 +10,7 @@ use crate::bot::handler::HandlerState;
 use crate::bot::tg;
 use crate::bot::transport;
 
-/// All TelePi bot commands.
+/// All tgpi bot commands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
     /// Welcome & session info
@@ -75,7 +75,7 @@ pub async fn register_menu(bot: &Client) -> crate::error::Result<()> {
         .iter()
         .map(|(_, name, description)| BotCommand::new(*name, *description))
         .collect::<Result<_, _>>()
-        .map_err(|e| crate::error::TelePiError::Telegram(format!("bad bot command: {e}")))?;
+        .map_err(|e| crate::error::TgpiError::Telegram(format!("bad bot command: {e}")))?;
     bot.execute(SetBotCommands::new(commands)).await?;
     Ok(())
 }
@@ -125,7 +125,7 @@ async fn send_welcome(
     state: &HandlerState,
 ) -> crate::error::Result<()> {
     let mut text = String::from(
-        "👋 <b>Welcome to TelePi</b>\n\n\
+        "👋 <b>Welcome to tgpi</b>\n\n\
          Telegram bridge for the Pi coding agent.\n\n",
     );
 

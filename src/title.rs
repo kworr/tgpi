@@ -1,7 +1,7 @@
 //! Auto-naming a session after its first prompt.
 //!
 //! pi names a new session after its first prompt only in ACP mode; in `--mode json`, which
-//! telepi drives, nothing does, so a fresh chat keeps an untitled forum topic. This module
+//! tgpi drives, nothing does, so a fresh chat keeps an untitled forum topic. This module
 //! appends the same `session_info` entry pi writes for `/name`, holding the first user
 //! prompt cut to a readable length.
 //!

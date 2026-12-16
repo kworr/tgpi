@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-use crate::error::{Result, TelePiError};
+use crate::error::{Result, TgpiError};
 use crate::paths;
 
 // ─── Tool Verbosity ──────────────────────────────────────────────────────────
@@ -109,9 +109,9 @@ pub enum ConfigSource {
     Missing,
 }
 
-/// Fully resolved TelePi configuration.
+/// Fully resolved tgpi configuration.
 #[derive(Debug, Clone)]
-pub struct TelePiConfig {
+pub struct TgpiConfig {
     pub telegram_bot_token: String,
     pub telegram_allowed_user_ids: Vec<u64>,
     pub workspace: PathBuf,
@@ -125,7 +125,7 @@ pub struct TelePiConfig {
     pub sherpa_onnx_num_threads: u32,
     pub pi_session_path: Option<PathBuf>,
     pub pi_model: Option<String>,
-    /// How long one pi turn may run before telepi kills it.
+    /// How long one pi turn may run before tgpi kills it.
     pub pi_timeout_secs: u64,
     /// Keep a status message per chat, mirroring pi's status line.
     pub status_enabled: bool,
@@ -136,7 +136,7 @@ pub struct TelePiConfig {
     pub config_source: ConfigSource,
 }
 
-impl TelePiConfig {
+impl TgpiConfig {
     /// Whether a given Telegram user ID is allowed.
     pub fn is_allowed_user(&self, user_id: u64) -> bool {
         self.telegram_allowed_user_ids.contains(&user_id)
@@ -148,12 +148,12 @@ impl TelePiConfig {
 /// Load configuration from a TOML config file with optional env var overrides.
 ///
 /// Resolution order for config file:
-///   1. `TELEPI_CONFIG` env var (explicit path to `.toml` file)
-///   2. `./telepi.toml` in current working directory
-///   3. `~/.pi/telepi/config.toml` (default)
+///   1. `TGPI_CONFIG` env var (explicit path to `.toml` file)
+///   2. `./tgpi.toml` in current working directory
+///   3. `~/.pi/tgpi/config.toml` (default)
 ///
 /// After loading the TOML file, specific fields can be overridden by env vars.
-pub fn load_config() -> Result<TelePiConfig> {
+pub fn load_config() -> Result<TgpiConfig> {
     let (toml_config, config_source) = load_toml_config()?;
 
     // Build resolved config, with env vars overriding TOML values
@@ -162,7 +162,7 @@ pub fn load_config() -> Result<TelePiConfig> {
         .unwrap_or_else(|| resolve_pi_timeout(&toml_config));
     let telegram_bot_token = env_override("TELEGRAM_BOT_TOKEN")
         .or(toml_config.telegram.bot_token)
-        .ok_or(TelePiError::InvalidConfig("missing required field: telegram.bot_token".into()))?;
+        .ok_or(TgpiError::InvalidConfig("missing required field: telegram.bot_token".into()))?;
 
     let telegram_allowed_user_ids = {
         let raw = env_override("TELEGRAM_ALLOWED_USER_IDS");
@@ -171,13 +171,13 @@ pub fn load_config() -> Result<TelePiConfig> {
         } else if !toml_config.telegram.allowed_user_ids.is_empty() {
             toml_config.telegram.allowed_user_ids
         } else {
-            return Err(TelePiError::InvalidConfig(
+            return Err(TgpiError::InvalidConfig(
                 "missing required field: telegram.allowed_user_ids".into(),
             ));
         }
     };
 
-    let workspace = env_override("TELEPI_WORKSPACE")
+    let workspace = env_override("TGPI_WORKSPACE")
         .map(PathBuf::from)
         .or(toml_config.pi.workspace)
         .or_else(|| {
@@ -197,11 +197,11 @@ pub fn load_config() -> Result<TelePiConfig> {
         .or(toml_config.pi.tool_verbosity)
         .unwrap_or_default();
 
-    let prompt_inbox_dir = env_override("TELEPI_PROMPT_INBOX_DIR")
+    let prompt_inbox_dir = env_override("TGPI_PROMPT_INBOX_DIR")
         .map(PathBuf::from)
         .or(toml_config.prompt_inbox.dir);
 
-    let prompt_inbox_interval_ms = env_override("TELEPI_PROMPT_INBOX_INTERVAL_MS")
+    let prompt_inbox_interval_ms = env_override("TGPI_PROMPT_INBOX_INTERVAL_MS")
         .and_then(|s| s.parse::<u64>().ok())
         .or(toml_config.prompt_inbox.interval_ms)
         .unwrap_or(60_000);
@@ -234,20 +234,20 @@ pub fn load_config() -> Result<TelePiConfig> {
         .or(toml_config.log_level)
         .unwrap_or_else(|| "info".to_string());
 
-    let status_enabled = env_bool("TELEPI_STATUS_ENABLED")
+    let status_enabled = env_bool("TGPI_STATUS_ENABLED")
         .or(toml_config.status.enabled)
         .unwrap_or(true);
 
-    let status_update_every = env_override("TELEPI_STATUS_EVERY")
+    let status_update_every = env_override("TGPI_STATUS_EVERY")
         .and_then(|raw| raw.parse::<u64>().ok())
         .or(toml_config.status.update_every)
         .unwrap_or(DEFAULT_STATUS_UPDATE_EVERY);
 
-    let status_pin = env_bool("TELEPI_STATUS_PIN")
+    let status_pin = env_bool("TGPI_STATUS_PIN")
         .or(toml_config.status.pin)
         .unwrap_or(true);
 
-    Ok(TelePiConfig {
+    Ok(TgpiConfig {
         telegram_bot_token,
         telegram_allowed_user_ids,
         workspace,
@@ -286,13 +286,13 @@ fn load_toml_config() -> Result<(TomlConfig, ConfigSource)> {
     match config_path {
         Some(path) => {
             let content = std::fs::read_to_string(&path).map_err(|e| {
-                TelePiError::InvalidConfig(format!(
+                TgpiError::InvalidConfig(format!(
                     "failed to read config file {}: {e}",
                     path.display()
                 ))
             })?;
             let config: TomlConfig = toml::from_str(&content).map_err(|e| {
-                TelePiError::InvalidConfig(format!(
+                TgpiError::InvalidConfig(format!(
                     "failed to parse config file {}: {e}",
                     path.display()
                 ))
@@ -310,22 +310,22 @@ fn load_toml_config() -> Result<(TomlConfig, ConfigSource)> {
 /// Resolve which TOML config file to use.
 fn resolve_toml_path() -> Option<PathBuf> {
     // 1. Explicit env var
-    if let Some(explicit) = std::env::var("TELEPI_CONFIG").ok().filter(|s| !s.trim().is_empty()) {
+    if let Some(explicit) = std::env::var("TGPI_CONFIG").ok().filter(|s| !s.trim().is_empty()) {
         let p = paths::resolve_from_cwd(&explicit);
         if p.exists() {
             return Some(p);
         }
     }
 
-    // 2. ./telepi.toml in cwd
+    // 2. ./tgpi.toml in cwd
     let cwd_toml = std::env::current_dir()
         .unwrap_or_default()
-        .join("telepi.toml");
+        .join("tgpi.toml");
     if cwd_toml.exists() {
         return Some(cwd_toml);
     }
 
-    // 3. ~/.pi/telepi/config.toml
+    // 3. ~/.pi/tgpi/config.toml
     let default = paths::default_config_path();
     if default.exists() {
         return Some(default);
@@ -360,7 +360,7 @@ fn parse_allowed_user_ids(raw: &str) -> Result<Vec<u64>> {
         .filter(|s| !s.is_empty())
         .map(|s| {
             s.parse::<u64>().map_err(|_| {
-                TelePiError::InvalidConfig(format!(
+                TgpiError::InvalidConfig(format!(
                     "invalid Telegram user id: {s}"
                 ))
             })

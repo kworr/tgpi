@@ -43,10 +43,10 @@ fn main() {
         (None, _) => pkg,
     };
 
-    println!("cargo:rustc-env=TELEPI_VERSION={version}");
+    println!("cargo:rustc-env=TGPI_VERSION={version}");
     println!(
-        "cargo:rustc-env=TELEPI_COMMIT={}",
+        "cargo:rustc-env=TGPI_COMMIT={}",
         commit.as_deref().unwrap_or("unknown")
     );
-    println!("cargo:rustc-env=TELEPI_DIRTY={}", u8::from(dirty));
+    println!("cargo:rustc-env=TGPI_DIRTY={}", u8::from(dirty));
 }

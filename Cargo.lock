@@ -1784,32 +1784,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "telepi"
-version = "0.2.1"
-dependencies = [
- "async-compat",
- "async-trait",
- "clap",
- "dirs",
- "dotenvy",
- "env_logger",
- "libc",
- "log",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "smol",
- "stacked_errors",
- "tempfile",
- "tgbot",
- "thiserror",
- "toml",
- "uuid",
- "which",
-]
-
-[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1844,6 +1818,32 @@ dependencies = [
  "tokio",
  "tokio-util",
  "zmij",
+]
+
+[[package]]
+name = "tgpi"
+version = "0.2.1"
+dependencies = [
+ "async-compat",
+ "async-trait",
+ "clap",
+ "dirs",
+ "dotenvy",
+ "env_logger",
+ "libc",
+ "log",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "smol",
+ "stacked_errors",
+ "tempfile",
+ "tgbot",
+ "thiserror",
+ "toml",
+ "uuid",
+ "which",
 ]
 
 [[package]]

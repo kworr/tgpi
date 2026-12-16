@@ -2,16 +2,16 @@ pub mod launchd;
 pub mod platform;
 pub mod systemd;
 
-use crate::install::platform::{ExtensionStatus, Platform, ServiceStatus, TelePiStatus};
+use crate::install::platform::{ExtensionStatus, Platform, ServiceStatus, TgpiStatus};
 
 /// Install and start the gateway service for the current platform.
-pub fn gateway_install(telepi_bin: &str, config_path: &str, log_dir: &std::path::Path) -> Result<(), String> {
+pub fn gateway_install(tgpi_bin: &str, config_path: &str, log_dir: &std::path::Path) -> Result<(), String> {
     let platform = platform::detect_platform()
         .ok_or("unsupported platform — only macOS and Linux are supported")?;
 
     match platform {
-        Platform::MacOs => launchd::install(telepi_bin, config_path, log_dir),
-        Platform::Linux => systemd::install(telepi_bin, config_path, log_dir),
+        Platform::MacOs => launchd::install(tgpi_bin, config_path, log_dir),
+        Platform::Linux => systemd::install(tgpi_bin, config_path, log_dir),
     }
 }
 
@@ -60,8 +60,8 @@ pub fn gateway_is_running() -> bool {
     }
 }
 
-/// Get the current TelePi installation status.
-pub async fn get_status() -> TelePiStatus {
+/// Get the current tgpi installation status.
+pub async fn get_status() -> TgpiStatus {
     let version = crate::version::VERSION.to_string();
     let config_path = crate::paths::default_config_path();
     let config_path = if config_path.exists() {
@@ -95,7 +95,7 @@ pub async fn get_status() -> TelePiStatus {
     // Check extension status
     let extension = check_extension_status();
 
-    TelePiStatus {
+    TgpiStatus {
         version,
         config_path,
         service,
@@ -111,7 +111,7 @@ fn check_extension_status() -> Option<ExtensionStatus> {
         .join("agent")
         .join("extensions");
 
-    let ext_file = pi_ext_dir.join("telepi-handoff.ts");
+    let ext_file = pi_ext_dir.join("tgpi-handoff.ts");
 
     if ext_file.exists() {
         Some(ExtensionStatus {

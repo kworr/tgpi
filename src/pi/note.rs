@@ -1,4 +1,4 @@
-//! Notes appended to a session when telepi changes a turn from outside.
+//! Notes appended to a session when tgpi changes a turn from outside.
 //!
 //! pi records an aborted turn as an assistant message with `stopReason:
 //! "aborted"`. That message is empty, and the provider conversion drops empty
@@ -46,7 +46,7 @@ pub fn append_abort_note(path: &Path) -> std::io::Result<bool> {
 
     let entry = json!({
         "type": "custom_message",
-        "customType": "telepi_abort",
+        "customType": "tgpi_abort",
         "content": ABORT_NOTE,
         "display": false,
         "id": uuid::Uuid::new_v4().to_string(),
@@ -88,7 +88,7 @@ mod tests {
         let text = std::fs::read_to_string(&path).expect("read");
         let note: Value = serde_json::from_str(text.lines().last().expect("note")).expect("json");
         assert_eq!(note["type"], "custom_message");
-        assert_eq!(note["customType"], "telepi_abort");
+        assert_eq!(note["customType"], "tgpi_abort");
         assert_eq!(note["parentId"], "a1");
         assert_eq!(note["display"], false);
         assert_eq!(note["content"], ABORT_NOTE);

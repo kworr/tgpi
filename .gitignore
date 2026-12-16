@@ -1,7 +1,7 @@
 /target
 
 # Config files with secrets
-telepi.toml
+tgpi.toml
 .env
 *.local.toml
 

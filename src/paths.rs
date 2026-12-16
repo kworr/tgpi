@@ -29,12 +29,12 @@ pub fn resolve_from_cwd(path: &str) -> PathBuf {
     }
 }
 
-/// Default TelePi config directory: `~/.pi/telepi/`
+/// Default tgpi config directory: `~/.pi/tgpi/`
 pub fn default_config_dir() -> PathBuf {
-    home_dir().join(".pi").join("telepi")
+    home_dir().join(".pi").join("tgpi")
 }
 
-/// Default config file path: `~/.pi/telepi/config.toml`
+/// Default config file path: `~/.pi/tgpi/config.toml`
 pub fn default_config_path() -> PathBuf {
     default_config_dir().join("config.toml")
 }
@@ -44,11 +44,11 @@ pub fn default_systemd_user_dir() -> PathBuf {
     home_dir().join(".config").join("systemd").join("user")
 }
 
-/// Default log directory: `~/Library/Logs/TelePi/` (macOS) or `~/.local/state/telepi/logs/` (Linux).
+/// Default log directory: `~/Library/Logs/tgpi/` (macOS) or `~/.local/state/tgpi/logs/` (Linux).
 pub fn default_log_dir() -> PathBuf {
     if cfg!(target_os = "macos") {
-        home_dir().join("Library").join("Logs").join("TelePi")
+        home_dir().join("Library").join("Logs").join("tgpi")
     } else {
-        home_dir().join(".local").join("state").join("telepi").join("logs")
+        home_dir().join(".local").join("state").join("tgpi").join("logs")
     }
 }
