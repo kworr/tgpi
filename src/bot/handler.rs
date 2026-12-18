@@ -43,6 +43,8 @@ pub struct HandlerState {
 pub struct ModelPicker {
     /// Every model `pi --list-models` reported when `/model` was run.
     pub models: Vec<crate::pi::cli_session::ModelInfo>,
+    /// Whether a model catalog refresh is running for this picker.
+    pub refreshing: bool,
     /// Case-insensitive filter typed with `/model <text>` or in the search prompt.
     pub filter: String,
     /// Zero-based page, clamped when rendered.
@@ -73,6 +75,43 @@ impl HandlerState {
         let key = state::chat_key(chat_id, thread_id);
         let pickers = self.model_pickers.lock().await;
         pickers.get(&key).cloned()
+    }
+
+    /// Mark a picker as refreshing. `None` means no picker; `Some(false)`
+    /// means another refresh is already running.
+    pub async fn begin_model_refresh(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        message_id: transport::MessageId,
+    ) -> Option<bool> {
+        let key = state::chat_key(chat_id, thread_id);
+        let mut pickers = self.model_pickers.lock().await;
+        let picker = pickers.get_mut(&key)?;
+        if picker.refreshing {
+            return Some(false);
+        }
+        picker.refreshing = true;
+        picker.message_id = Some(message_id);
+        Some(true)
+    }
+
+    /// Finish a refresh and keep the latest picker state. `models` is `None`
+    /// when the refresh failed.
+    pub async fn finish_model_refresh(
+        &self,
+        chat_id: i64,
+        thread_id: Option<i64>,
+        models: Option<Vec<crate::pi::cli_session::ModelInfo>>,
+    ) -> Option<ModelPicker> {
+        let key = state::chat_key(chat_id, thread_id);
+        let mut pickers = self.model_pickers.lock().await;
+        let picker = pickers.get_mut(&key)?;
+        picker.refreshing = false;
+        if let Some(models) = models {
+            picker.models = models;
+        }
+        Some(picker.clone())
     }
 }
 

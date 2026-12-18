@@ -314,22 +314,34 @@ impl CliSession {
         which::which("pi").is_ok()
     }
 
-    /// List available models from `pi --list-models`.
-    pub async fn list_models() -> Result<Vec<ModelInfo>> {
+    /// Run a pi CLI command and report process failures consistently.
+    async fn run_pi(args: &[&str]) -> Result<std::process::Output> {
+        let command = format!("pi {}", args.join(" "));
         let output = smol::process::Command::new("pi")
-            .arg("--list-models")
+            .args(args.iter().copied())
             .output()
             .await
-            .map_err(|e| TgpiError::PiProcess(format!("failed to run pi --list-models: {e}")))?;
+            .map_err(|e| TgpiError::PiProcess(format!("failed to run {command}: {e}")))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(TgpiError::PiProcess(format!("pi --list-models failed: {stderr}")));
+            return Err(TgpiError::PiProcess(format!("{command} failed: {stderr}")));
         }
+        Ok(output)
+    }
 
+    /// List available models from `pi --list-models`.
+    pub async fn list_models() -> Result<Vec<ModelInfo>> {
+        let output = Self::run_pi(&["--list-models"]).await?;
         let stdout = String::from_utf8_lossy(&output.stdout);
         let models = parse_model_list(&stdout);
         Ok(models)
+    }
+
+    /// Force-refresh pi's model catalogs, then read the refreshed list.
+    pub async fn refresh_models() -> Result<Vec<ModelInfo>> {
+        Self::run_pi(&["update", "--models"]).await?;
+        Self::list_models().await
     }
     /// Execute a streaming prompt, parsing JSON events line by line.
     async fn execute_streaming(

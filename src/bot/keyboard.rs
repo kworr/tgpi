@@ -1,4 +1,4 @@
-//! Inline keyboards: the paginated `/model` picker.
+//! Inline keyboards: the paginated `/model` picker with catalog refresh.
 
 use tgbot::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 
@@ -13,6 +13,8 @@ pub const CB_PICK: &str = "model_";
 pub const CB_PAGE: &str = "model_p";
 /// Callback data that opens the filter prompt.
 pub const CB_SEARCH: &str = "model_search";
+/// Callback data that forces a model catalog refresh.
+pub const CB_REFRESH: &str = "model_refresh";
 
 /// Resolve one page of `total` models.
 ///
@@ -44,7 +46,7 @@ pub fn matches_filter(model: &ModelInfo, filter: &str) -> bool {
 ///
 /// `start` is the index of the first model in the filtered list, so every
 /// button carries its absolute index. The last row is always Back, Search,
-/// Next — on the first and last page the arrow repeats the current page.
+/// Refresh, Next — on the first and last page the arrow repeats the current page.
 pub fn model_keyboard(
     models: &[&ModelInfo],
     page: usize,
@@ -74,6 +76,7 @@ pub fn model_keyboard(
     rows.push(vec![
         InlineKeyboardButton::for_callback_data("◀️ Back", format!("{CB_PAGE}{back}")),
         InlineKeyboardButton::for_callback_data("🔍 Search", CB_SEARCH),
+        InlineKeyboardButton::for_callback_data("🔄", CB_REFRESH),
         InlineKeyboardButton::for_callback_data("Next ▶️", format!("{CB_PAGE}{next}")),
     ]);
 
@@ -136,16 +139,18 @@ mod tests {
         assert_eq!(rows[1][0].text(), "✅ groq/b (128K)");
 
         let nav = &rows[2];
-        assert_eq!(nav.len(), 3);
+        assert_eq!(nav.len(), 4);
         assert_eq!(callback_data(&nav[0]), "model_p0");
         assert_eq!(callback_data(&nav[1]), "model_search");
-        assert_eq!(callback_data(&nav[2]), "model_p1");
+        assert_eq!(nav[2].text(), "🔄");
+        assert_eq!(callback_data(&nav[2]), "model_refresh");
+        assert_eq!(callback_data(&nav[3]), "model_p1");
     }
 
     #[test]
     fn keyboard_without_models_still_has_the_nav_row() {
         let rows: Vec<Vec<InlineKeyboardButton>> = model_keyboard(&[], 0, 0, 1, "default").into();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].len(), 3);
+        assert_eq!(rows[0].len(), 4);
     }
 }

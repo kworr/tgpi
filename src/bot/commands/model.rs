@@ -1,5 +1,5 @@
-//! `/model` — picker for the AI model, with a filter, ten models per page and
-//! Back / Search / Next buttons.
+//! `/model` — picker for the AI model, with a filter, ten models per page,
+//! catalog refresh, and Back / Search / Next buttons.
 
 use log::warn;
 use tgbot::api::Client;
@@ -9,7 +9,7 @@ use tgbot::types::{
 };
 
 use crate::bot::handler::{HandlerState, ModelPicker};
-use crate::bot::keyboard::{self, CB_PAGE, CB_PICK, CB_SEARCH};
+use crate::bot::keyboard::{self, CB_PAGE, CB_PICK, CB_REFRESH, CB_SEARCH};
 use crate::bot::tg;
 use crate::bot::transport;
 use crate::format::escape_html;
@@ -108,6 +108,9 @@ pub async fn handle_model_callback(
     if data == CB_SEARCH {
         return open_search(bot, query, message, chat_id, thread_id, state).await;
     }
+    if data == CB_REFRESH {
+        return refresh_picker(bot, query, message, chat_id, thread_id, state).await;
+    }
     if let Some(rest) = data.strip_prefix(CB_PAGE) {
         let Ok(page) = rest.parse::<usize>() else {
             return Ok(());
@@ -164,6 +167,69 @@ pub async fn handle_model_callback(
         }
     }
 
+    Ok(())
+}
+
+/// Force-refresh pi's model catalogs and redraw the picker.
+async fn refresh_picker(
+    bot: &Client,
+    query: &CallbackQuery,
+    message: &Message,
+    chat_id: i64,
+    thread_id: Option<i64>,
+    state: &HandlerState,
+) -> crate::error::Result<()> {
+    match state
+        .begin_model_refresh(chat_id, thread_id, message.id)
+        .await
+    {
+        None => {
+            answer(bot, query, "❌ Model list expired. Use /model again.").await?;
+            return Ok(());
+        }
+        Some(false) => {
+            answer(bot, query, "🔄 Refresh already in progress").await?;
+            return Ok(());
+        }
+        Some(true) => {}
+    }
+
+    if let Err(e) = answer(bot, query, "🔄 Refreshing model catalogs…").await {
+        state
+            .finish_model_refresh(chat_id, thread_id, None)
+            .await;
+        return Err(e);
+    }
+
+    let (models, error) = match CliSession::refresh_models().await {
+        Ok(models) => (Some(models), None),
+        Err(error) => (None, Some(error)),
+    };
+    let picker = state
+        .finish_model_refresh(chat_id, thread_id, models)
+        .await;
+
+    if let Some(error) = error {
+        transport::send_in_html(
+            bot,
+            chat_id,
+            thread_id,
+            format!(
+                "❌ Could not refresh models: {}\nUse the cached list or try again.",
+                escape_html(&error.to_string())
+            ),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let Some(picker) = picker else {
+        // The picker was closed while the refresh was running.
+        return Ok(());
+    };
+    let current = current_model(message, state).await;
+    let (body, markup) = view(&picker, &current);
+    transport::edit_text_markup(bot, chat_id, message.id, &body, markup).await?;
     Ok(())
 }
 
