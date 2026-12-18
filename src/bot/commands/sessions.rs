@@ -60,7 +60,7 @@ pub async fn cmd_new(
                 bot,
                 tg::chat_id(msg),
                 tg::thread_id(msg),
-                format!("❌ Failed to create session: {e}"),
+                crate::format::preformatted(&format!("❌ Failed to create session: {e}")),
             )
             .await?;
         }
@@ -119,7 +119,7 @@ pub async fn cmd_handback(
                 bot,
                 tg::chat_id(msg),
                 tg::thread_id(msg),
-                format!("❌ Session error: {e}"),
+                crate::format::preformatted(&format!("❌ Session error: {e}")),
             )
             .await?;
             return Ok(());

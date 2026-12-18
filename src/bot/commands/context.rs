@@ -21,7 +21,7 @@ pub async fn cmd_context(
                 bot,
                 tg::chat_id(msg),
                 tg::thread_id(msg),
-                format!("❌ Session error: {e}"),
+                crate::format::preformatted(&format!("❌ Session error: {e}")),
             )
             .await?;
             return Ok(());

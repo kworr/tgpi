@@ -8,6 +8,12 @@ pub fn escape_html(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
+/// Wrap arbitrary text in a Telegram preformatted block.
+/// Escaping the content keeps embedded closing tags from ending the block.
+pub fn preformatted(text: &str) -> String {
+    format!("<pre>{}</pre>", escape_html(text))
+}
+
 /// Telegram HTML tags that are passed through when the agent writes them
 /// literally, so `<b>bold</b>` renders instead of showing the tags as text.
 /// Only balanced pairs of these tags are restored; anything else stays escaped,
@@ -242,6 +248,14 @@ mod tests {
     fn test_escape_html() {
         assert_eq!(escape_html("a & b"), "a &amp; b");
         assert_eq!(escape_html("<b>bold</b>"), "&lt;b&gt;bold&lt;/b&gt;");
+    }
+
+    #[test]
+    fn test_preformatted_escapes_embedded_closing_tags() {
+        assert_eq!(
+            preformatted("bad </pre> & </code>"),
+            "<pre>bad &lt;/pre&gt; &amp; &lt;/code&gt;</pre>"
+        );
     }
 
     #[test]
