@@ -1,6 +1,6 @@
 [package]
 name = "tgpi"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2024"
 description = "Telegram bridge for the Pi coding agent — Rust implementation"
 license = "MIT"
@@ -48,8 +48,7 @@ which = "8"
 dirs = "7"
 libc = "0.2"
 async-trait = "0.1"
-stacked_errors = "0.8.0"
-
+stacked_errors = "0.8"
 
 [dev-dependencies]
 tempfile = "3"
