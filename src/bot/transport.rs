@@ -55,6 +55,31 @@ pub async fn send_in_html(
     send_input(bot, chat, thread, text).await
 }
 
+/// Send an error message as validated Telegram HTML.
+///
+/// The input is validated before the `<pre>` wrapper is added. Validation and
+/// delivery failures are returned to the caller and written to stderr, so an
+/// error report cannot disappear when Telegram cannot deliver it.
+pub async fn send_error(
+    bot: &Client,
+    chat: ChatId,
+    thread: Option<ThreadId>,
+    text: &str,
+) -> Result<Message, crate::error::TgpiError> {
+    let text = match crate::format::preformatted(text) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!("cannot format Telegram error message {text:?}: {e:?}");
+            return Err(e);
+        }
+    };
+    let result = send_in_html(bot, chat, thread, text.clone()).await;
+    if let Err(e) = &result {
+        eprintln!("cannot send Telegram error message {text:?}: {e:?}");
+    }
+    result.map_err(Into::into)
+}
+
 /// Send one HTML message with an inline keyboard.
 pub async fn send_in_markup(
     bot: &Client,

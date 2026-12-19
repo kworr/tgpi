@@ -9,6 +9,9 @@ pub enum TgpiError {
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
 
+    #[error("invalid Telegram message text: {0}")]
+    InvalidMessage(String),
+
     #[error("telegram error: {0}")]
     Telegram(String),
 
@@ -49,6 +52,7 @@ pub fn to_friendly_error(err: &TgpiError) -> String {
             format!("Missing required setting: `{name}`. Check your `.env` file.")
         }
         TgpiError::InvalidConfig(msg) => format!("Configuration error: {msg}"),
+        TgpiError::InvalidMessage(msg) => format!("Message validation error: {msg}"),
         TgpiError::Telegram(msg) => format!("Telegram error: {msg}"),
         TgpiError::PiSession(msg) => format!("Session error: {msg}"),
         TgpiError::PiProcess(msg) => format!("Pi process error: {msg}"),

@@ -1,5 +1,7 @@
-use regex::Regex;
-use std::sync::LazyLock;
+use regex::{Regex, RegexBuilder};
+use std::{borrow::Cow, sync::LazyLock};
+
+use crate::error::TgpiError;
 
 /// Escape HTML special characters for Telegram messages.
 pub fn escape_html(text: &str) -> String {
@@ -8,10 +10,39 @@ pub fn escape_html(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// Wrap arbitrary text in a Telegram preformatted block.
-/// Escaping the content keeps embedded closing tags from ending the block.
-pub fn preformatted(text: &str) -> String {
-    format!("<pre>{}</pre>", escape_html(text))
+/// Closing Telegram tags that can terminate an enclosing pre/code block.
+pub static RE_CLOSING: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(r"</[ \t]*(pre|code)[ \t]*>")
+        .case_insensitive(true)
+        .build()
+        .expect("Invalid closing tag regex")
+});
+
+/// Validate untrusted text before embedding it in Telegram HTML.
+///
+/// Closing `pre` and `code` tags are rejected instead of being silently
+/// normalized. Other HTML special characters are escaped so the input remains
+/// literal when it is placed inside a Telegram HTML block.
+pub fn validate<'a>(text: &'a str) -> Result<Cow<'a, str>, TgpiError> {
+    if RE_CLOSING.is_match(text) {
+        return Err(TgpiError::InvalidMessage(
+            "Text contains a Telegram closing tag (e.g., </pre>, </code>).".to_string(),
+        ));
+    }
+
+    if text.contains('&') || text.contains('<') || text.contains('>') {
+        Ok(Cow::Owned(escape_html(text)))
+    } else {
+        Ok(Cow::Borrowed(text))
+    }
+}
+
+/// Wrap validated text in a Telegram preformatted block.
+///
+/// Validation happens before adding the `<pre>` wrapper, so a closing tag in
+/// the input is reported as an error rather than hidden by escaping it.
+pub fn preformatted(text: &str) -> Result<String, TgpiError> {
+    Ok(format!("<pre>{}</pre>", validate(text)?))
 }
 
 /// Telegram HTML tags that are passed through when the agent writes them
@@ -251,11 +282,32 @@ mod tests {
     }
 
     #[test]
-    fn test_preformatted_escapes_embedded_closing_tags() {
+    fn test_validate_escaping_behavior() {
+        for (input, expected) in [
+            (
+                "<p>Some <b>valid</b> HTML</p>",
+                "&lt;p&gt;Some &lt;b&gt;valid&lt;/b&gt; HTML&lt;/p&gt;",
+            ),
+            ("", ""),
+            ("5 > 3 & 2 < 4", "5 &gt; 3 &amp; 2 &lt; 4"),
+        ] {
+            assert_eq!(validate(input).unwrap().as_ref(), expected);
+        }
         assert_eq!(
-            preformatted("bad </pre> & </code>"),
-            "<pre>bad &lt;/pre&gt; &amp; &lt;/code&gt;</pre>"
+            preformatted("plain & <text>").unwrap(),
+            "<pre>plain &amp; &lt;text&gt;</pre>"
         );
+    }
+
+    #[test]
+    fn test_validate_closing_tag_behavior() {
+        for input in ["</pre>", "</  pre  >", "</\tcode\t>", "</Code>", "</PRE>"] {
+            assert!(validate(input).is_err(), "{input}");
+        }
+        for input in ["</b>", "</div>", "<pre>"] {
+            assert!(validate(input).is_ok(), "{input}");
+        }
+        assert!(preformatted("bad </pre>").is_err());
     }
 
     #[test]

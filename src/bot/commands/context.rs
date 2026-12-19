@@ -17,11 +17,11 @@ pub async fn cmd_context(
     let session = match state.sessions.get_or_create(&ctx).await {
         Ok(s) => s,
         Err(e) => {
-            transport::send_in_html(
+            transport::send_error(
                 bot,
                 tg::chat_id(msg),
                 tg::thread_id(msg),
-                crate::format::preformatted(&format!("❌ Session error: {e}")),
+                &format!("❌ Session error: {e}"),
             )
             .await?;
             return Ok(());

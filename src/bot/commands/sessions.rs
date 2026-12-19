@@ -56,11 +56,11 @@ pub async fn cmd_new(
             }
         }
         Err(e) => {
-            transport::send_in_html(
+            transport::send_error(
                 bot,
                 tg::chat_id(msg),
                 tg::thread_id(msg),
-                crate::format::preformatted(&format!("❌ Failed to create session: {e}")),
+                &format!("❌ Failed to create session: {e}"),
             )
             .await?;
         }
@@ -115,11 +115,11 @@ pub async fn cmd_handback(
     let session = match state.sessions.get_or_create(&ctx).await {
         Ok(s) => s,
         Err(e) => {
-            transport::send_in_html(
+            transport::send_error(
                 bot,
                 tg::chat_id(msg),
                 tg::thread_id(msg),
-                crate::format::preformatted(&format!("❌ Session error: {e}")),
+                &format!("❌ Session error: {e}"),
             )
             .await?;
             return Ok(());
