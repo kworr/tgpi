@@ -124,11 +124,11 @@ pub async fn text_handler(
     let Some(text) = tg::text(msg) else {
         return Ok(());
     };
-    let Some(user_id) = tg::user_id(msg) else {
+    let Some(user_id) = tg::sender_user_id(msg) else {
         return Ok(());
     };
 
-    if !state.config.is_allowed_user(user_id as u64) {
+    if !state.config.is_allowed_user(user_id) {
         warn!("rejected unauthorized user: user_id={}", user_id);
         transport::send_in(
             bot,
@@ -222,10 +222,10 @@ pub async fn voice_handler(
     msg: &Message,
     state: &HandlerState,
 ) -> crate::error::Result<()> {
-    let Some(user_id) = tg::user_id(msg) else {
+    let Some(user_id) = tg::sender_user_id(msg) else {
         return Ok(());
     };
-    if !state.config.is_allowed_user(user_id as u64) {
+    if !state.config.is_allowed_user(user_id) {
         return Ok(());
     }
 
@@ -387,10 +387,10 @@ pub async fn photo_handler(
     msg: &Message,
     state: &HandlerState,
 ) -> crate::error::Result<()> {
-    let Some(user_id) = tg::user_id(msg) else {
+    let Some(user_id) = tg::sender_user_id(msg) else {
         return Ok(());
     };
-    if !state.config.is_allowed_user(user_id as u64) {
+    if !state.config.is_allowed_user(user_id) {
         return Ok(());
     };
 

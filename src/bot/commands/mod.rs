@@ -100,21 +100,19 @@ pub async fn dispatch(
     cmd: Command,
     state: &HandlerState,
 ) -> crate::error::Result<()> {
+    if !tg::message_sender_allowed(msg, &state.config.telegram_allowed_user_ids, false) {
+        transport::send_in_html(
+            bot,
+            tg::chat_id(msg),
+            tg::thread_id(msg),
+            "⛔ You are not authorized.",
+        )
+        .await?;
+        return Ok(());
+    }
+
     match cmd {
-        Command::Start | Command::Help => {
-            let user = tg::user_id(msg).unwrap_or(0) as u64;
-            if !state.config.is_allowed_user(user) {
-                transport::send_in_html(
-                    bot,
-                    tg::chat_id(msg),
-                    tg::thread_id(msg),
-                    "⛔ You are not authorized.",
-                )
-                .await?;
-                return Ok(());
-            }
-            send_welcome(bot, msg, state).await?;
-        }
+        Command::Start | Command::Help => send_welcome(bot, msg, state).await?,
         Command::New => sessions::cmd_new(bot, msg, state).await?,
         Command::Sessions => sessions::cmd_sessions(bot, msg, state).await?,
         Command::Handback => sessions::cmd_handback(bot, msg, state).await?,

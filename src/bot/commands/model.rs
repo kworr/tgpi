@@ -95,6 +95,11 @@ pub async fn handle_model_callback(
     query: &CallbackQuery,
     state: &HandlerState,
 ) -> crate::error::Result<()> {
+    if !tg::callback_sender_allowed(query, &state.config.telegram_allowed_user_ids) {
+        answer(bot, query, "⛔ You are not authorized.").await?;
+        return Ok(());
+    }
+
     let Some(data) = query.data.clone() else {
         return Ok(());
     };
@@ -239,6 +244,10 @@ async fn refresh_picker(
 /// Only a reply to the prompt the bot posted for this chat counts, so an
 /// ordinary prompt is never swallowed.
 pub async fn consume_filter_reply(bot: &Client, msg: &Message, state: &HandlerState) -> bool {
+    if !tg::message_sender_allowed(msg, &state.config.telegram_allowed_user_ids, false) {
+        return false;
+    }
+
     let Some(text) = tg::text(msg) else {
         return false;
     };
@@ -420,7 +429,7 @@ fn reply_to_id(msg: &Message) -> Option<transport::MessageId> {
 }
 
 /// Answer a callback query with a short toast text.
-async fn answer(
+pub(crate) async fn answer(
     bot: &Client,
     query: &CallbackQuery,
     text: &str,

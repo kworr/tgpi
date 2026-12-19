@@ -4,7 +4,7 @@
 //! conversation it belongs to, and what it carries — and tgbot spreads those
 //! over `sender`, `chat`/`message_thread_id` and the `MessageData` enum.
 
-use tgbot::types::{MaybeInaccessibleMessage, Message, MessageData, MessageSender};
+use tgbot::types::{CallbackQuery, MaybeInaccessibleMessage, Message, MessageData, MessageSender};
 
 /// Chat id of the message.
 pub fn chat_id(msg: &Message) -> i64 {
@@ -16,13 +16,49 @@ pub fn thread_id(msg: &Message) -> Option<i64> {
     msg.message_thread_id
 }
 
-/// Telegram id of the human who wrote the message.
+/// Telegram ID of the sender, including chat senders.
+/// Use `sender_user_id` when an actual non-bot user is required.
 pub fn user_id(msg: &Message) -> Option<i64> {
     match &msg.sender {
         MessageSender::User(user) => Some(i64::from(user.id)),
         MessageSender::Chat(chat) => Some(i64::from(chat.get_id())),
         _ => None,
     }
+}
+
+/// Returns the ID of a non-bot user sender, excluding chat and anonymous senders.
+pub fn sender_user_id(msg: &Message) -> Option<u64> {
+    match &msg.sender {
+        MessageSender::User(user) if !user.is_bot => {
+            u64::try_from(i64::from(user.id)).ok()
+        }
+        _ => None,
+    }
+}
+
+/// Checks a message sender against the bridge allowlist.
+///
+/// `service` permits bot/system service messages without a human sender.
+/// Human senders must always be present in `allowed_ids`.
+pub fn message_sender_allowed(msg: &Message, allowed_ids: &[u64], service: bool) -> bool {
+    match &msg.sender {
+        MessageSender::User(user) if user.is_bot => service,
+        MessageSender::User(user) => u64::try_from(i64::from(user.id))
+            .ok()
+            .is_some_and(|id| allowed_ids.contains(&id)),
+        MessageSender::Chat(_) => false,
+        MessageSender::Unknown => service,
+    }
+}
+
+/// Checks the sender of a callback query against the bridge allowlist.
+pub fn callback_sender_allowed(query: &CallbackQuery, allowed_ids: &[u64]) -> bool {
+    if query.from.is_bot {
+        return false;
+    }
+    u64::try_from(i64::from(query.from.id))
+        .ok()
+        .is_some_and(|id| allowed_ids.contains(&id))
 }
 
 /// Text of a plain text message.

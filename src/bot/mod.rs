@@ -58,6 +58,25 @@ impl BotHandler {
     }
 
     async fn dispatch_message(&self, msg: &Message) {
+        let service = tg::pinned_message_id(msg).is_some() || tg::topic_name(msg).is_some();
+        if !tg::message_sender_allowed(
+            msg,
+            &self.state.config.telegram_allowed_user_ids,
+            service,
+        ) {
+            if let Err(e) = transport::send_in(
+                &self.tg,
+                tg::chat_id(msg),
+                tg::thread_id(msg),
+                "⛔ You are not authorized.",
+            )
+            .await
+            {
+                warn!("failed to send authorization error: error={e}");
+            }
+            return;
+        }
+
         // Service messages that only mirror bot actions: the pin notice is deleted, and a
         // topic title is kept for the rename check. Neither is a prompt.
         if let Some(pinned) = tg::pinned_message_id(msg) {
@@ -91,6 +110,18 @@ impl BotHandler {
     }
 
     async fn dispatch_callback(&self, query: &CallbackQuery) {
+        if !tg::callback_sender_allowed(query, &self.state.config.telegram_allowed_user_ids) {
+            if let Err(e) = commands::model::answer(
+                &self.tg,
+                query,
+                "⛔ You are not authorized.",
+            )
+            .await
+            {
+                warn!("failed to answer unauthorized callback: error={e}");
+            }
+            return;
+        }
         if let Err(e) = commands::model::handle_model_callback(&self.tg, query, &self.state).await {
             warn!("callback handling failed: error={}", e);
         }
@@ -258,6 +289,53 @@ mod tests {
                 r#"[{{"type":"bot_command","offset":0,"length":{length}}}]"#
             )),
         )
+    }
+
+    #[test]
+    fn test_sender_authorization() {
+        let msg = message("hello", None);
+        assert_eq!(tg::sender_user_id(&msg), Some(5));
+        assert!(tg::message_sender_allowed(&msg, &[5], false));
+        assert!(!tg::message_sender_allowed(&msg, &[6], false));
+        assert!(!tg::message_sender_allowed(&msg, &[6], true));
+
+        let chat_msg: Message = serde_json::from_str(
+            r#"{"message_id":1,"date":1700000000,"chat":{"id":-1001,"type":"supergroup","title":"T"},"sender_chat":{"id":-1001,"type":"supergroup","title":"T"},"text":"hello"}"#,
+        )
+        .expect("valid chat message");
+        assert_eq!(tg::sender_user_id(&chat_msg), None);
+        assert!(!tg::message_sender_allowed(&chat_msg, &[], false));
+        assert!(!tg::message_sender_allowed(&chat_msg, &[], true));
+
+        let system_msg: Message = serde_json::from_str(
+            r#"{"message_id":1,"date":1700000000,"chat":{"id":-1001,"type":"supergroup","title":"T"},"text":"hello"}"#,
+        )
+        .expect("valid system message");
+        assert!(!tg::message_sender_allowed(&system_msg, &[], false));
+        assert!(tg::message_sender_allowed(&system_msg, &[], true));
+
+        let bot_msg: Message = serde_json::from_str(
+            r#"{"message_id":1,"date":1700000000,"chat":{"id":-1001,"type":"supergroup","title":"T"},"from":{"id":99,"is_bot":true,"first_name":"Bot"},"text":"hello"}"#,
+        )
+        .expect("valid bot message");
+        assert!(!tg::message_sender_allowed(&bot_msg, &[99], false));
+        assert!(tg::message_sender_allowed(&bot_msg, &[], true));
+    }
+
+    #[test]
+    fn test_callback_sender_authorization() {
+        let query: CallbackQuery = serde_json::from_str(
+            r#"{"id":"q","from":{"id":5,"is_bot":false,"first_name":"A"},"data":"model_0"}"#,
+        )
+        .expect("valid callback query");
+        assert!(tg::callback_sender_allowed(&query, &[5]));
+        assert!(!tg::callback_sender_allowed(&query, &[6]));
+
+        let bot_query: CallbackQuery = serde_json::from_str(
+            r#"{"id":"q","from":{"id":99,"is_bot":true,"first_name":"Bot"},"data":"model_0"}"#,
+        )
+        .expect("valid bot callback query");
+        assert!(!tg::callback_sender_allowed(&bot_query, &[99]));
     }
 
     #[test]
