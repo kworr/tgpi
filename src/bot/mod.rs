@@ -1,78 +1,169 @@
 pub mod commands;
 pub mod handler;
 pub mod keyboard;
+pub mod progress;
 pub mod prompt_inbox;
 pub mod state;
+pub mod status;
+pub mod tg;
+pub mod topic;
 pub mod transport;
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use teloxide::prelude::*;
-use tracing::{info, warn};
+use async_compat::Compat;
+use log::{info, warn};
+use tgbot::handler::{LongPoll, UpdateHandler};
+use tgbot::types::{CallbackQuery, DeleteWebhook, GetBot, Message, Update, UpdateType};
 
-use crate::config::TelePiConfig;
+use crate::config::TgpiConfig;
 use crate::pi::registry::SessionRegistry;
+use crate::store::ChatStore;
 
 use handler::HandlerState;
 
-/// Maximum retry attempts for 409 Conflict.
-const MAX_CONFLICT_RETRIES: u32 = 5;
-/// Delay between retry attempts.
-const CONFLICT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+/// Maximum retry attempts before giving up on polling.
+const MAX_POLL_RETRIES: u32 = 5;
+/// Delay between polling retries.
+const POLL_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// Update handler: hands every update to a task so one conversation cannot
+/// block another, while the busy state keeps a single chat sequential.
+#[derive(Clone)]
+struct BotHandler {
+    tg: tgbot::api::Client,
+    state: HandlerState,
+}
+
+impl UpdateHandler for BotHandler {
+    async fn handle(&self, update: Update) {
+        let this = self.clone();
+        // Every spawned task needs its own Compat wrapper: the smol worker that
+        // polls it has no Tokio reactor, and tgbot/reqwest need one.
+        smol::spawn(Compat::new(async move {
+            this.dispatch(update).await;
+        }))
+        .detach();
+    }
+}
+
+impl BotHandler {
+    async fn dispatch(&self, update: Update) {
+        match update.update_type {
+            UpdateType::Message(msg) => self.dispatch_message(&msg).await,
+            UpdateType::CallbackQuery(query) => self.dispatch_callback(&query).await,
+            _ => {}
+        }
+    }
+
+    async fn dispatch_message(&self, msg: &Message) {
+        // Service messages that only mirror bot actions: the pin notice is deleted, and a
+        // topic title is kept for the rename check. Neither is a prompt.
+        if let Some(pinned) = tg::pinned_message_id(msg) {
+            status::drop_pin_notice(&self.tg, &self.state, msg, pinned).await;
+            return;
+        }
+        if let Some(name) = tg::topic_name(msg) {
+            let key = state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
+            topic::remember(&self.state, &key, name).await;
+            return;
+        }
+
+        // A reply to the /model search prompt is a filter, never a prompt for pi.
+        if commands::model::consume_filter_reply(&self.tg, msg, &self.state).await {
+            return;
+        }
+
+        let result = match commands::Command::parse(msg, self.state.bot_username.as_deref()) {
+            Some(cmd) => commands::dispatch(&self.tg, msg, cmd, &self.state).await,
+            None if tg::is_voice(msg) => handler::voice_handler(&self.tg, msg, &self.state).await,
+            None if tg::is_image(msg) => handler::photo_handler(&self.tg, msg, &self.state).await,
+            None if tg::text(msg).is_some() => {
+                handler::text_handler(&self.tg, msg, &self.state).await
+            }
+            None => Ok(()),
+        };
+
+        if let Err(e) = result {
+            warn!("update handling failed: error={}", e);
+        }
+    }
+
+    async fn dispatch_callback(&self, query: &CallbackQuery) {
+        if let Err(e) = commands::model::handle_model_callback(&self.tg, query, &self.state).await {
+            warn!("callback handling failed: error={}", e);
+        }
+    }
+}
 
 /// Build and run the Telegram bot.
-pub async fn run(config: TelePiConfig) -> anyhow::Result<()> {
+pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
     // Build shared HTTP client with timeouts and proxy
     let mut http_builder = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(120));
     if let Some(ref proxy) = config.proxy {
         match reqwest::Proxy::all(proxy) {
-            Ok(p) => { http_builder = http_builder.proxy(p); }
+            Ok(p) => {
+                http_builder = http_builder.proxy(p);
+            }
             Err(e) => {
-                warn!(proxy = %proxy, error = %e, "invalid proxy, ignoring");
+                warn!("invalid proxy, ignoring: proxy={} error={}", proxy, e);
             }
         }
     }
-    let http_client = http_builder.build()
+    let http_client = http_builder
+        .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
-    // Bot uses the same proxy-aware client
-    let bot = Bot::with_client(&config.telegram_bot_token, http_client.clone());
+    let tg = tgbot::api::Client::new(config.telegram_bot_token.clone())
+        .map_err(|e| crate::error::TgpiError::Telegram(format!("bad bot token: {e}")))?;
     let config = Arc::new(config);
 
     // Startup: retry until Telegram is reachable (network/proxy may be temporarily down)
-    {
-        use std::time::Duration;
+    let bot_username: Option<String> = {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
             let result = async {
-                bot.delete_webhook().send().await?;
+                tg.execute(DeleteWebhook::default()).await?;
                 info!("cleared existing webhook");
-                commands::register_menu(&bot).await?;
+                commands::register_menu(&tg).await?;
                 info!("registered telegram bot commands");
-                Ok::<(), anyhow::Error>(())
-            }.await;
+                // Our own @username: a command addressed to another bot is not ours.
+                let username = match tg.execute(GetBot).await {
+                    Ok(bot) => bot.username,
+                    Err(e) => {
+                        warn!(
+                            "cannot read the bot username, commands addressed to another bot are accepted: error={}",
+                            e
+                        );
+                        None
+                    }
+                };
+                Ok::<_, crate::error::TgpiError>(username)
+            }
+            .await;
 
             match result {
-                Ok(()) => break,
+                Ok(username) => break username,
                 Err(e) => {
-                    let delay = Duration::from_secs(4u64.saturating_pow(attempt.min(6)));
+                    let delay = std::time::Duration::from_secs(4u64.saturating_pow(attempt.min(6)));
                     warn!(
-                        error = %e,
-                        attempt = attempt,
-                        retry_in = %format!("{}s", delay.as_secs()),
-                        "startup failed, retrying..."
+                        "startup failed, retrying...: error={} attempt={} retry_in={}",
+                        e,
+                        attempt,
+                        delay.as_secs()
                     );
-                    tokio::time::sleep(delay).await;
+                    smol::Timer::after(delay).await;
                 }
             }
         }
-    }
+    };
 
-    let sessions = SessionRegistry::new(config.clone());
+    let store = Arc::new(ChatStore::load(ChatStore::default_path()));
+    let sessions = SessionRegistry::new(config.clone(), store.clone());
     let chat_state = state::BotChatState::new();
 
     let handler_state = HandlerState {
@@ -80,65 +171,162 @@ pub async fn run(config: TelePiConfig) -> anyhow::Result<()> {
         sessions,
         chat_state,
         http: http_client,
-        model_lists: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        model_pickers: Arc::new(smol::lock::Mutex::new(HashMap::new())),
+        store,
+        bot_username,
     };
 
-    let message_handler = Update::filter_message()
-        .branch(
-            dptree::entry()
-                .filter_command::<commands::Command>()
-                .endpoint(commands::dispatch),
-        )
-        .branch(
-            dptree::filter(|msg: Message| msg.voice().is_some() || msg.audio().is_some())
-                .endpoint(handler::voice_handler),
-        )
-        .branch(
-            dptree::filter(|msg: Message| msg.photo().is_some() || msg.document().is_some())
-                .endpoint(handler::photo_handler),
-        )
-        .branch(
-            dptree::filter(|msg: Message| msg.text().is_some())
-                .endpoint(handler::text_handler),
-        );
+    let bot_handler = BotHandler {
+        tg: tg.clone(),
+        state: handler_state,
+    };
 
-    let callback_handler = Update::filter_callback_query()
-        .endpoint(commands::model::handle_model_callback);
-
-    let handler = dptree::entry()
-        .branch(message_handler)
-        .branch(callback_handler);
     // Start prompt inbox polling if configured
-    let _inbox_handle = prompt_inbox::start_prompt_inbox_polling(
-        config.clone(),
-        handler_state.clone(),
-    );
-    // Retry loop for 409 Conflict (another bot instance polling)
+    if let Some(task) =
+        prompt_inbox::start_prompt_inbox_polling(config.clone(), bot_handler.state.clone())
+    {
+        task.detach();
+    }
+
     let mut attempt = 0;
     loop {
         attempt += 1;
-        info!(attempt, "starting bot polling");
+        info!("starting bot polling: attempt={}", attempt);
 
-        let mut dispatcher = Dispatcher::builder(bot.clone(), handler.clone())
-            .dependencies(dptree::deps![handler_state.clone()])
-            .enable_ctrlc_handler()
-            .build();
+        LongPoll::new(tg.clone(), bot_handler.clone()).run().await;
 
-        dispatcher.dispatch().await;
-
-        // If we reach here, polling stopped. Check if we should retry.
-        if attempt >= MAX_CONFLICT_RETRIES {
-            warn!(attempts = attempt, "polling stopped after max retries");
+        if attempt >= MAX_POLL_RETRIES {
+            warn!("polling stopped after max retries: attempts={}", attempt);
             break;
         }
 
         info!(
+            "polling stopped, retrying after delay: attempt={} delay_secs={}",
             attempt,
-            delay_secs = CONFLICT_RETRY_DELAY.as_secs(),
-            "polling stopped, retrying after delay"
+            POLL_RETRY_DELAY.as_secs()
         );
-        tokio::time::sleep(CONFLICT_RETRY_DELAY).await;
+        smol::Timer::after(POLL_RETRY_DELAY).await;
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_chat_key_from_update_message() {
+        let update: Update = serde_json::from_str(
+            r#"{"update_id":1,"message":{"message_id":3,"date":1700000000,"chat":{"id":-1001,"type":"supergroup","title":"T","is_forum":true},"message_thread_id":7,"is_topic_message":true,"from":{"id":5,"is_bot":false,"first_name":"A"},"text":"hi"}}"#,
+        )
+        .expect("valid update json");
+        let UpdateType::Message(msg) = update.update_type else {
+            panic!("expected a message update")
+        };
+        assert_eq!(tg::chat_id(&msg), -1001);
+        assert_eq!(tg::thread_id(&msg), Some(7));
+        assert_eq!(tg::user_id(&msg), Some(5));
+        assert_eq!(tg::text(&msg), Some("hi"));
+    }
+
+    /// The bot's own username, as `getMe` reports it.
+    const ME: Option<&str> = Some("mauliebot");
+
+    /// Build a message; `entities` is the raw JSON of the `entities` field.
+    fn message(text: &str, entities: Option<&str>) -> Message {
+        let text = serde_json::to_string(text).expect("json text");
+        let entities = match entities {
+            Some(entities) => format!(r#","entities":{entities}"#),
+            None => String::new(),
+        };
+        serde_json::from_str(&format!(
+            r#"{{"message_id":1,"date":1700000000,"chat":{{"id":-1001,"type":"supergroup","title":"T","is_forum":true}},"message_thread_id":7,"is_topic_message":true,"from":{{"id":5,"is_bot":false,"first_name":"A"}},"text":{text}{entities}}}"#
+        ))
+        .expect("valid message json")
+    }
+
+    /// A message whose leading word Telegram marked as a `bot_command`.
+    fn command(text: &str) -> Message {
+        let length = text
+            .split_whitespace()
+            .next()
+            .map_or(0, |head| head.encode_utf16().count());
+        message(
+            text,
+            Some(&format!(
+                r#"[{{"type":"bot_command","offset":0,"length":{length}}}]"#
+            )),
+        )
+    }
+
+    #[test]
+    fn test_commands_parse() {
+        assert_eq!(
+            commands::Command::parse(&command("/model"), ME),
+            Some(commands::Command::Model)
+        );
+        assert_eq!(
+            commands::Command::parse(&command("/model@mauliebot gpt"), ME),
+            Some(commands::Command::Model)
+        );
+        assert_eq!(commands::Command::parse(&message("hello", None), ME), None);
+        assert_eq!(commands::Command::parse(&command("/nope"), ME), None);
+        assert_eq!(commands::Command::parse(&command("//new"), ME), None);
+        assert_eq!(commands::Command::parse(&command("/"), ME), None);
+        assert_eq!(
+            commands::Command::parse(&command("/NEW"), ME),
+            Some(commands::Command::New)
+        );
+    }
+
+    /// Only a `bot_command` entity makes a message a command: a prompt that
+    /// merely opens with a command word must reach pi, not `cmd_new`.
+    #[test]
+    fn test_commands_parse_requires_entity() {
+        for text in [
+            "new task please",
+            "new",
+            "abort please",
+            "help me",
+            "context?",
+        ] {
+            assert_eq!(
+                commands::Command::parse(&message(text, None), ME),
+                None,
+                "{text}"
+            );
+        }
+        assert_eq!(
+            commands::Command::parse(&command("/new"), ME),
+            Some(commands::Command::New)
+        );
+    }
+
+    /// A command addressed to another bot is not ours.
+    #[test]
+    fn test_commands_parse_recipient() {
+        assert_eq!(
+            commands::Command::parse(&command("/new@mauliebot"), ME),
+            Some(commands::Command::New)
+        );
+        assert_eq!(
+            commands::Command::parse(&command("/new@MAULIEBOT"), ME),
+            Some(commands::Command::New)
+        );
+        assert_eq!(
+            commands::Command::parse(&command("/new@otherbot"), ME),
+            None
+        );
+        // No `bot_command` entity: not a command at all.
+        assert_eq!(
+            commands::Command::parse(&message("/new@otherbot", None), ME),
+            None
+        );
+        // An unknown own username stays permissive instead of dropping every command.
+        assert_eq!(
+            commands::Command::parse(&command("/new@otherbot"), None),
+            Some(commands::Command::New)
+        );
+    }
 }

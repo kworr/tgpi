@@ -42,9 +42,9 @@ pub struct ExtensionStatus {
     pub method: Option<&'static str>,
 }
 
-/// Overall TelePi installation status.
+/// Overall tgpi installation status.
 #[derive(Debug, Clone)]
-pub struct TelePiStatus {
+pub struct TgpiStatus {
     pub version: String,
     pub config_path: Option<std::path::PathBuf>,
     pub service: Option<ServiceStatus>,

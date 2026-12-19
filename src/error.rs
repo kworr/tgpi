@@ -1,13 +1,16 @@
 use thiserror::Error;
 
-/// Top-level error type for TelePi.
+/// Top-level error type for tgpi.
 #[derive(Error, Debug)]
-pub enum TelePiError {
+pub enum TgpiError {
     #[error("missing required environment variable: {0}")]
     MissingEnv(&'static str),
 
     #[error("invalid configuration: {0}")]
     InvalidConfig(String),
+
+    #[error("invalid Telegram message text: {0}")]
+    InvalidMessage(String),
 
     #[error("telegram error: {0}")]
     Telegram(String),
@@ -32,34 +35,31 @@ pub enum TelePiError {
 
     #[error("serde error: {0}")]
     Serde(#[from] serde_json::Error),
-
-    #[error("{0}")]
-    Other(#[from] anyhow::Error),
 }
 
-impl From<teloxide::RequestError> for TelePiError {
-    fn from(err: teloxide::RequestError) -> Self {
-        TelePiError::Telegram(format!("{err}"))
+impl From<tgbot::api::ExecuteError> for TgpiError {
+    fn from(err: tgbot::api::ExecuteError) -> Self {
+        TgpiError::Telegram(format!("{err}"))
     }
 }
 
-pub type Result<T> = std::result::Result<T, TelePiError>;
+pub type Result<T> = std::result::Result<T, TgpiError>;
 
 /// Strip internal prefixes from error messages before showing to Telegram users.
-pub fn to_friendly_error(err: &TelePiError) -> String {
+pub fn to_friendly_error(err: &TgpiError) -> String {
     match err {
-        TelePiError::MissingEnv(name) => {
+        TgpiError::MissingEnv(name) => {
             format!("Missing required setting: `{name}`. Check your `.env` file.")
         }
-        TelePiError::InvalidConfig(msg) => format!("Configuration error: {msg}"),
-        TelePiError::Telegram(msg) => format!("Telegram error: {msg}"),
-        TelePiError::PiSession(msg) => format!("Session error: {msg}"),
-        TelePiError::PiProcess(msg) => format!("Pi process error: {msg}"),
-        TelePiError::Voice(msg) => format!("Voice error: {msg}"),
-        TelePiError::Install(msg) => format!("Install error: {msg}"),
-        TelePiError::Io(e) => format!("IO error: {e}"),
-        TelePiError::Http(e) => format!("Network error: {e}"),
-        TelePiError::Serde(e) => format!("Data format error: {e}"),
-        TelePiError::Other(e) => format!("{e}"),
+        TgpiError::InvalidConfig(msg) => format!("Configuration error: {msg}"),
+        TgpiError::InvalidMessage(msg) => format!("Message validation error: {msg}"),
+        TgpiError::Telegram(msg) => format!("Telegram error: {msg}"),
+        TgpiError::PiSession(msg) => format!("Session error: {msg}"),
+        TgpiError::PiProcess(msg) => format!("Pi process error: {msg}"),
+        TgpiError::Voice(msg) => format!("Voice error: {msg}"),
+        TgpiError::Install(msg) => format!("Install error: {msg}"),
+        TgpiError::Io(e) => format!("IO error: {e}"),
+        TgpiError::Http(e) => format!("Network error: {e}"),
+        TgpiError::Serde(e) => format!("Data format error: {e}"),
     }
 }
