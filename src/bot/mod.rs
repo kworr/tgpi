@@ -303,6 +303,15 @@ mod tests {
         );
     }
 
+    #[test]
+    fn test_commands_parse_rejects_nonzero_entity_offset() {
+        let msg = message(
+            "Explain /new before I use it",
+            Some(r#"[{"type":"bot_command","offset":8,"length":4}]"#),
+        );
+        assert_eq!(commands::Command::parse(&msg, ME), None);
+    }
+
     /// A command addressed to another bot is not ours.
     #[test]
     fn test_commands_parse_recipient() {

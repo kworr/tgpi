@@ -4,7 +4,7 @@ pub mod sessions;
 pub mod tree;
 
 use tgbot::api::Client;
-use tgbot::types::{BotCommand, Message, SetBotCommands};
+use tgbot::types::{BotCommand, Message, SetBotCommands, TextEntity};
 
 use crate::bot::handler::HandlerState;
 use crate::bot::tg;
@@ -45,13 +45,26 @@ impl Command {
 
     /// Parse a `/command` from a message, using Telegram's `bot_command` entity.
     ///
-    /// The entity is what makes the text a command: Telegram marks only a
-    /// leading `/word`, so an ordinary prompt such as `new task please` never
+    /// The entity is what makes the text a command: only an entity at offset
+    /// zero is accepted, so an ordinary prompt such as `Explain /new ...` never
     /// parses as [`Command::New`]. `me` is this bot's own username from
     /// `getMe`; it is compared with an explicit `@recipient`, so a command
     /// addressed to another bot in a shared chat stays a prompt for us.
     pub fn parse(msg: &Message, me: Option<&str>) -> Option<Command> {
-        let command = msg.get_text()?.get_bot_commands()?.into_iter().next()?;
+        let text = msg.get_text()?;
+        let commands = text.get_bot_commands()?.into_iter();
+        let positions = text.entities.as_ref()?.into_iter().filter_map(|entity| {
+            if let TextEntity::BotCommand(position) = entity {
+                Some(position)
+            } else {
+                None
+            }
+        });
+        // `get_bot_commands` drops entity positions. Pair the two iterators,
+        // which visit the same entities in the same order, and keep only offset zero.
+        let command = positions
+            .zip(commands)
+            .find_map(|(position, command)| (position.offset == 0).then_some(command))?;
         // An unknown own username keeps the permissive behaviour: a failed
         // `getMe` must not lock every command out.
         let addressed_to_us = match (&command.bot_name, me) {
