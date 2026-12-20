@@ -5,7 +5,7 @@ use log::warn;
 use tgbot::api::Client;
 use tgbot::types::{
     AnswerCallbackQuery, CallbackQuery, ForceReply, InlineKeyboardMarkup,
-    MaybeInaccessibleMessage, Message, MessageSender, ReplyMarkup, ReplyTo,
+    MaybeInaccessibleMessage, Message, ReplyMarkup,
 };
 
 use crate::bot::handler::HandlerState;
@@ -17,8 +17,6 @@ use crate::bot::transport::{ChatId, MessageId, ThreadId};
 use crate::error::TgpiError;
 use crate::format::escape_html;
 use crate::pi::cli_session::{CliSession, ModelInfo};
-
-const SEARCH_PROMPT_MARKER: &str = "Reply with a filter:";
 
 /// /model [filter] — show the model picker, filtered by `filter`.
 pub async fn cmd_model(
@@ -169,7 +167,7 @@ pub async fn handle_model_callback(
             }
             show_page(bot, query, &context, picker, page, state).await
         }
-        ModelCallback::Search(_) => open_search(bot, query, &context, thread_id).await,
+        ModelCallback::Search(_) => open_search(bot, query, &context, thread_id, state).await,
         ModelCallback::Refresh(_, generation) => {
             if !context.accessible {
                 answer(bot, query, "❌ This message can no longer be edited.").await?;
@@ -527,6 +525,7 @@ async fn open_search(
     query: &CallbackQuery,
     context: &CallbackContext,
     thread_id: Option<ThreadId>,
+    state: &HandlerState,
 ) -> crate::error::Result<()> {
     let _ = transport::send_in_with_markup(
         bot,
@@ -539,33 +538,37 @@ async fn open_search(
         ),
     )
     .await?;
+    state
+        .chat_state
+        .begin_search_reply(&crate::bot::state::chat_key(context.chat_id, thread_id))
+        .await;
     answer(bot, query, "Reply to the prompt with a filter").await?;
     Ok(())
 }
 
-/// Turn a filter reply into a new picker message instead of editing an old one.
+/// Consume one pending search reply and create a new picker message.
 pub async fn consume_filter_reply(bot: &Client, msg: &Message, state: &HandlerState) -> bool {
     if !tg::message_sender_allowed(msg, &state.config.telegram_allowed_user_ids, false) {
         return false;
     }
-    let Some(text) = tg::text(msg) else {
-        return false;
-    };
+    let chat_id = tg::chat_id(msg);
+    let thread_id = tg::thread_id(msg);
+    let key = crate::bot::state::chat_key(chat_id, thread_id);
+
+    // Commands and non-text messages leave search mode and use normal dispatch.
     if crate::bot::commands::Command::parse(msg, state.bot_username.as_deref()).is_some() {
+        state.chat_state.cancel_search_reply(&key).await;
         return false;
     }
-    let Some(ReplyTo::Message(replied)) = msg.reply_to.as_ref() else {
+    let Some(text) = tg::text(msg) else {
+        state.chat_state.cancel_search_reply(&key).await;
         return false;
     };
-    if !is_our_search_prompt(replied, state.bot_username.as_deref()) {
+
+    if !state.chat_state.take_search_reply(&key).await {
         return false;
     }
 
-    let chat_id = tg::chat_id(msg);
-    if tg::chat_id(replied) != chat_id {
-        return false;
-    }
-    let thread_id = tg::thread_id(msg).or_else(|| tg::thread_id(replied));
     let filter = if text.trim() == "-" {
         String::new()
     } else {
@@ -787,31 +790,6 @@ async fn delete_message_best_effort(bot: &Client, chat_id: ChatId, message_id: M
     }
 }
 
-/// Identify the bot's own search prompt without storing prompt state.
-fn is_our_search_prompt(msg: &Message, bot_username: Option<&str>) -> bool {
-    let Some(text) = tg::text(msg) else {
-        return false;
-    };
-    if !text.contains(SEARCH_PROMPT_MARKER) {
-        return false;
-    }
-    let MessageSender::User(user) = &msg.sender else {
-        return false;
-    };
-    if !user.is_bot {
-        return false;
-    }
-    match (bot_username, &user.username) {
-        (Some(expected), Some(actual)) => {
-            let expected = expected.trim_start_matches('@');
-            let actual = actual.to_string();
-            expected.eq_ignore_ascii_case(actual.trim_start_matches('@'))
-        }
-        (None, _) => true,
-        _ => false,
-    }
-}
-
 /// Acknowledge a callback without displaying a toast.
 async fn answer_silent(bot: &Client, query: &CallbackQuery) {
     let _ = bot
@@ -1015,13 +993,4 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn search_prompt_must_belong_to_our_bot() {
-        let prompt: Message = serde_json::from_str(
-            r#"{"message_id":1,"date":1700000000,"chat":{"id":-1001,"type":"supergroup","title":"T","is_forum":true},"from":{"id":99,"is_bot":true,"first_name":"Bot","username":"mauliebot"},"text":"🔍 Reply with a filter: part of provider/model."}"#,
-        )
-        .unwrap();
-        assert!(is_our_search_prompt(&prompt, Some("mauliebot")));
-        assert!(!is_our_search_prompt(&prompt, Some("otherbot")));
-    }
 }

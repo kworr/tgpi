@@ -89,7 +89,7 @@ impl BotHandler {
             return;
         }
 
-        // A reply to the /model search prompt is a filter, never a prompt for pi.
+        // A pending /model search consumes one user text message as a filter.
         if commands::model::consume_filter_reply(&self.tg, msg, &self.state).await {
             return;
         }
