@@ -199,6 +199,17 @@ async fn select_model(
     state: &HandlerState,
     silent: bool,
 ) -> crate::error::Result<()> {
+    if !callback_fits_model_id(&model_id) {
+        selection_answer(
+            bot,
+            query,
+            "❌ Model ID is too long for Telegram callbacks.",
+            silent,
+        )
+        .await?;
+        return Ok(());
+    }
+
     // Keep selection ordered with redraw/recovery operations. The readback is
     // deliberately local: it does not claim provider-level confirmation.
     let _operation = state.picker_cache.lock_operation().await;
@@ -418,6 +429,8 @@ async fn refresh_picker(
             return Ok(());
         }
     };
+    let (models, skipped) = partition_models(models);
+    report_skipped_models(bot, context.chat_id, &skipped).await;
     preview.models = models.clone();
 
     let operation = state.picker_cache.lock_operation().await;
@@ -576,6 +589,34 @@ pub async fn consume_filter_reply(bot: &Client, msg: &Message, state: &HandlerSt
     true
 }
 
+/// Whether a model ID fits in Telegram's callback data limit.
+fn callback_fits_model_id(model_id: &str) -> bool {
+    ModelCallback::pick(model_id).encode().is_ok()
+}
+
+/// Split the catalog into models that can be selected and IDs that must be reported.
+fn partition_models(models: Vec<ModelInfo>) -> (Vec<ModelInfo>, Vec<String>) {
+    let (selectable, skipped): (Vec<_>, Vec<_>) = models
+        .into_iter()
+        .partition(|model| callback_fits_model_id(&model.to_string()));
+    let skipped = skipped.iter().map(|model| model.to_string()).collect();
+    (selectable, skipped)
+}
+
+/// Report models omitted from the selector in the chat's General topic.
+async fn report_skipped_models(bot: &Client, chat_id: ChatId, skipped: &[String]) {
+    if skipped.is_empty() {
+        return;
+    }
+    let text = format!(
+        "❌ Skipped models with IDs too long for Telegram callbacks:\n{}",
+        skipped.join("\n")
+    );
+    if let Err(e) = transport::send_error(bot, chat_id, None, &text).await {
+        warn!("failed to report skipped model IDs: error={e}");
+    }
+}
+
 /// Send and cache a new picker message.
 async fn send_picker(
     bot: &Client,
@@ -586,14 +627,16 @@ async fn send_picker(
     models: Vec<ModelInfo>,
     filter: String,
 ) -> crate::error::Result<()> {
+    let (models, skipped) = partition_models(models);
+    report_skipped_models(bot, chat_id, &skipped).await;
+
     if models.is_empty() {
-        transport::send_in_html(
-            bot,
-            chat_id,
-            thread_id,
-            "🤖 <code>pi --list-models</code> reported no models.",
-        )
-        .await?;
+        let message = if skipped.is_empty() {
+            "🤖 <code>pi --list-models</code> reported no models."
+        } else {
+            "❌ No selectable models remain after skipping IDs too long for Telegram callbacks."
+        };
+        transport::send_in_html(bot, chat_id, thread_id, message).await?;
         return Ok(());
     }
     let picker = ModelPicker::new(models, filter, 0, thread_id);
@@ -879,6 +922,18 @@ mod tests {
             page,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn models_with_oversized_callbacks_are_skipped() {
+        let short = model("groq", "a");
+        let long_name = "x".repeat(100);
+        let long = model("groq", &long_name);
+        let (selectable, skipped) = partition_models(vec![short, long]);
+
+        assert_eq!(selectable.len(), 1);
+        assert_eq!(selectable[0].to_string(), "groq/a");
+        assert_eq!(skipped, vec![format!("groq/{long_name}")]);
     }
 
     #[test]
