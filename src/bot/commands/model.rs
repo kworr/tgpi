@@ -642,6 +642,7 @@ fn skipped_report_chunks(text: &str) -> Vec<String> {
 }
 
 /// Send and cache a new picker message.
+/// Returns whether a picker was created, or `false` after an empty-catalogue report.
 async fn send_picker(
     bot: &Client,
     chat_id: ChatId,
@@ -650,7 +651,7 @@ async fn send_picker(
     current: &str,
     models: Vec<ModelInfo>,
     filter: String,
-) -> crate::error::Result<()> {
+) -> crate::error::Result<bool> {
     let (models, skipped) = partition_models(models);
     report_skipped_models(bot, chat_id, &skipped).await;
 
@@ -661,7 +662,7 @@ async fn send_picker(
             "❌ No selectable models remain after skipping IDs too long for Telegram callbacks."
         };
         transport::send_in_html(bot, chat_id, thread_id, message).await?;
-        return Ok(());
+        return Ok(false);
     }
     let picker = ModelPicker::new(models, filter, 0, thread_id);
     let (text, markup) = view(&picker, current)?;
@@ -670,7 +671,7 @@ async fn send_picker(
         .picker_cache
         .insert(chat_id, sent.id, thread_id, picker)
         .await;
-    Ok(())
+    Ok(true)
 }
 
 /// Replace an expired picker with a fresh message.
@@ -705,9 +706,27 @@ async fn recover_picker(
     }
 
     // Send first so a rendering/transport failure leaves the old picker intact.
-    if let Err(e) = send_picker(bot, context.chat_id, thread_id, state, &current, models, filter).await {
+    let created = match send_picker(
+        bot,
+        context.chat_id,
+        thread_id,
+        state,
+        &current,
+        models,
+        filter,
+    )
+    .await
+    {
+        Ok(created) => created,
+        Err(e) => {
+            drop(operation);
+            answer(bot, query, &format!("❌ Could not create picker: {e}")).await?;
+            return Ok(());
+        }
+    };
+    if !created {
         drop(operation);
-        answer(bot, query, &format!("❌ Could not create picker: {e}")).await?;
+        answer(bot, query, "❌ Picker expired. Use /model again.").await?;
         return Ok(());
     }
     state
