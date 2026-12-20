@@ -155,7 +155,9 @@ pub async fn handle_model_callback(
                 return Ok(());
             }
             let Some(picker) = cached else {
-                return recover_picker(bot, query, &context, thread_id, String::new(), state).await;
+                // The filter is only available in the cached picker.
+                answer(bot, query, "❌ Picker expired. Use /model again.").await?;
+                return Ok(());
             };
             if picker.generation != generation {
                 answer(bot, query, "❌ Picker changed. Use /model again.").await?;
@@ -174,7 +176,9 @@ pub async fn handle_model_callback(
                 return Ok(());
             }
             let Some(picker) = cached else {
-                return recover_picker(bot, query, &context, thread_id, String::new(), state).await;
+                // The filter is only available in the cached picker.
+                answer(bot, query, "❌ Picker expired. Use /model again.").await?;
+                return Ok(());
             };
             if picker.generation != generation {
                 answer(bot, query, "❌ Picker changed. Use /model again.").await?;
