@@ -111,14 +111,17 @@ pub async fn handle_model_callback(
     };
     let retired = cached.as_ref().is_some_and(|picker| picker.retired);
 
-    // Selection is deliberately independent of the picker cache. If the source
-    // message is unavailable, selection and cleanup are best-effort and silent.
+    // Selection does not require a cached picker when the target is known.
+    // Unknown inaccessible context is rejected instead of selecting General.
     if let ModelCallback::Pick(_, model_id) = &callback {
         let Some(context) = context else {
             answer_silent(bot, query).await;
             return Ok(());
         };
-        let thread_id = context.thread_for_selection(cached.as_ref());
+        let Some(thread_id) = context.resolved_thread(cached.as_ref()) else {
+            answer(bot, query, "❌ Picker expired. Use /model again.").await?;
+            return Ok(());
+        };
         let silent = selection_silent(&context, cached.as_ref());
         return select_model(
             bot,
@@ -858,18 +861,8 @@ impl CallbackContext {
         }
     }
 
-    /// Resolve a topic for best-effort selection. If an inaccessible message has
-    /// no cached topic, use the chat's General session rather than showing recovery UI.
-    fn thread_for_selection(&self, cached: Option<&ModelPicker>) -> Option<ThreadId> {
-        if self.accessible {
-            self.thread_id
-        } else {
-            cached.map(|picker| picker.thread_id).unwrap_or(None)
-        }
-    }
-
-    /// Returns the known thread, or `None` when an inaccessible message has no
-    /// cached context from which to recover it. The inner `None` means General.
+    /// Returns `Some(thread)` for a known topic, `Some(None)` for known General,
+    /// and `None` for unknown context.
     fn resolved_thread(&self, cached: Option<&ModelPicker>) -> Option<Option<ThreadId>> {
         if self.accessible {
             Some(self.thread_id)
@@ -965,8 +958,18 @@ mod tests {
         assert_eq!(context.message_id, 7);
         assert_eq!(context.resolved_thread(None), None);
 
+        let general_picker = ModelPicker::new(vec![], String::new(), 0, None);
+        assert_eq!(context.resolved_thread(Some(&general_picker)), Some(None));
+
         let picker = ModelPicker::new(vec![], String::new(), 0, Some(9));
         assert_eq!(context.resolved_thread(Some(&picker)), Some(Some(9)));
+
+        let accessible_general = CallbackContext {
+            thread_id: None,
+            accessible: true,
+            ..context
+        };
+        assert_eq!(accessible_general.resolved_thread(None), Some(None));
     }
 
     #[test]
