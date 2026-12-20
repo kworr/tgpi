@@ -50,12 +50,22 @@ pub struct BotChatState {
     inner: Arc<Mutex<BotChatStateInner>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchReplyToken(u64);
+
+#[derive(Debug)]
+struct SearchReplyWait {
+    token: SearchReplyToken,
+    expires_at: Instant,
+}
+
 #[derive(Debug, Default)]
 struct BotChatStateInner {
     statuses: HashMap<ChatKey, ChatStatus>,
     last_prompts: HashMap<ChatKey, String>,
     /// Presence means WaitingForSearchReply; absence means Normal.
-    search_waiting: HashMap<ChatKey, Instant>,
+    search_waiting: HashMap<ChatKey, SearchReplyWait>,
+    next_search_reply_token: u64,
 }
 
 impl BotChatState {
@@ -66,13 +76,20 @@ impl BotChatState {
     }
 
     /// Wait for one search reply in this chat and topic.
-    pub async fn begin_search_reply(&self, key: &ChatKey) {
+    pub async fn begin_search_reply(&self, key: &ChatKey) -> SearchReplyToken {
         let mut inner = self.inner.lock().await;
         let now = Instant::now();
         Self::purge_search_replies(&mut inner, now);
-        inner
-            .search_waiting
-            .insert(key.clone(), now + SEARCH_REPLY_TTL);
+        inner.next_search_reply_token = inner.next_search_reply_token.wrapping_add(1);
+        let token = SearchReplyToken(inner.next_search_reply_token);
+        inner.search_waiting.insert(
+            key.clone(),
+            SearchReplyWait {
+                token,
+                expires_at: now + SEARCH_REPLY_TTL,
+            },
+        );
+        token
     }
 
     /// Consume the pending search reply, if it has not expired.
@@ -87,10 +104,22 @@ impl BotChatState {
         self.inner.lock().await.search_waiting.remove(key);
     }
 
+    /// Cancel a failed request without removing a newer request's wait.
+    pub async fn cancel_search_reply_if_owner(&self, key: &ChatKey, token: SearchReplyToken) {
+        let mut inner = self.inner.lock().await;
+        if inner
+            .search_waiting
+            .get(key)
+            .is_some_and(|wait| wait.token == token)
+        {
+            inner.search_waiting.remove(key);
+        }
+    }
+
     fn purge_search_replies(inner: &mut BotChatStateInner, now: Instant) {
         inner
             .search_waiting
-            .retain(|_, expires_at| *expires_at > now);
+            .retain(|_, wait| wait.expires_at > now);
     }
 
     pub async fn status(&self, key: &ChatKey) -> ChatStatus {
@@ -166,18 +195,37 @@ mod tests {
     }
 
     #[test]
+    fn stale_search_reply_cancellation_preserves_new_wait() {
+        smol::block_on(async {
+            let state = BotChatState::new();
+            let key = chat_key(1, None);
+
+            let stale = state.begin_search_reply(&key).await;
+            let current = state.begin_search_reply(&key).await;
+            assert_ne!(stale, current);
+            state.cancel_search_reply_if_owner(&key, stale).await;
+            assert!(state.take_search_reply(&key).await);
+
+            let current = state.begin_search_reply(&key).await;
+            state.cancel_search_reply_if_owner(&key, current).await;
+            assert!(!state.take_search_reply(&key).await);
+        });
+    }
+
+    #[test]
     fn search_reply_expires_and_can_be_cancelled() {
         smol::block_on(async {
             let state = BotChatState::new();
             let key = chat_key(1, None);
 
             state.begin_search_reply(&key).await;
-            state
-                .inner
-                .lock()
-                .await
-                .search_waiting
-                .insert(key.clone(), Instant::now() - Duration::from_secs(1));
+            state.inner.lock().await.search_waiting.insert(
+                key.clone(),
+                SearchReplyWait {
+                    token: SearchReplyToken(0),
+                    expires_at: Instant::now() - Duration::from_secs(1),
+                },
+            );
             assert!(!state.take_search_reply(&key).await);
 
             state.begin_search_reply(&key).await;

@@ -537,7 +537,7 @@ async fn open_search(
     state: &HandlerState,
 ) -> crate::error::Result<()> {
     let key = crate::bot::state::chat_key(context.chat_id, thread_id);
-    state.chat_state.begin_search_reply(&key).await;
+    let search_reply_token = state.chat_state.begin_search_reply(&key).await;
     if let Err(e) = transport::send_in_with_markup(
         bot,
         context.chat_id,
@@ -550,7 +550,10 @@ async fn open_search(
     )
     .await
     {
-        state.chat_state.cancel_search_reply(&key).await;
+        state
+            .chat_state
+            .cancel_search_reply_if_owner(&key, search_reply_token)
+            .await;
         return Err(e.into());
     }
     answer(bot, query, "Reply to the prompt with a filter").await?;
