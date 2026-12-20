@@ -11,6 +11,7 @@ use tgbot::types::{
 use crate::bot::handler::HandlerState;
 use crate::bot::keyboard::{self, ModelCallback};
 use crate::bot::picker::{ModelPicker, RefreshError};
+use crate::bot::progress::split_escaped;
 use crate::bot::tg;
 use crate::bot::transport;
 use crate::bot::transport::{ChatId, MessageId, ThreadId};
@@ -625,9 +626,19 @@ async fn report_skipped_models(bot: &Client, chat_id: ChatId, skipped: &[String]
         "❌ Skipped models with IDs too long for Telegram callbacks:\n{}",
         skipped.join("\n")
     );
-    if let Err(e) = transport::send_error(bot, chat_id, None, &text).await {
-        warn!("failed to report skipped model IDs: error={e}");
+    for chunk in skipped_report_chunks(&text) {
+        if let Err(e) = transport::send_error(bot, chat_id, None, &chunk).await {
+            warn!("failed to report skipped model IDs: error={e}");
+        }
     }
+}
+
+fn skipped_report_chunks(text: &str) -> Vec<String> {
+    // Leave room for the wrapper added by send_error.
+    split_escaped(
+        text,
+        transport::TELEGRAM_MESSAGE_LIMIT - "<pre></pre>".len(),
+    )
 }
 
 /// Send and cache a new picker message.
@@ -912,6 +923,22 @@ mod tests {
         assert_eq!(selectable.len(), 1);
         assert_eq!(selectable[0].to_string(), "groq/a");
         assert_eq!(skipped, vec![format!("groq/{long_name}")]);
+    }
+
+    #[test]
+    fn skipped_report_chunks_fit_formatted_messages() {
+        let text = format!(
+            "❌ Skipped models with IDs too long for Telegram callbacks:\n{}",
+            vec!["x".repeat(105); 40].join("\n")
+        );
+        let chunks = skipped_report_chunks(&text);
+
+        assert!(chunks.len() > 1);
+        assert_eq!(chunks.concat(), text);
+        for chunk in chunks {
+            let formatted = crate::format::preformatted(&chunk).unwrap();
+            assert!(formatted.len() <= transport::TELEGRAM_MESSAGE_LIMIT);
+        }
     }
 
     #[test]

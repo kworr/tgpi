@@ -179,7 +179,7 @@ pub fn push_tail(tail: &mut Vec<String>, output: &str) {
 
 /// Split raw text into chunks whose escaped form fits `limit` bytes, preferring
 /// a line break when there is one.
-fn split_escaped(text: &str, limit: usize) -> Vec<String> {
+pub(crate) fn split_escaped(text: &str, limit: usize) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut start = 0;
     while start < text.len() {
