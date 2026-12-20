@@ -4,19 +4,21 @@
 use log::warn;
 use tgbot::api::Client;
 use tgbot::types::{
-    AnswerCallbackQuery, CallbackQuery, ForceReply, InlineKeyboardMarkup, Message, ReplyMarkup,
-    ReplyTo,
+    AnswerCallbackQuery, CallbackQuery, ForceReply, InlineKeyboardMarkup,
+    MaybeInaccessibleMessage, Message, MessageSender, ReplyMarkup, ReplyTo,
 };
 
-use crate::bot::handler::{HandlerState, ModelPicker};
-use crate::bot::keyboard::{self, CB_PAGE, CB_PICK, CB_REFRESH, CB_SEARCH};
+use crate::bot::handler::HandlerState;
+use crate::bot::keyboard::{self, ModelCallback};
+use crate::bot::picker::{ModelPicker, RefreshError};
 use crate::bot::tg;
 use crate::bot::transport;
+use crate::bot::transport::{ChatId, MessageId, ThreadId};
+use crate::error::TgpiError;
 use crate::format::escape_html;
 use crate::pi::cli_session::{CliSession, ModelInfo};
 
-/// Search prompts kept valid at once; an older one is dropped from the list.
-const MAX_SEARCH_PROMPTS: usize = 3;
+const SEARCH_PROMPT_MARKER: &str = "Reply with a filter:";
 
 /// /model [filter] — show the model picker, filtered by `filter`.
 pub async fn cmd_model(
@@ -24,6 +26,12 @@ pub async fn cmd_model(
     msg: &Message,
     state: &HandlerState,
 ) -> crate::error::Result<()> {
+    if !tg::message_sender_allowed(msg, &state.config.telegram_allowed_user_ids, false) {
+        transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), "⛔ You are not authorized.")
+            .await?;
+        return Ok(());
+    }
+
     let chat_id = tg::chat_id(msg);
     let thread_id = tg::thread_id(msg);
     let key = crate::bot::state::chat_key(chat_id, thread_id);
@@ -44,21 +52,9 @@ pub async fn cmd_model(
         .unwrap_or_else(|| "default".to_string());
 
     let filter = command_filter(tg::text(msg).unwrap_or_default());
-
     let models = match CliSession::list_models().await {
-        Ok(models) if !models.is_empty() => models,
-        Ok(_) => {
-            transport::send_in_html(
-                bot,
-                chat_id,
-                thread_id,
-                "🤖 <code>pi --list-models</code> reported no models.".to_string(),
-            )
-            .await?;
-            return Ok(());
-        }
+        Ok(models) => models,
         Err(e) => {
-            // Without the list the picker cannot work; still show what is set.
             transport::send_in_html(
                 bot,
                 chat_id,
@@ -76,20 +72,19 @@ pub async fn cmd_model(
         }
     };
 
-    let mut picker = ModelPicker {
-        models,
-        filter,
-        ..Default::default()
-    };
-    let (text, markup) = view(&picker, &current);
-    let sent = transport::send_in_markup(bot, chat_id, thread_id, text, markup).await?;
-    picker.message_id = Some(sent.id);
-    state.set_model_picker(chat_id, thread_id, picker).await;
-
+    if let Err(e) = send_picker(bot, chat_id, thread_id, state, &current, models, filter).await {
+        transport::send_in_html(
+            bot,
+            chat_id,
+            thread_id,
+            format!("❌ Could not create model picker: {}", escape_html(&e.to_string())),
+        )
+        .await?;
+    }
     Ok(())
 }
 
-/// Handle every picker callback: pick a model, change page, open search.
+/// Handle every picker callback: pick a model, change page, open search, or refresh.
 pub async fn handle_model_callback(
     bot: &Client,
     query: &CallbackQuery,
@@ -101,238 +96,424 @@ pub async fn handle_model_callback(
     }
 
     let Some(data) = query.data.clone() else {
+        answer(bot, query, "❌ Invalid callback.").await?;
         return Ok(());
     };
-    let message = match query.message.as_ref() {
-        Some(tgbot::types::MaybeInaccessibleMessage::Message(m)) => m.as_ref(),
-        _ => return Ok(()),
+    let callback = match ModelCallback::decode(&data) {
+        Ok(callback) => callback,
+        Err(_) => {
+            answer(bot, query, "❌ Invalid callback.").await?;
+            return Ok(());
+        }
     };
-    let chat_id = tg::chat_id(message);
-    let thread_id = tg::thread_id(message);
+    let context = CallbackContext::from_query(query);
+    let cached = match &context {
+        Some(context) => state.picker_cache.get(context.chat_id, context.message_id).await,
+        None => None,
+    };
+    let retired = cached.as_ref().is_some_and(|picker| picker.retired);
 
-    if data == CB_SEARCH {
-        return open_search(bot, query, message, chat_id, thread_id, state).await;
-    }
-    if data == CB_REFRESH {
-        return refresh_picker(bot, query, message, chat_id, thread_id, state).await;
-    }
-    if let Some(rest) = data.strip_prefix(CB_PAGE) {
-        let Ok(page) = rest.parse::<usize>() else {
+    // Selection is deliberately independent of the picker cache. If the source
+    // message is unavailable, selection and cleanup are best-effort and silent.
+    if let ModelCallback::Pick(_, model_id) = &callback {
+        let Some(context) = context else {
+            answer_silent(bot, query).await;
             return Ok(());
         };
-        return show_page(bot, query, message, chat_id, thread_id, page, state).await;
-    }
-    // Prefix order matters: `model_p…` must be checked before `model_`.
-    let Some(index) = data
-        .strip_prefix(CB_PICK)
-        .and_then(|s| s.parse::<usize>().ok())
-    else {
-        return Ok(());
-    };
-
-    let Some(picker) = state.model_picker(chat_id, thread_id).await else {
-        answer(bot, query, "❌ Model list expired. Use /model again.").await?;
-        return Ok(());
-    };
-    let matches: Vec<&ModelInfo> = matching(&picker);
-    let Some(model) = matches.get(index).copied() else {
-        answer(bot, query, "❌ Invalid model selection.").await?;
-        return Ok(());
-    };
-
-    let model_id = model.to_string();
-    let ctx =
-        crate::bot::state::chat_key_to_context(&crate::bot::state::chat_key(chat_id, thread_id));
-    let session = match state.sessions.get_or_create(&ctx).await {
-        Ok(s) => s,
-        Err(e) => {
-            answer(bot, query, &format!("❌ Session error: {e}")).await?;
-            return Ok(());
-        }
-    };
-
-    match session.set_model(&model_id).await {
-        Ok(()) => {
-            answer(bot, query, &format!("✅ Model switched to {model_id}")).await?;
-            // Drop the keyboard: the picker is done.
-            let _ = transport::edit_text_markup(
-                bot,
-                chat_id,
-                message.id,
-                &format!(
-                    "🤖 <b>Model switched to:</b> <code>{}</code>",
-                    escape_html(&model_id)
-                ),
-                InlineKeyboardMarkup::default(),
-            )
-            .await;
-        }
-        Err(e) => {
-            answer(bot, query, &format!("❌ Failed to switch model: {e}")).await?;
-        }
+        let thread_id = context.thread_for_selection(cached.as_ref());
+        let silent = !context.accessible || cached.is_none() || retired;
+        return select_model(
+            bot,
+            query,
+            &context,
+            thread_id,
+            model_id.clone(),
+            state,
+            silent,
+        )
+        .await;
     }
 
-    Ok(())
+    let Some(context) = context else {
+        answer(bot, query, "❌ Callback message is unavailable.").await?;
+        return Ok(());
+    };
+    if retired {
+        answer(bot, query, "❌ Picker closed. Use /model again.").await?;
+        return Ok(());
+    }
+    let Some(thread_id) = context.resolved_thread(cached.as_ref()) else {
+        answer(bot, query, "❌ Picker expired. Use /model again.").await?;
+        return Ok(());
+    };
+
+    match callback {
+        ModelCallback::Pick(..) => unreachable!(),
+        ModelCallback::Page(_, generation, page) => {
+            if !context.accessible {
+                answer(bot, query, "❌ This message can no longer be edited.").await?;
+                return Ok(());
+            }
+            let Some(picker) = cached else {
+                return recover_picker(bot, query, &context, thread_id, String::new(), state).await;
+            };
+            if picker.generation != generation {
+                answer(bot, query, "❌ Picker changed. Use /model again.").await?;
+                return Ok(());
+            }
+            if picker.refreshing {
+                answer(bot, query, "🔄 Refresh already in progress").await?;
+                return Ok(());
+            }
+            show_page(bot, query, &context, picker, page, state).await
+        }
+        ModelCallback::Search(_) => open_search(bot, query, &context, thread_id).await,
+        ModelCallback::Refresh(_, generation) => {
+            if !context.accessible {
+                answer(bot, query, "❌ This message can no longer be edited.").await?;
+                return Ok(());
+            }
+            let Some(picker) = cached else {
+                return recover_picker(bot, query, &context, thread_id, String::new(), state).await;
+            };
+            if picker.generation != generation {
+                answer(bot, query, "❌ Picker changed. Use /model again.").await?;
+                return Ok(());
+            }
+            if picker.refreshing {
+                answer(bot, query, "🔄 Refresh already in progress").await?;
+                return Ok(());
+            }
+            refresh_picker(bot, query, &context, picker, state).await
+        }
+    }
 }
 
-/// Force-refresh pi's model catalogs and redraw the picker.
-async fn refresh_picker(
+/// Select a model by its stable ID, then verify tgpi's locally stored selection.
+async fn select_model(
     bot: &Client,
     query: &CallbackQuery,
-    message: &Message,
-    chat_id: i64,
-    thread_id: Option<i64>,
+    context: &CallbackContext,
+    thread_id: Option<ThreadId>,
+    model_id: String,
     state: &HandlerState,
+    silent: bool,
 ) -> crate::error::Result<()> {
-    match state
-        .begin_model_refresh(chat_id, thread_id, message.id)
-        .await
-    {
-        None => {
-            answer(bot, query, "❌ Model list expired. Use /model again.").await?;
+    // Keep selection ordered with redraw/recovery operations. The readback is
+    // deliberately local: it does not claim provider-level confirmation.
+    let _operation = state.picker_cache.lock_operation().await;
+    let models = match CliSession::list_models().await {
+        Ok(models) => models,
+        Err(e) => {
+            selection_answer(bot, query, &format!("❌ Could not list models: {e}"), silent).await?;
             return Ok(());
         }
-        Some(false) => {
-            answer(bot, query, "🔄 Refresh already in progress").await?;
-            return Ok(());
-        }
-        Some(true) => {}
-    }
-
-    if let Err(e) = answer(bot, query, "🔄 Refreshing model catalogs…").await {
-        state
-            .finish_model_refresh(chat_id, thread_id, None)
-            .await;
-        return Err(e);
-    }
-
-    let (models, error) = match CliSession::refresh_models().await {
-        Ok(models) => (Some(models), None),
-        Err(error) => (None, Some(error)),
     };
-    let picker = state
-        .finish_model_refresh(chat_id, thread_id, models)
+    if !models.iter().any(|model| model.to_string() == model_id.as_str()) {
+        selection_answer(bot, query, "❌ Model is no longer available.", silent).await?;
+        return Ok(());
+    }
+
+    let key = crate::bot::state::chat_key(context.chat_id, thread_id);
+    let ctx = crate::bot::state::chat_key_to_context(&key);
+    let session = match state.sessions.get_or_create(&ctx).await {
+        Ok(session) => session,
+        Err(e) => {
+            selection_answer(bot, query, &format!("❌ Session error: {e}"), silent).await?;
+            return Ok(());
+        }
+    };
+    if let Err(e) = session.set_model(&model_id).await {
+        selection_answer(bot, query, &format!("❌ Failed to switch model: {e}"), silent).await?;
+        return Ok(());
+    }
+    if session.selected_model().await.as_deref() != Some(model_id.as_str()) {
+        selection_answer(bot, query, "❌ Model did not change.", silent).await?;
+        return Ok(());
+    }
+
+    state
+        .picker_cache
+        .retire(context.chat_id, context.message_id, thread_id)
         .await;
-
-    if let Some(error) = error {
-        transport::send_in_html(
-            bot,
-            chat_id,
-            thread_id,
-            format!(
-                "❌ Could not refresh models: {}\nUse the cached list or try again.",
-                escape_html(&error.to_string())
-            ),
-        )
-        .await?;
-        return Ok(());
-    }
-
-    let Some(picker) = picker else {
-        // The picker was closed while the refresh was running.
-        return Ok(());
-    };
-    let current = current_model(message, state).await;
-    let (body, markup) = view(&picker, &current);
-    transport::edit_text_markup(bot, chat_id, message.id, &body, markup).await?;
+    delete_message_best_effort(bot, context.chat_id, context.message_id).await;
+    selection_answer(bot, query, &format!("✅ Model switched to {model_id}"), silent).await?;
     Ok(())
 }
 
-/// Set the filter from a reply to the search prompt.
-///
-/// Returns `true` when the message was a filter reply and must not reach pi.
-/// Only a reply to the prompt the bot posted for this chat counts, so an
-/// ordinary prompt is never swallowed.
-pub async fn consume_filter_reply(bot: &Client, msg: &Message, state: &HandlerState) -> bool {
-    if !tg::message_sender_allowed(msg, &state.config.telegram_allowed_user_ids, false) {
-        return false;
-    }
-
-    let Some(text) = tg::text(msg) else {
-        return false;
-    };
-    // A command typed as a reply still runs as a command.
-    if crate::bot::commands::Command::parse(msg, state.bot_username.as_deref()).is_some() {
-        return false;
-    }
-    let Some(reply_to) = reply_to_id(msg) else {
-        return false;
-    };
-    let chat_id = tg::chat_id(msg);
-    let thread_id = tg::thread_id(msg);
-    let Some(mut picker) = state.model_picker(chat_id, thread_id).await else {
-        return false;
-    };
-    if !picker.prompt_ids.contains(&reply_to) {
-        return false;
-    }
-
-    // Every prompt for this chat is answered now.
-    picker.prompt_ids.clear();
-    // A lone dash clears the filter, so the keyboard can go back to the full list.
-    let filter = text.trim();
-    picker.filter = if filter == "-" {
-        String::new()
-    } else {
-        filter.to_string()
-    };
-    picker.page = 0;
-    let current = current_model(msg, state).await;
-    let (body, markup) = view(&picker, &current);
-    let Some(message_id) = picker.message_id else {
-        return false;
-    };
-    state.set_model_picker(chat_id, thread_id, picker).await;
-    if let Err(e) = transport::edit_text_markup(bot, chat_id, message_id, &body, markup).await {
-        warn!("failed to redraw model picker: error={}", e);
-    }
-    true
-}
-
-/// Render page `page` of the picker into the message the callback came from.
+/// Change the page of the picker that owns the callback's source message.
 async fn show_page(
     bot: &Client,
     query: &CallbackQuery,
-    message: &Message,
-    chat_id: i64,
-    thread_id: Option<i64>,
+    context: &CallbackContext,
+    picker: ModelPicker,
     page: usize,
     state: &HandlerState,
 ) -> crate::error::Result<()> {
-    let Some(mut picker) = state.model_picker(chat_id, thread_id).await else {
-        answer(bot, query, "❌ Model list expired. Use /model again.").await?;
+    if !context.accessible {
+        answer(bot, query, "❌ This message can no longer be edited.").await?;
         return Ok(());
+    }
+
+    // Recheck and edit/update while other picker mutations are excluded. If the
+    // edit fails, the cache is untouched; if the update fails afterward, recover
+    // by replacing the message rather than leaving the two states inconsistent.
+    let operation = state.picker_cache.lock_operation().await;
+    let Some(cached_picker) = state.picker_cache.get(context.chat_id, context.message_id).await else {
+        drop(operation);
+        return recover_picker(
+            bot,
+            query,
+            context,
+            context.thread_id,
+            picker.filter,
+            state,
+        )
+        .await;
     };
-    picker.page = page;
-    picker.message_id = Some(message.id);
+    if cached_picker.retired {
+        answer(bot, query, "❌ Picker closed. Use /model again.").await?;
+        return Ok(());
+    }
+    if cached_picker.generation != picker.generation {
+        answer(bot, query, "❌ Picker changed. Use /model again.").await?;
+        return Ok(());
+    }
+    if cached_picker.refreshing {
+        answer(bot, query, "🔄 Refresh already in progress").await?;
+        return Ok(());
+    }
 
-    let current = current_model(message, state).await;
-    let (body, markup) = view(&picker, &current);
-    let (page, _, _, total_pages) = keyboard::page_slice(matching(&picker).len(), picker.page);
-    state.set_model_picker(chat_id, thread_id, picker).await;
+    let expected_generation = cached_picker.generation;
+    let mut preview = cached_picker.clone();
+    preview.page = page;
+    preview.generation = expected_generation.wrapping_add(1);
+    let (page, _, _, total_pages) = keyboard::page_slice(matching(&preview).len(), preview.page);
+    preview.page = page;
+    let current = current_model(context.chat_id, context.thread_id, state).await;
+    let (text, markup) = match view(&preview, &current) {
+        Ok(view) => view,
+        Err(e) => {
+            answer(bot, query, &format!("❌ {e}")).await?;
+            return Ok(());
+        }
+    };
+    if let Err(e) = transport::edit_text_markup(
+        bot,
+        context.chat_id,
+        context.message_id,
+        &text,
+        markup,
+    )
+    .await
+    {
+        answer(bot, query, &format!("❌ Could not update picker: {e}")).await?;
+        return Ok(());
+    }
 
-    transport::edit_text_markup(bot, chat_id, message.id, &body, markup).await?;
-    answer(bot, query, &format!("Page {}/{}", page + 1, total_pages)).await?;
+    if state
+        .picker_cache
+        .update(context.chat_id, context.message_id, expected_generation, |picker| {
+            picker.page = page;
+        })
+        .await
+        .is_err()
+    {
+        drop(operation);
+        return recover_picker(
+            bot,
+            query,
+            context,
+            context.thread_id,
+            cached_picker.filter,
+            state,
+        )
+        .await;
+    }
+
+    drop(operation);
+    answer(bot, query, &format!("Page {}/{}/", page + 1, total_pages)).await?;
     Ok(())
 }
 
-/// Ask for a filter string with a ForceReply prompt and remember its id.
+/// Refresh the catalog and redraw only the picker that started the refresh.
+async fn refresh_picker(
+    bot: &Client,
+    query: &CallbackQuery,
+    context: &CallbackContext,
+    picker: ModelPicker,
+    state: &HandlerState,
+) -> crate::error::Result<()> {
+    if !context.accessible {
+        answer(bot, query, "❌ This message can no longer be edited.").await?;
+        return Ok(());
+    }
+
+    let operation = state.picker_cache.lock_operation().await;
+    let Some(cached_picker) = state.picker_cache.get(context.chat_id, context.message_id).await else {
+        drop(operation);
+        return recover_picker(
+            bot,
+            query,
+            context,
+            context.thread_id,
+            picker.filter,
+            state,
+        )
+        .await;
+    };
+    if cached_picker.retired {
+        answer(bot, query, "❌ Picker closed. Use /model again.").await?;
+        return Ok(());
+    }
+    if cached_picker.generation != picker.generation {
+        answer(bot, query, "❌ Picker changed. Use /model again.").await?;
+        return Ok(());
+    }
+    if cached_picker.refreshing {
+        answer(bot, query, "🔄 Refresh already in progress").await?;
+        return Ok(());
+    }
+
+    let (token, mut preview) = match state
+        .picker_cache
+        .begin_refresh(context.chat_id, context.message_id, cached_picker.generation)
+        .await
+    {
+        Ok(value) => value,
+        Err(RefreshError::Missing) => {
+            drop(operation);
+            return recover_picker(
+                bot,
+                query,
+                context,
+                context.thread_id,
+                cached_picker.filter,
+                state,
+            )
+            .await;
+        }
+        Err(RefreshError::Stale) => {
+            answer(bot, query, "❌ Picker changed. Use /model again.").await?;
+            return Ok(());
+        }
+        Err(RefreshError::AlreadyInProgress) => {
+            answer(bot, query, "🔄 Refresh already in progress").await?;
+            return Ok(());
+        }
+    };
+    drop(operation);
+
+    // Do not hold the operation lock during the potentially slow catalog update.
+    let models = match CliSession::refresh_models().await {
+        Ok(models) => models,
+        Err(e) => {
+            let operation = state.picker_cache.lock_operation().await;
+            let _ = state
+                .picker_cache
+                .finish_refresh(context.chat_id, context.message_id, token, None)
+                .await;
+            drop(operation);
+            answer(bot, query, &format!("❌ Could not refresh models: {e}")).await?;
+            return Ok(());
+        }
+    };
+    preview.models = models.clone();
+
+    let operation = state.picker_cache.lock_operation().await;
+    let Some(cached_picker) = state.picker_cache.get(context.chat_id, context.message_id).await else {
+        drop(operation);
+        return recover_picker(
+            bot,
+            query,
+            context,
+            context.thread_id,
+            picker.filter,
+            state,
+        )
+        .await;
+    };
+    if cached_picker.retired {
+        answer(bot, query, "❌ Picker closed. Use /model again.").await?;
+        return Ok(());
+    }
+    if !cached_picker.refreshing || cached_picker.generation != token {
+        answer(bot, query, "❌ Picker changed. Use /model again.").await?;
+        return Ok(());
+    }
+
+    let current = current_model(context.chat_id, context.thread_id, state).await;
+    let (text, markup) = match view(&preview, &current) {
+        Ok(view) => view,
+        Err(e) => {
+            let _ = state
+                .picker_cache
+                .finish_refresh(context.chat_id, context.message_id, token, None)
+                .await;
+            answer(bot, query, &format!("❌ {e}")).await?;
+            return Ok(());
+        }
+    };
+    if let Err(e) = transport::edit_text_markup(
+        bot,
+        context.chat_id,
+        context.message_id,
+        &text,
+        markup,
+    )
+    .await
+    {
+        let _ = state
+            .picker_cache
+            .finish_refresh(context.chat_id, context.message_id, token, None)
+            .await;
+        answer(bot, query, &format!("❌ Could not update picker: {e}")).await?;
+        return Ok(());
+    }
+
+    if state
+        .picker_cache
+        .finish_refresh(context.chat_id, context.message_id, token, Some(models))
+        .await
+        .is_none()
+    {
+        let retired = state
+            .picker_cache
+            .get(context.chat_id, context.message_id)
+            .await
+            .is_some_and(|picker| picker.retired);
+        drop(operation);
+        if retired {
+            answer(bot, query, "❌ Picker closed. Use /model again.").await?;
+        } else {
+            recover_picker(
+                bot,
+                query,
+                context,
+                context.thread_id,
+                cached_picker.filter,
+                state,
+            )
+            .await?;
+        }
+        return Ok(());
+    }
+
+    drop(operation);
+    answer(bot, query, "✅ Models refreshed.").await?;
+    Ok(())
+}
+
+/// Ask for a filter without depending on an existing picker message.
 async fn open_search(
     bot: &Client,
     query: &CallbackQuery,
-    message: &Message,
-    chat_id: i64,
-    thread_id: Option<i64>,
-    state: &HandlerState,
+    context: &CallbackContext,
+    thread_id: Option<ThreadId>,
 ) -> crate::error::Result<()> {
-    let Some(mut picker) = state.model_picker(chat_id, thread_id).await else {
-        answer(bot, query, "❌ Model list expired. Use /model again.").await?;
-        return Ok(());
-    };
-    // The prompt answers into the topic of the callback message.
-    let sent = transport::send_in_with_markup(
+    let _ = transport::send_in_with_markup(
         bot,
-        chat_id,
+        context.chat_id,
         thread_id,
         "🔍 Reply with a filter: part of <code>provider/model</code>.\n\
          Reply <code>-</code> or send <code>/model</code> to clear it.",
@@ -341,15 +522,134 @@ async fn open_search(
         ),
     )
     .await?;
-
-    picker.prompt_ids.push(sent.id);
-    // Older prompts stay valid only briefly: keep the last few replies.
-    if picker.prompt_ids.len() > MAX_SEARCH_PROMPTS {
-        picker.prompt_ids.remove(0);
-    }
-    picker.message_id = Some(message.id);
-    state.set_model_picker(chat_id, thread_id, picker).await;
     answer(bot, query, "Reply to the prompt with a filter").await?;
+    Ok(())
+}
+
+/// Turn a filter reply into a new picker message instead of editing an old one.
+pub async fn consume_filter_reply(bot: &Client, msg: &Message, state: &HandlerState) -> bool {
+    if !tg::message_sender_allowed(msg, &state.config.telegram_allowed_user_ids, false) {
+        return false;
+    }
+    let Some(text) = tg::text(msg) else {
+        return false;
+    };
+    if crate::bot::commands::Command::parse(msg, state.bot_username.as_deref()).is_some() {
+        return false;
+    }
+    let Some(ReplyTo::Message(replied)) = msg.reply_to.as_ref() else {
+        return false;
+    };
+    if !is_our_search_prompt(replied, state.bot_username.as_deref()) {
+        return false;
+    }
+
+    let chat_id = tg::chat_id(msg);
+    if tg::chat_id(replied) != chat_id {
+        return false;
+    }
+    let thread_id = tg::thread_id(msg).or_else(|| tg::thread_id(replied));
+    let filter = if text.trim() == "-" {
+        String::new()
+    } else {
+        text.trim().to_string()
+    };
+    let models = match CliSession::list_models().await {
+        Ok(models) => models,
+        Err(e) => {
+            let _ = transport::send_in_html(
+                bot,
+                chat_id,
+                thread_id,
+                format!("❌ Could not list models: {}", escape_html(&e.to_string())),
+            )
+            .await;
+            return true;
+        }
+    };
+    let current = current_model(chat_id, thread_id, state).await;
+    if let Err(e) = send_picker(bot, chat_id, thread_id, state, &current, models, filter).await {
+        warn!("failed to send model picker: error={e}");
+        let _ = transport::send_in_html(bot, chat_id, thread_id, "❌ Could not create model picker.")
+            .await;
+    }
+    true
+}
+
+/// Send and cache a new picker message.
+async fn send_picker(
+    bot: &Client,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    state: &HandlerState,
+    current: &str,
+    models: Vec<ModelInfo>,
+    filter: String,
+) -> crate::error::Result<()> {
+    if models.is_empty() {
+        transport::send_in_html(
+            bot,
+            chat_id,
+            thread_id,
+            "🤖 <code>pi --list-models</code> reported no models.",
+        )
+        .await?;
+        return Ok(());
+    }
+    let picker = ModelPicker::new(models, filter, 0, thread_id);
+    let (text, markup) = view(&picker, current)?;
+    let sent = transport::send_in_markup(bot, chat_id, thread_id, text, markup).await?;
+    state
+        .picker_cache
+        .insert(chat_id, sent.id, thread_id, picker)
+        .await;
+    Ok(())
+}
+
+/// Replace an expired picker with a fresh message.
+async fn recover_picker(
+    bot: &Client,
+    query: &CallbackQuery,
+    context: &CallbackContext,
+    thread_id: Option<ThreadId>,
+    filter: String,
+    state: &HandlerState,
+) -> crate::error::Result<()> {
+    let models = match CliSession::list_models().await {
+        Ok(models) => models,
+        Err(e) => {
+            answer(bot, query, &format!("❌ Could not list models: {e}")).await?;
+            return Ok(());
+        }
+    };
+    let current = current_model(context.chat_id, thread_id, state).await;
+    let operation = state.picker_cache.lock_operation().await;
+
+    // A selection may have completed while the catalog was being read.
+    if state
+        .picker_cache
+        .get(context.chat_id, context.message_id)
+        .await
+        .is_some_and(|picker| picker.retired)
+    {
+        drop(operation);
+        answer(bot, query, "❌ Picker closed. Use /model again.").await?;
+        return Ok(());
+    }
+
+    // Send first so a rendering/transport failure leaves the old picker intact.
+    if let Err(e) = send_picker(bot, context.chat_id, thread_id, state, &current, models, filter).await {
+        drop(operation);
+        answer(bot, query, &format!("❌ Could not create picker: {e}")).await?;
+        return Ok(());
+    }
+    state
+        .picker_cache
+        .retire(context.chat_id, context.message_id, thread_id)
+        .await;
+    delete_message_best_effort(bot, context.chat_id, context.message_id).await;
+    drop(operation);
+    answer(bot, query, "🔄 Picker refreshed.").await?;
     Ok(())
 }
 
@@ -363,7 +663,10 @@ fn matching(picker: &ModelPicker) -> Vec<&ModelInfo> {
 }
 
 /// Text and keyboard for one page of the picker.
-fn view(picker: &ModelPicker, current: &str) -> (String, InlineKeyboardMarkup) {
+fn view(
+    picker: &ModelPicker,
+    current: &str,
+) -> Result<(String, InlineKeyboardMarkup), TgpiError> {
     let matches = matching(picker);
     let (page, start, end, total_pages) = keyboard::page_slice(matches.len(), picker.page);
 
@@ -394,8 +697,14 @@ fn view(picker: &ModelPicker, current: &str) -> (String, InlineKeyboardMarkup) {
         text.push_str("Tap a model to switch:\n");
     }
 
-    let markup = keyboard::model_keyboard(&matches[start..end], page, start, total_pages, current);
-    (text, markup)
+    let markup = keyboard::model_keyboard(
+        &matches[start..end],
+        page,
+        total_pages,
+        current,
+        picker.generation,
+    )?;
+    Ok((text, markup))
 }
 
 /// Filter typed after `/model`, or empty when the command had no argument.
@@ -407,8 +716,12 @@ fn command_filter(text: &str) -> String {
 }
 
 /// Model set in this chat, or `default`.
-async fn current_model(msg: &Message, state: &HandlerState) -> String {
-    let key = crate::bot::state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
+async fn current_model(
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    state: &HandlerState,
+) -> String {
+    let key = crate::bot::state::chat_key(chat_id, thread_id);
     let ctx = crate::bot::state::chat_key_to_context(&key);
     match state.sessions.get_or_create(&ctx).await {
         Ok(session) => session
@@ -420,11 +733,58 @@ async fn current_model(msg: &Message, state: &HandlerState) -> String {
     }
 }
 
-/// Id of the message this message replies to.
-fn reply_to_id(msg: &Message) -> Option<transport::MessageId> {
-    match msg.reply_to.as_ref() {
-        Some(ReplyTo::Message(replied)) => Some(replied.id),
-        _ => None,
+/// Best-effort removal of a picker message; failure does not undo a selection.
+async fn delete_message_best_effort(bot: &Client, chat_id: ChatId, message_id: MessageId) {
+    if let Err(e) = transport::delete_message(bot, chat_id, message_id).await {
+        warn!("failed to delete picker message: error={e}");
+    }
+}
+
+/// Identify the bot's own search prompt without storing prompt state.
+fn is_our_search_prompt(msg: &Message, bot_username: Option<&str>) -> bool {
+    let Some(text) = tg::text(msg) else {
+        return false;
+    };
+    if !text.contains(SEARCH_PROMPT_MARKER) {
+        return false;
+    }
+    let MessageSender::User(user) = &msg.sender else {
+        return false;
+    };
+    if !user.is_bot {
+        return false;
+    }
+    match (bot_username, &user.username) {
+        (Some(expected), Some(actual)) => {
+            let expected = expected.trim_start_matches('@');
+            let actual = actual.to_string();
+            expected.eq_ignore_ascii_case(actual.trim_start_matches('@'))
+        }
+        (None, _) => true,
+        _ => false,
+    }
+}
+
+/// Acknowledge a callback without displaying a toast.
+async fn answer_silent(bot: &Client, query: &CallbackQuery) {
+    let _ = bot
+        .execute(AnswerCallbackQuery::new(query.id.clone()))
+        .await
+        .map(|_: bool| ());
+}
+
+/// Show selection feedback normally, or only acknowledge silently in best-effort mode.
+async fn selection_answer(
+    bot: &Client,
+    query: &CallbackQuery,
+    text: &str,
+    silent: bool,
+) -> Result<(), TgpiError> {
+    if silent {
+        answer_silent(bot, query).await;
+        Ok(())
+    } else {
+        answer(bot, query, text).await
     }
 }
 
@@ -433,11 +793,59 @@ pub(crate) async fn answer(
     bot: &Client,
     query: &CallbackQuery,
     text: &str,
-) -> Result<(), crate::error::TgpiError> {
+) -> Result<(), TgpiError> {
     bot.execute(AnswerCallbackQuery::new(query.id.clone()).with_text(text))
         .await
         .map(|_: bool| ())
         .map_err(Into::into)
+}
+
+/// The source message identity needed to route a callback.
+#[derive(Clone, Copy)]
+struct CallbackContext {
+    chat_id: ChatId,
+    message_id: MessageId,
+    thread_id: Option<ThreadId>,
+    accessible: bool,
+}
+
+impl CallbackContext {
+    fn from_query(query: &CallbackQuery) -> Option<Self> {
+        match query.message.as_ref()? {
+            MaybeInaccessibleMessage::Message(message) => Some(Self {
+                chat_id: tg::chat_id(message),
+                message_id: message.id,
+                thread_id: tg::thread_id(message),
+                accessible: true,
+            }),
+            MaybeInaccessibleMessage::InaccessibleMessage(message) => Some(Self {
+                chat_id: i64::from(message.chat.get_id()),
+                message_id: message.message_id,
+                thread_id: None,
+                accessible: false,
+            }),
+        }
+    }
+
+    /// Resolve a topic for best-effort selection. If an inaccessible message has
+    /// no cached topic, use the chat's General session rather than showing recovery UI.
+    fn thread_for_selection(&self, cached: Option<&ModelPicker>) -> Option<ThreadId> {
+        if self.accessible {
+            self.thread_id
+        } else {
+            cached.map(|picker| picker.thread_id).unwrap_or(None)
+        }
+    }
+
+    /// Returns the known thread, or `None` when an inaccessible message has no
+    /// cached context from which to recover it. The inner `None` means General.
+    fn resolved_thread(&self, cached: Option<&ModelPicker>) -> Option<Option<ThreadId>> {
+        if self.accessible {
+            Some(self.thread_id)
+        } else {
+            cached.map(|picker| picker.thread_id)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -480,16 +888,16 @@ mod tests {
 
     #[test]
     fn view_reports_counts_and_pages() {
-        let (text, _) = view(&picker("", 0, 47), "groq/model-0");
+        let (text, _) = view(&picker("", 0, 47), "groq/model-0").unwrap();
         assert!(text.contains("Current model:</b> <code>groq/model-0</code>"));
         assert!(text.contains("47 models — page 1/5"));
-        let (text, _) = view(&picker("model-1", 0, 47), "groq/model-0");
+        let (text, _) = view(&picker("model-1", 0, 47), "groq/model-0").unwrap();
         assert!(text.contains("11 of 47 models, page 1/2"));
     }
 
     #[test]
     fn view_without_matches_says_so() {
-        let (text, markup) = view(&picker("nothing-like-this", 0, 47), "default");
+        let (text, markup) = view(&picker("nothing-like-this", 0, 47), "default").unwrap();
         assert!(text.contains("No model matches"));
         let rows: Vec<Vec<InlineKeyboardButton>> = markup.into();
         assert_eq!(rows.len(), 1, "only the nav row is left");
@@ -497,8 +905,34 @@ mod tests {
 
     #[test]
     fn page_shows_at_most_ten_models() {
-        let (_, markup) = view(&picker("", 4, 47), "default");
+        let (_, markup) = view(&picker("", 4, 47), "default").unwrap();
         let rows: Vec<Vec<InlineKeyboardButton>> = markup.into();
         assert_eq!(rows.len(), 8, "7 models on the last page plus the nav row");
+    }
+
+    #[test]
+    fn callback_context_handles_inaccessible_messages() {
+        let query: CallbackQuery = serde_json::from_str(
+            r#"{"id":"q","from":{"id":5,"is_bot":false,"first_name":"A"},"message":{"message_id":7,"date":0,"chat":{"id":-1001,"type":"supergroup","title":"T","is_forum":true}}}"#,
+        )
+        .unwrap();
+        let context = CallbackContext::from_query(&query).unwrap();
+        assert!(!context.accessible);
+        assert_eq!(context.chat_id, -1001);
+        assert_eq!(context.message_id, 7);
+        assert_eq!(context.resolved_thread(None), None);
+
+        let picker = ModelPicker::new(vec![], String::new(), 0, Some(9));
+        assert_eq!(context.resolved_thread(Some(&picker)), Some(Some(9)));
+    }
+
+    #[test]
+    fn search_prompt_must_belong_to_our_bot() {
+        let prompt: Message = serde_json::from_str(
+            r#"{"message_id":1,"date":1700000000,"chat":{"id":-1001,"type":"supergroup","title":"T","is_forum":true},"from":{"id":99,"is_bot":true,"first_name":"Bot","username":"mauliebot"},"text":"🔍 Reply with a filter: part of provider/model."}"#,
+        )
+        .unwrap();
+        assert!(is_our_search_prompt(&prompt, Some("mauliebot")));
+        assert!(!is_our_search_prompt(&prompt, Some("otherbot")));
     }
 }

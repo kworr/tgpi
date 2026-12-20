@@ -1,20 +1,87 @@
 //! Inline keyboards: the paginated `/model` picker with catalog refresh.
 
+use serde::{Deserialize, Serialize};
 use tgbot::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 
+use crate::error::TgpiError;
 use crate::pi::cli_session::ModelInfo;
 
 /// Models shown on one picker page.
 pub const MODEL_PAGE_SIZE: usize = 10;
+pub const CALLBACK_VERSION: u8 = 0;
+pub const MAX_CALLBACK_DATA_LEN: usize = 64;
 
-/// Callback data prefix for picking a model: `model_<index>`.
-pub const CB_PICK: &str = "model_";
-/// Callback data prefix for another page: `model_p<page>`.
-pub const CB_PAGE: &str = "model_p";
-/// Callback data that opens the filter prompt.
-pub const CB_SEARCH: &str = "model_search";
-/// Callback data that forces a model catalog refresh.
-pub const CB_REFRESH: &str = "model_refresh";
+/// Callback data is self-describing and versioned.
+///
+/// Model selection uses the model ID rather than a list index, so an old and a
+/// new picker produce the same callback for the same model. Page and refresh
+/// callbacks also carry the view generation to reject stale redraws.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ModelCallback {
+    Pick(u8, String),
+    Page(u8, u64, usize),
+    Search(u8),
+    Refresh(u8, u64),
+}
+
+impl ModelCallback {
+    pub fn pick(model_id: impl Into<String>) -> Self {
+        Self::Pick(CALLBACK_VERSION, model_id.into())
+    }
+
+    pub fn page(generation: u64, page: usize) -> Self {
+        Self::Page(CALLBACK_VERSION, generation, page)
+    }
+
+    pub fn search() -> Self {
+        Self::Search(CALLBACK_VERSION)
+    }
+
+    pub fn refresh(generation: u64) -> Self {
+        Self::Refresh(CALLBACK_VERSION, generation)
+    }
+
+    pub fn encode(&self) -> Result<String, TgpiError> {
+        if self.version() != CALLBACK_VERSION {
+            return Err(TgpiError::InvalidMessage("unsupported callback version".into()));
+        }
+        let encoded = toml::to_string(self)
+            .map_err(|e| TgpiError::InvalidMessage(format!("cannot encode callback: {e}")))?;
+        if encoded.is_empty() {
+            return Err(TgpiError::InvalidMessage("callback data is empty".into()));
+        }
+        if encoded.len() > MAX_CALLBACK_DATA_LEN {
+            return Err(TgpiError::InvalidMessage(format!(
+                "callback data is {} bytes, limit is {MAX_CALLBACK_DATA_LEN}",
+                encoded.len()
+            )));
+        }
+        Ok(encoded)
+    }
+
+    pub fn decode(data: &str) -> Result<Self, TgpiError> {
+        if data.is_empty() || data.len() > MAX_CALLBACK_DATA_LEN {
+            return Err(TgpiError::InvalidMessage(format!(
+                "callback data length must be 1..={MAX_CALLBACK_DATA_LEN} bytes"
+            )));
+        }
+        let callback: Self = toml::from_str(data)
+            .map_err(|e| TgpiError::InvalidMessage(format!("invalid callback: {e}")))?;
+        if callback.version() != CALLBACK_VERSION {
+            return Err(TgpiError::InvalidMessage("unsupported callback version".into()));
+        }
+        Ok(callback)
+    }
+
+    fn version(&self) -> u8 {
+        match self {
+            Self::Pick(version, ..) => *version,
+            Self::Page(version, ..) => *version,
+            Self::Search(version) => *version,
+            Self::Refresh(version, ..) => *version,
+        }
+    }
+}
 
 /// Resolve one page of `total` models.
 ///
@@ -43,50 +110,52 @@ pub fn matches_filter(model: &ModelInfo, filter: &str) -> bool {
 }
 
 /// Build the picker keyboard for the models on one page.
-///
-/// `start` is the index of the first model in the filtered list, so every
-/// button carries its absolute index. The last row is always Back, Search,
-/// Refresh, Next — on the first and last page the arrow repeats the current page.
 pub fn model_keyboard(
     models: &[&ModelInfo],
     page: usize,
-    start: usize,
     total_pages: usize,
     current: &str,
-) -> InlineKeyboardMarkup {
-    let mut rows: Vec<Vec<InlineKeyboardButton>> = models
+    generation: u64,
+) -> Result<InlineKeyboardMarkup, TgpiError> {
+    let mut rows = models
         .iter()
-        .enumerate()
-        .map(|(i, model)| {
-            let id = format!("{}/{}", model.provider, model.model);
+        .map(|model| {
+            let id = model.to_string();
             let label = if id == current {
                 format!("✅ {id} ({})", model.context_window)
             } else {
                 format!("{id} ({})", model.context_window)
             };
-            vec![InlineKeyboardButton::for_callback_data(
-                label,
-                format!("{CB_PICK}{}", start + i),
-            )]
+            let callback = ModelCallback::pick(id).encode()?;
+            Ok(vec![InlineKeyboardButton::for_callback_data(label, callback)])
         })
-        .collect();
+        .collect::<Result<Vec<_>, TgpiError>>()?;
 
     let back = page.saturating_sub(1);
     let next = (page + 1).min(total_pages - 1);
     rows.push(vec![
-        InlineKeyboardButton::for_callback_data("◀️ Back", format!("{CB_PAGE}{back}")),
-        InlineKeyboardButton::for_callback_data("🔍 Search", CB_SEARCH),
-        InlineKeyboardButton::for_callback_data("🔄", CB_REFRESH),
-        InlineKeyboardButton::for_callback_data("Next ▶️", format!("{CB_PAGE}{next}")),
+        InlineKeyboardButton::for_callback_data(
+            "◀️ Back",
+            ModelCallback::page(generation, back).encode()?,
+        ),
+        InlineKeyboardButton::for_callback_data("🔍 Search", ModelCallback::search().encode()?),
+        InlineKeyboardButton::for_callback_data(
+            "🔄",
+            ModelCallback::refresh(generation).encode()?,
+        ),
+        InlineKeyboardButton::for_callback_data(
+            "Next ▶️",
+            ModelCallback::page(generation, next).encode()?,
+        ),
     ]);
 
-    InlineKeyboardMarkup::from(rows)
+    Ok(InlineKeyboardMarkup::from(rows))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tgbot::types::{InlineKeyboardButton, InlineKeyboardButtonType};
+    use tgbot::types::InlineKeyboardButtonType;
 
     fn model(provider: &str, name: &str) -> ModelInfo {
         ModelInfo {
@@ -127,29 +196,69 @@ mod tests {
     }
 
     #[test]
+    fn callback_roundtrip_and_length_limit() {
+        let callbacks = [
+            ModelCallback::pick("groq/a"),
+            ModelCallback::page(0, 1),
+            ModelCallback::search(),
+            ModelCallback::refresh(0),
+            ModelCallback::pick("openrouter/deepseek/deepseek-v4.1-flash-1017"),
+        ];
+        for callback in callbacks {
+            let encoded = callback.encode().unwrap();
+            assert!(encoded.len() <= MAX_CALLBACK_DATA_LEN);
+            assert_eq!(ModelCallback::decode(&encoded).unwrap(), callback);
+        }
+        assert!(ModelCallback::pick("x".repeat(100)).encode().is_err());
+
+        let mut exact = ModelCallback::pick("groq/a").encode().unwrap();
+        exact.push_str(&" ".repeat(MAX_CALLBACK_DATA_LEN - exact.len()));
+        assert_eq!(exact.len(), MAX_CALLBACK_DATA_LEN);
+        assert!(ModelCallback::decode(&exact).is_ok());
+        assert!(ModelCallback::decode(&format!("{exact} ")).is_err());
+        assert!(ModelCallback::decode("model_0").is_err());
+    }
+
+    #[test]
     fn keyboard_has_one_row_per_model_and_a_nav_row() {
         let a = model("groq", "a");
         let b = model("groq", "b");
         let models = [&a, &b];
         let rows: Vec<Vec<InlineKeyboardButton>> =
-            model_keyboard(&models, 0, 10, 3, "groq/b").into();
+            model_keyboard(&models, 0, 3, "groq/b", 0).unwrap().into();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0][0].text(), "groq/a (128K)");
-        assert_eq!(callback_data(&rows[0][0]), "model_10");
+        assert_eq!(
+            ModelCallback::decode(callback_data(&rows[0][0])).unwrap(),
+            ModelCallback::pick("groq/a")
+        );
         assert_eq!(rows[1][0].text(), "✅ groq/b (128K)");
 
         let nav = &rows[2];
         assert_eq!(nav.len(), 4);
-        assert_eq!(callback_data(&nav[0]), "model_p0");
-        assert_eq!(callback_data(&nav[1]), "model_search");
+        assert_eq!(
+            ModelCallback::decode(callback_data(&nav[0])).unwrap(),
+            ModelCallback::page(0, 0)
+        );
+        assert_eq!(
+            ModelCallback::decode(callback_data(&nav[1])).unwrap(),
+            ModelCallback::search()
+        );
         assert_eq!(nav[2].text(), "🔄");
-        assert_eq!(callback_data(&nav[2]), "model_refresh");
-        assert_eq!(callback_data(&nav[3]), "model_p1");
+        assert_eq!(
+            ModelCallback::decode(callback_data(&nav[2])).unwrap(),
+            ModelCallback::refresh(0)
+        );
+        assert_eq!(
+            ModelCallback::decode(callback_data(&nav[3])).unwrap(),
+            ModelCallback::page(0, 1)
+        );
     }
 
     #[test]
     fn keyboard_without_models_still_has_the_nav_row() {
-        let rows: Vec<Vec<InlineKeyboardButton>> = model_keyboard(&[], 0, 0, 1, "default").into();
+        let rows: Vec<Vec<InlineKeyboardButton>> =
+            model_keyboard(&[], 0, 1, "default", 0).unwrap().into();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].len(), 4);
     }

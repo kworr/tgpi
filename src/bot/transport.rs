@@ -6,9 +6,9 @@
 use log::warn;
 use tgbot::api::{Client, ExecuteError};
 use tgbot::types::{
-    ChatAction, ChatPeerId, EditMessageText, InlineKeyboardMarkup, InputText, Integer, Message,
-    ParseMode, ReactionType, ReplyMarkup, ReplyParameters, SendChatAction, SendMessage,
-    SetMessageReaction,
+    ChatAction, ChatPeerId, DeleteMessage, EditMessageText, InlineKeyboardMarkup, InputText,
+    Integer, Message, ParseMode, ReactionType, ReplyMarkup, ReplyParameters, SendChatAction,
+    SendMessage, SetMessageReaction,
 };
 
 /// Telegram message length limit.
@@ -248,6 +248,16 @@ async fn edit_text_and_markup(
         }
         Err(e) => Err(e),
     }
+}
+
+/// Delete a message, returning Telegram's error when deletion is not possible.
+pub async fn delete_message(
+    bot: &Client,
+    chat: ChatId,
+    message_id: MessageId,
+) -> Result<(), ExecuteError> {
+    bot.execute(DeleteMessage::new(chat, message_id)).await?;
+    Ok(())
 }
 
 /// Replace the bot's reaction on a message with `emoji`.

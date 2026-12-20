@@ -72,6 +72,8 @@ pub fn snapshot(session_path: &Path, workspace: &Path) -> StatusSnapshot {
 }
 
 /// Totals, cache hit rate and model of a session file.
+///
+/// The model comes from recorded Pi events, not tgpi's desired-model cache.
 pub fn read_session_status(session_path: &Path) -> StatusSnapshot {
     let mut snapshot = StatusSnapshot::default();
     let Ok(text) = std::fs::read_to_string(session_path) else {

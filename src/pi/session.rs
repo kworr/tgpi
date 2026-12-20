@@ -96,6 +96,11 @@ pub trait PiSession: Send + Sync {
     /// Get session metadata.
     fn info(&self) -> SessionInfo;
 
+    /// Read tgpi's locally selected model, waiting for concurrent updates.
+    ///
+    /// This verifies tgpi's desired state, not the model used by Pi or its provider.
+    async fn selected_model(&self) -> Option<String>;
+
     /// Get session statistics.
     async fn stats(&self) -> SessionStats;
 

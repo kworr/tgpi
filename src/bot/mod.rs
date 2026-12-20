@@ -2,6 +2,7 @@ pub mod commands;
 pub mod handler;
 pub mod keyboard;
 pub mod progress;
+pub mod picker;
 pub mod prompt_inbox;
 pub mod state;
 pub mod status;
@@ -9,7 +10,6 @@ pub mod tg;
 pub mod topic;
 pub mod transport;
 
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use async_compat::Compat;
@@ -202,7 +202,7 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
         sessions,
         chat_state,
         http: http_client,
-        model_pickers: Arc::new(smol::lock::Mutex::new(HashMap::new())),
+        picker_cache: picker::PickerCache::default(),
         store,
         bot_username,
     };

@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -9,6 +8,7 @@ use smol::channel as mpsc;
 use tgbot::api::Client;
 use tgbot::types::{GetFile, Message};
 
+use crate::bot::picker::PickerCache;
 use crate::bot::progress::{self, ToolCall};
 use crate::bot::state::{self, BotChatState, ChatKey};
 use crate::bot::status;
@@ -29,90 +29,13 @@ pub struct HandlerState {
     pub chat_state: BotChatState,
     /// Shared HTTP client with timeouts and proxy configured.
     pub http: reqwest::Client,
-    /// /model pickers cached per chat for callback handling.
-    pub model_pickers: Arc<smol::lock::Mutex<HashMap<ChatKey, ModelPicker>>>,
+    /// Temporary model-picker views keyed by chat and message ID.
+    pub picker_cache: PickerCache,
     /// Durable chat state: session path and status message id per chat.
     pub store: Arc<ChatStore>,
     /// This bot's own username from `getMe`, used to ignore commands addressed
     /// to another bot in a shared chat. `None` when `getMe` failed at startup.
     pub bot_username: Option<String>,
-}
-
-/// One chat's `/model` picker: the full list, the active filter and the page.
-#[derive(Clone, Debug, Default)]
-pub struct ModelPicker {
-    /// Every model `pi --list-models` reported when `/model` was run.
-    pub models: Vec<crate::pi::cli_session::ModelInfo>,
-    /// Whether a model catalog refresh is running for this picker.
-    pub refreshing: bool,
-    /// Case-insensitive filter typed with `/model <text>` or in the search prompt.
-    pub filter: String,
-    /// Zero-based page, clamped when rendered.
-    pub page: usize,
-    /// Message that carries the keyboard; page and filter changes edit it.
-    pub message_id: Option<transport::MessageId>,
-    /// Search prompts waiting for a reply; only a reply to one sets the filter.
-    pub prompt_ids: Vec<transport::MessageId>,
-}
-
-impl HandlerState {
-    pub async fn set_model_picker(
-        &self,
-        chat_id: i64,
-        thread_id: Option<i64>,
-        picker: ModelPicker,
-    ) {
-        let key = state::chat_key(chat_id, thread_id);
-        let mut pickers = self.model_pickers.lock().await;
-        pickers.insert(key, picker);
-    }
-
-    pub async fn model_picker(
-        &self,
-        chat_id: i64,
-        thread_id: Option<i64>,
-    ) -> Option<ModelPicker> {
-        let key = state::chat_key(chat_id, thread_id);
-        let pickers = self.model_pickers.lock().await;
-        pickers.get(&key).cloned()
-    }
-
-    /// Mark a picker as refreshing. `None` means no picker; `Some(false)`
-    /// means another refresh is already running.
-    pub async fn begin_model_refresh(
-        &self,
-        chat_id: i64,
-        thread_id: Option<i64>,
-        message_id: transport::MessageId,
-    ) -> Option<bool> {
-        let key = state::chat_key(chat_id, thread_id);
-        let mut pickers = self.model_pickers.lock().await;
-        let picker = pickers.get_mut(&key)?;
-        if picker.refreshing {
-            return Some(false);
-        }
-        picker.refreshing = true;
-        picker.message_id = Some(message_id);
-        Some(true)
-    }
-
-    /// Finish a refresh and keep the latest picker state. `models` is `None`
-    /// when the refresh failed.
-    pub async fn finish_model_refresh(
-        &self,
-        chat_id: i64,
-        thread_id: Option<i64>,
-        models: Option<Vec<crate::pi::cli_session::ModelInfo>>,
-    ) -> Option<ModelPicker> {
-        let key = state::chat_key(chat_id, thread_id);
-        let mut pickers = self.model_pickers.lock().await;
-        let picker = pickers.get_mut(&key)?;
-        picker.refreshing = false;
-        if let Some(models) = models {
-            picker.models = models;
-        }
-        Some(picker.clone())
-    }
 }
 
 /// Teloxide endpoint: handle plain text messages (not commands).

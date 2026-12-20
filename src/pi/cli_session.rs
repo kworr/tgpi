@@ -616,6 +616,10 @@ impl CliSession {
     }
 }
 
+async fn read_selected_model(model: &Mutex<Option<String>>) -> Option<String> {
+    model.lock().await.clone()
+}
+
 #[async_trait::async_trait]
 impl PiSession for CliSession {
     fn info(&self) -> SessionInfo {
@@ -626,6 +630,11 @@ impl PiSession for CliSession {
             model: self.model.try_lock().and_then(|g| g.clone()),
             session_name: None,
         }
+    }
+
+    /// Await the model lock so selection verification cannot mistake contention for `None`.
+    async fn selected_model(&self) -> Option<String> {
+        read_selected_model(&self.model).await
     }
 
     async fn stats(&self) -> SessionStats {
@@ -802,5 +811,22 @@ mod tests {
         );
         assert_eq!(tool_summary("fetch", None), None);
         assert_eq!(tool_summary("fetch", Some(&json!({"depth": 2}))), None);
+    }
+
+    #[test]
+    fn selected_model_waits_for_the_lock() {
+        smol::block_on(async {
+            let model = Arc::new(Mutex::new(Some("before".to_string())));
+            let mut guard = model.lock().await;
+            let reader = {
+                let model = model.clone();
+                smol::spawn(async move { read_selected_model(&model).await })
+            };
+
+            smol::Timer::after(Duration::from_millis(10)).await;
+            *guard = Some("after".to_string());
+            drop(guard);
+            assert_eq!(reader.await, Some("after".to_string()));
+        });
     }
 }
