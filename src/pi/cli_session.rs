@@ -100,6 +100,8 @@ struct JsonMessage {
     usage: Option<JsonUsage>,
     #[serde(rename = "stopReason")]
     stop_reason: Option<String>,
+    #[serde(rename = "errorMessage")]
+    error_message: Option<String>,
     #[serde(rename = "responseId")]
     response_id: Option<String>,
 }
@@ -207,6 +209,22 @@ fn message_text(message: &JsonMessage) -> Option<String> {
         .filter_map(|item| item.get("text").and_then(|text| text.as_str()))
         .collect();
     (!text.is_empty()).then_some(text)
+}
+
+/// Provider failure carried by an assistant message.
+fn message_error(message: &JsonMessage) -> Option<String> {
+    if message.role.as_deref() != Some("assistant")
+        || message.stop_reason.as_deref() != Some("error")
+    {
+        return None;
+    }
+    let error = message
+        .error_message
+        .as_deref()
+        .map(str::trim)
+        .filter(|error| !error.is_empty())
+        .unwrap_or("pi assistant turn failed without an error message");
+    Some(error.to_string())
 }
 
 /// Extract the text of a pi tool result or partial result.
@@ -396,6 +414,7 @@ impl CliSession {
             // The last assistant message's own text: providers that do not stream
             // deltas put the answer only here, and the answer must not be lost.
             let mut final_text: Option<String> = None;
+            let mut stream_error: Option<String> = None;
             let mut tokens_in: u64 = 0;
             let mut tokens_out: u64 = 0;
             let mut cost: f64 = 0.0;
@@ -463,6 +482,7 @@ impl CliSession {
                                 cost = usage.cost.as_ref().and_then(|c| c.total).unwrap_or(0.0);
                             }
                             if message.role.as_deref() == Some("assistant") {
+                                stream_error = message_error(&message);
                                 // A new assistant message replaces the previous one: an
                                 // aborted empty message clears the fallback again.
                                 final_text = message_text(&message);
@@ -476,10 +496,11 @@ impl CliSession {
                                     tokens_out = usage.output.unwrap_or(0);
                                     cost = usage.cost.as_ref().and_then(|c| c.total).unwrap_or(0.0);
                                 }
-                                if msg.role.as_deref() == Some("assistant")
-                                    && let Some(text) = message_text(msg)
-                                {
-                                    final_text = Some(text);
+                                if msg.role.as_deref() == Some("assistant") {
+                                    stream_error = message_error(msg);
+                                    if let Some(text) = message_text(msg) {
+                                        final_text = Some(text);
+                                    }
                                 }
                             }
                         }
@@ -556,6 +577,13 @@ impl CliSession {
         {
             let mut running = self.running_child.lock().await;
             *running = None;
+        }
+
+        // Pi can exit successfully after a provider failure. Return its actual
+        // error so the caller posts it instead of an empty successful answer.
+        if let Some(message) = stream_error {
+            error!("pi assistant turn failed: {message}");
+            return Err(TgpiError::PiSession(message));
         }
 
         // If the process failed and we have no output, report error
@@ -771,6 +799,32 @@ mod tests {
         }))
         .expect("message");
         assert_eq!(message_text(&tool_only), None);
+    }
+
+    #[test]
+    fn test_message_error_reads_provider_failure() {
+        let message: JsonMessage = serde_json::from_value(json!({
+            "role": "assistant",
+            "content": [],
+            "stopReason": "error",
+            "errorMessage": "Mistral API error (402): spending limit reached"
+        }))
+        .expect("message");
+        assert_eq!(
+            message_error(&message).as_deref(),
+            Some("Mistral API error (402): spending limit reached")
+        );
+    }
+
+    #[test]
+    fn test_message_error_ignores_other_stop_reasons() {
+        let message: JsonMessage = serde_json::from_value(json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "done"}],
+            "stopReason": "stop"
+        }))
+        .expect("message");
+        assert_eq!(message_error(&message), None);
     }
 
     #[test]
