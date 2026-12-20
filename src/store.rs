@@ -17,6 +17,8 @@ use log::{info, warn};
 use serde::{Deserialize, Serialize};
 use smol::lock::Mutex;
 
+use crate::error::{Result, TgpiError};
+
 /// One chat's durable state, keyed by [`crate::bot::state::ChatKey`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatState {
@@ -111,7 +113,11 @@ impl ChatStore {
     }
 
     /// Apply `change` to one chat's state and save. Returns the updated state.
-    pub async fn update(&self, key: &str, change: impl FnOnce(&mut ChatState)) -> ChatState {
+    pub async fn update(
+        &self,
+        key: &str,
+        change: impl FnOnce(&mut ChatState),
+    ) -> Result<ChatState> {
         let mut inner = self.inner.lock().await;
         let index = match inner.chats.iter().position(|chat| chat.key == key) {
             Some(index) => index,
@@ -127,8 +133,8 @@ impl ChatStore {
         let updated = inner.chats[index].clone();
         let snapshot = inner.clone();
         drop(inner);
-        save(&self.path, &snapshot).await;
-        updated
+        save(&self.path, &snapshot).await?;
+        Ok(updated)
     }
 
     /// Forget one chat: `/new` on a fresh workspace, or a deleted session.
@@ -137,42 +143,36 @@ impl ChatStore {
         inner.chats.retain(|chat| chat.key != key);
         let snapshot = inner.clone();
         drop(inner);
-        save(&self.path, &snapshot).await;
+        if let Err(e) = save(&self.path, &snapshot).await {
+            warn!("cannot remove chat state: key={} error={}", key, e);
+        }
     }
 }
 
+fn store_error(action: &str, path: &Path, error: impl std::fmt::Display) -> TgpiError {
+    TgpiError::Store(format!(
+        "{action}: path={} error={error}",
+        path.display()
+    ))
+}
+
 /// Write the state file atomically: temp file in the same directory, then rename.
-async fn save(path: &Path, file: &StoreFile) {
-    let Ok(text) = toml::to_string_pretty(file) else {
-        warn!("cannot serialize chat state: path={}", path.display());
-        return;
-    };
-    if let Some(parent) = path.parent()
-        && let Err(e) = smol::fs::create_dir_all(parent).await
-    {
-        warn!(
-            "cannot create state directory: path={} error={}",
-            parent.display(),
-            e
-        );
-        return;
+async fn save(path: &Path, file: &StoreFile) -> Result<()> {
+    let text = toml::to_string_pretty(file)
+        .map_err(|e| store_error("cannot serialize chat state", path, e))?;
+    if let Some(parent) = path.parent() {
+        smol::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| store_error("cannot create state directory", parent, e))?;
     }
     let temp = path.with_extension("toml.tmp");
-    if let Err(e) = smol::fs::write(&temp, &text).await {
-        warn!(
-            "cannot write state file: path={} error={}",
-            temp.display(),
-            e
-        );
-        return;
-    }
-    if let Err(e) = smol::fs::rename(&temp, path).await {
-        warn!(
-            "cannot replace state file: path={} error={}",
-            path.display(),
-            e
-        );
-    }
+    smol::fs::write(&temp, &text)
+        .await
+        .map_err(|e| store_error("cannot write state file", &temp, e))?;
+    smol::fs::rename(&temp, path)
+        .await
+        .map_err(|e| store_error("cannot replace state file", path, e))?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -195,7 +195,8 @@ mod tests {
                     chat.status_message_id = Some(42);
                     chat.topic_name = Some("Fix the status line".to_string());
                 })
-                .await;
+                .await
+                .expect("save chat state");
             let reloaded = ChatStore::load(dir.path().join("state.toml"));
             let chat = reloaded.get("101::5").await.expect("stored chat");
             assert_eq!(chat.session_path, Some(PathBuf::from("/tmp/s.jsonl")));
@@ -212,14 +213,30 @@ mod tests {
             let store = store_in_dir(&dir);
             store
                 .update("c", |chat| chat.status_message_id = Some(7))
-                .await;
+                .await
+                .expect("save status message ID");
             store
                 .update("c", |chat| chat.session_path = Some(PathBuf::from("/s")))
-                .await;
+                .await
+                .expect("save session path");
             let chat = store.get("c").await.expect("chat");
             assert_eq!(chat.status_message_id, Some(7));
             assert_eq!(chat.session_path, Some(PathBuf::from("/s")));
         });
+    }
+
+    #[test]
+    fn test_update_reports_save_failure() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let parent = dir.path().join("not-a-directory");
+        std::fs::write(&parent, "file").expect("write blocking file");
+        let store = ChatStore::load(parent.join("state.toml"));
+
+        let result = smol::block_on(store.update("c", |chat| {
+            chat.session_path = Some(PathBuf::from("/s"));
+        }));
+
+        assert!(result.is_err());
     }
 
     #[test]
@@ -237,7 +254,8 @@ mod tests {
             let store = store_in_dir(&dir);
             store
                 .update("c", |chat| chat.status_message_id = Some(1))
-                .await;
+                .await
+                .expect("save chat state");
             store.remove("c").await;
             assert!(store.get("c").await.is_none());
             assert!(
@@ -256,7 +274,8 @@ mod tests {
             let store = store_in_dir(&dir);
             store
                 .update("101::5", |chat| chat.status_message_id = Some(42))
-                .await;
+                .await
+                .expect("save chat state");
         });
         let text = std::fs::read_to_string(dir.path().join("state.toml")).expect("read");
         assert!(text.contains("[[chat]]"), "footer table: {text}");

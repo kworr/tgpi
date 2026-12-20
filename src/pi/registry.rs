@@ -101,7 +101,7 @@ impl SessionRegistry {
             .update(&ctx.to_string(), |chat| {
                 chat.session_path = Some(session_path);
             })
-            .await;
+            .await?;
         Ok(session)
     }
 

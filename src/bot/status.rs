@@ -22,6 +22,7 @@ use crate::bot::{
 };
 use crate::format::escape_html;
 use crate::status;
+use crate::store::ChatState;
 
 /// The text of a status message: the counters on the first line, the model and the
 /// session tag marked with the stats icon on the second line.
@@ -72,6 +73,16 @@ pub fn session_tag(session_path: &Path) -> String {
     }
 }
 
+async fn update_store(
+    state: &HandlerState,
+    key: &ChatKey,
+    change: impl FnOnce(&mut ChatState),
+) {
+    if let Err(e) = state.store.update(key, change).await {
+        warn!("cannot persist chat state: key={} error={}", key, e);
+    }
+}
+
 /// Create the status message for this chat, or reuse the stored one.
 ///
 /// Returns the message id. Pin failures are logged and do not fail the turn: the
@@ -104,13 +115,11 @@ pub async fn ensure(
     match stored.as_ref().and_then(|chat| chat.status_message_id) {
         Some(message_id) => match transport::edit_text(bot, chat, message_id, &text).await {
             Ok(()) => {
-                state
-                    .store
-                    .update(key, |chat| {
-                        chat.session_path = Some(session_path.to_path_buf());
-                        chat.status_message_id = Some(message_id);
-                    })
-                    .await;
+                update_store(state, key, |chat| {
+                    chat.session_path = Some(session_path.to_path_buf());
+                    chat.status_message_id = Some(message_id);
+                })
+                .await;
                 Some(message_id)
             }
             Err(e) if is_missing_message(&e) => {
@@ -122,10 +131,10 @@ pub async fn ensure(
             }
             Err(e) => {
                 warn!("cannot edit status message: key={} error={}", key, e);
-                state
-                    .store
-                    .update(key, |chat| chat.status_message_id = Some(message_id))
-                    .await;
+                update_store(state, key, |chat| {
+                    chat.status_message_id = Some(message_id);
+                })
+                .await;
                 Some(message_id)
             }
         },
@@ -152,13 +161,11 @@ pub async fn reset(
     }
 
     // The old message stays in the chat; only the store forgets it.
-    state
-        .store
-        .update(key, |chat| {
-            chat.session_path = Some(session_path.to_path_buf());
-            chat.status_message_id = None;
-        })
-        .await;
+    update_store(state, key, |chat| {
+        chat.session_path = Some(session_path.to_path_buf());
+        chat.status_message_id = None;
+    })
+    .await;
 
     let text = refresh_text(state, session_path).await;
     create(bot, state, key, chat, thread, session_path, &text).await
@@ -183,13 +190,11 @@ async fn create(
     };
     // The id is stored before the pin: the pin notice can reach the update handler
     // before the pin call returns, and the notice is matched against this id.
-    state
-        .store
-        .update(key, |chat| {
-            chat.session_path = Some(session_path.to_path_buf());
-            chat.status_message_id = Some(message.id);
-        })
-        .await;
+    update_store(state, key, |chat| {
+        chat.session_path = Some(session_path.to_path_buf());
+        chat.status_message_id = Some(message.id);
+    })
+    .await;
     if state.config.status_pin
         && let Err(e) = pin(bot, chat, message.id).await
     {

@@ -36,7 +36,7 @@ pub async fn cmd_new(
                     .update(&key, |chat| {
                         chat.session_path = Some(info.session_path.clone())
                     })
-                    .await;
+                    .await?;
                 transport::send_in_html(
                     bot,
                     tg::chat_id(msg),

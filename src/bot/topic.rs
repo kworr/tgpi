@@ -60,10 +60,13 @@ pub async fn remember(state: &HandlerState, key: &ChatKey, name: &str) {
     if name.is_empty() || stored_name(state, key).await.as_deref() == Some(name) {
         return;
     }
-    state
+    if let Err(e) = state
         .store
         .update(key, |chat| chat.topic_name = Some(name.to_string()))
-        .await;
+        .await
+    {
+        warn!("cannot persist topic name: key={} error={}", key, e);
+    }
 }
 
 /// The topic title stored for this chat, when one is known.

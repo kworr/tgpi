@@ -27,6 +27,9 @@ pub enum TgpiError {
     #[error("install error: {0}")]
     Install(String),
 
+    #[error("state store error: {0}")]
+    Store(String),
+
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -58,6 +61,7 @@ pub fn to_friendly_error(err: &TgpiError) -> String {
         TgpiError::PiProcess(msg) => format!("Pi process error: {msg}"),
         TgpiError::Voice(msg) => format!("Voice error: {msg}"),
         TgpiError::Install(msg) => format!("Install error: {msg}"),
+        TgpiError::Store(msg) => format!("State storage error: {msg}"),
         TgpiError::Io(e) => format!("IO error: {e}"),
         TgpiError::Http(e) => format!("Network error: {e}"),
         TgpiError::Serde(e) => format!("Data format error: {e}"),
