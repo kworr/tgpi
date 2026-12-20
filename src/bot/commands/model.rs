@@ -248,6 +248,7 @@ async fn select_model(
         return Ok(());
     }
 
+    state.chat_state.cancel_search_reply(&key).await;
     state
         .picker_cache
         .retire(context.chat_id, context.message_id, thread_id)
