@@ -121,7 +121,7 @@ pub async fn handle_model_callback(
             return Ok(());
         };
         let thread_id = context.thread_for_selection(cached.as_ref());
-        let silent = !context.accessible || cached.is_none() || retired;
+        let silent = selection_silent(&context, cached.as_ref());
         return select_model(
             bot,
             query,
@@ -773,6 +773,12 @@ async fn answer_silent(bot: &Client, query: &CallbackQuery) {
         .map(|_: bool| ());
 }
 
+/// Accessible picker taps report their result, even when the picker is retired.
+/// Silence is reserved for unavailable source messages or missing cache context.
+fn selection_silent(context: &CallbackContext, cached: Option<&ModelPicker>) -> bool {
+    !context.accessible || cached.is_none()
+}
+
 /// Show selection feedback normally, or only acknowledge silently in best-effort mode.
 async fn selection_answer(
     bot: &Client,
@@ -924,6 +930,30 @@ mod tests {
 
         let picker = ModelPicker::new(vec![], String::new(), 0, Some(9));
         assert_eq!(context.resolved_thread(Some(&picker)), Some(Some(9)));
+    }
+
+    #[test]
+    fn accessible_retired_picker_selection_reports_feedback() {
+        let context = CallbackContext {
+            chat_id: 1,
+            message_id: 2,
+            thread_id: None,
+            accessible: true,
+        };
+        let picker = ModelPicker {
+            retired: true,
+            ..Default::default()
+        };
+
+        assert!(!selection_silent(&context, Some(&picker)));
+        assert!(selection_silent(&context, None));
+        assert!(selection_silent(
+            &CallbackContext {
+                accessible: false,
+                ..context
+            },
+            Some(&picker)
+        ));
     }
 
     #[test]
