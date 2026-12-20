@@ -300,7 +300,18 @@ fn split_text(text: &str, limit: usize) -> Vec<String> {
     let mut start = 0;
 
     while start < text.len() {
-        let end = std::cmp::min(start + limit, text.len());
+        let mut end = std::cmp::min(start + limit, text.len());
+        while end > start && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == start {
+            // Make progress when the limit cannot fit one complete character.
+            end += text[start..]
+                .chars()
+                .next()
+                .expect("nonempty remainder")
+                .len_utf8();
+        }
         if end < text.len()
 			&& let Some(newline_pos) = text[start..end].rfind('\n')
 		{
@@ -330,5 +341,26 @@ mod tests {
         let chunks = split_text(&text, 12);
         assert_eq!(chunks[0], format!("{}\n", "a".repeat(10)));
         assert_eq!(chunks[1], "b".repeat(10));
+    }
+
+    #[test]
+    fn test_split_never_splits_utf8_character() {
+        let text = format!(
+            "{}{}{}",
+            "&".repeat(800),
+            "x".repeat(95),
+            "é".repeat(1000)
+        );
+        let text = crate::format::escape_html(&text);
+        assert!(!text.is_char_boundary(TELEGRAM_MESSAGE_LIMIT));
+
+        let chunks = split_text(&text, TELEGRAM_MESSAGE_LIMIT);
+
+        assert!(
+            chunks
+                .iter()
+                .all(|chunk| chunk.len() <= TELEGRAM_MESSAGE_LIMIT)
+        );
+        assert_eq!(chunks.concat(), text);
     }
 }
