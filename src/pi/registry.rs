@@ -31,6 +31,15 @@ struct SessionRegistryInner {
     bootstrap_session_path: Option<std::path::PathBuf>,
 }
 
+fn select_session_path(
+    bootstrap: Option<std::path::PathBuf>,
+    stored: Option<std::path::PathBuf>,
+) -> Option<std::path::PathBuf> {
+    bootstrap
+        .filter(|path| path.exists())
+        .or_else(|| stored.filter(|path| path.exists()))
+}
+
 impl SessionRegistry {
     pub fn new(config: Arc<TgpiConfig>, store: Arc<ChatStore>) -> Self {
         let bootstrap = config.pi_session_path.clone();
@@ -63,15 +72,12 @@ impl SessionRegistry {
         }
 
         // Consume bootstrap path on first call, else resume what this chat had.
-        let bootstrap = match inner.bootstrap_session_path.take() {
-            Some(path) => Some(path),
-            None => self
-                .store
-                .get(&ctx.to_string())
-                .await
-                .and_then(|chat| chat.session_path)
-                .filter(|path| path.exists()),
-        };
+        let stored = self
+            .store
+            .get(&ctx.to_string())
+            .await
+            .and_then(|chat| chat.session_path);
+        let bootstrap = select_session_path(inner.bootstrap_session_path.take(), stored);
 
         let session = CliSession::create(self.config.clone(), ctx.clone(), bootstrap).await?;
 
@@ -117,5 +123,39 @@ impl SessionRegistry {
     pub async fn list(&self) -> Vec<SessionInfo> {
         let inner = self.inner.read().await;
         inner.sessions.values().map(|s| s.info()).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_bootstrap_uses_existing_stored_session() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let stored = dir.path().join("stored.jsonl");
+        std::fs::write(&stored, "").expect("write stored session");
+
+        assert_eq!(
+            select_session_path(
+                Some(dir.path().join("missing.jsonl")),
+                Some(stored.clone()),
+            ),
+            Some(stored)
+        );
+    }
+
+    #[test]
+    fn existing_bootstrap_precedes_stored_session() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let bootstrap = dir.path().join("bootstrap.jsonl");
+        let stored = dir.path().join("stored.jsonl");
+        std::fs::write(&bootstrap, "").expect("write bootstrap session");
+        std::fs::write(&stored, "").expect("write stored session");
+
+        assert_eq!(
+            select_session_path(Some(bootstrap.clone()), Some(stored)),
+            Some(bootstrap)
+        );
     }
 }
