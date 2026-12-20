@@ -81,6 +81,30 @@ impl SessionRegistry {
         Ok(session)
     }
 
+    /// Create and install a fresh session without using the bootstrap path or
+    /// restoring the chat's previous stored session.
+    ///
+    /// The write lock covers replacement and the durable binding update, so a
+    /// concurrent lookup cannot reinsert the old session during `/new`.
+    pub async fn create_new(&self, ctx: &SessionContext) -> Result<Arc<dyn PiSession>> {
+        let mut inner = self.inner.write().await;
+        let session = CliSession::create(self.config.clone(), ctx.clone(), None).await?;
+        let session: Arc<dyn PiSession> = Arc::new(session);
+
+        if let Some(old) = inner.sessions.remove(ctx) {
+            old.dispose().await.ok();
+        }
+        inner.sessions.insert(ctx.clone(), session.clone());
+
+        let session_path = session.info().session_path.clone();
+        self.store
+            .update(&ctx.to_string(), |chat| {
+                chat.session_path = Some(session_path);
+            })
+            .await;
+        Ok(session)
+    }
+
     /// Remove a session for the given context.
     pub async fn remove(&self, ctx: &SessionContext) {
         let mut inner = self.inner.write().await;

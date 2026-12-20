@@ -14,13 +14,7 @@ pub async fn cmd_new(
     let key = crate::bot::state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
     let ctx = crate::bot::state::chat_key_to_context(&key);
 
-    state.sessions.remove(&ctx).await;
-    // /new must not resume the stored session, so forget the old path first.
-    state
-        .store
-        .update(&key, |chat| chat.session_path = None)
-        .await;
-    match state.sessions.get_or_create(&ctx).await {
+    match state.sessions.create_new(&ctx).await {
         Ok(session) => {
             let info = session.info();
             // The new session replaces the old status message: /new posts the fresh
