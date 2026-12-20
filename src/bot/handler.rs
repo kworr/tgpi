@@ -139,6 +139,28 @@ async fn download_with_retry(client: &reqwest::Client, url: &str) -> crate::erro
     Err(last_err.unwrap())
 }
 
+fn telegram_file_url(
+    bot_token: &str,
+    path: Option<String>,
+) -> crate::error::Result<String> {
+    let path = path.ok_or_else(|| {
+        crate::error::TgpiError::Telegram("GetFile returned no file path".to_string())
+    })?;
+    Ok(format!(
+        "https://api.telegram.org/file/bot{bot_token}/{path}"
+    ))
+}
+
+async fn download_telegram_file(
+    bot: &Client,
+    state: &HandlerState,
+    file_id: &str,
+) -> crate::error::Result<Vec<u8>> {
+    let tg_file = bot.execute(GetFile::new(file_id)).await?;
+    let url = telegram_file_url(&state.config.telegram_bot_token, tg_file.file_path)?;
+    download_with_retry(&state.http, &url).await
+}
+
 /// Teloxide endpoint: handle voice/audio messages.
 pub async fn voice_handler(
     bot: &Client,
@@ -195,16 +217,7 @@ pub async fn voice_handler(
     let temp_dir = std::env::temp_dir().join("tgpi");
     smol::fs::create_dir_all(&temp_dir).await.ok();
     let ogg_path = temp_dir.join(format!("voice_{}.ogg", msg.id));
-    let tg_file = bot.execute(GetFile::new(file_id.as_str())).await?;
-    let Some(path) = tg_file.file_path else {
-        return Ok(());
-    };
-    let url = format!(
-        "https://api.telegram.org/file/bot{}/{}",
-        state.config.telegram_bot_token, path
-    );
-
-    let resp = match download_with_retry(&state.http, &url).await {
+    let resp = match download_telegram_file(bot, state, &file_id).await {
         Ok(b) => b,
         Err(e) => {
             state.chat_state.end_transcribing(&key).await;
@@ -361,16 +374,7 @@ pub async fn photo_handler(
     let temp_dir = std::env::temp_dir().join("tgpi");
     smol::fs::create_dir_all(&temp_dir).await.ok();
     let img_path = temp_dir.join(format!("photo_{}.jpg", msg.id));
-    let tg_file = bot.execute(GetFile::new(file_id.as_str())).await?;
-    let Some(path) = tg_file.file_path else {
-        return Ok(());
-    };
-    let url = format!(
-        "https://api.telegram.org/file/bot{}/{}",
-        state.config.telegram_bot_token, path
-    );
-
-    let resp = match download_with_retry(&state.http, &url).await {
+    let resp = match download_telegram_file(bot, state, &file_id).await {
         Ok(b) => b,
         Err(e) => {
             state.chat_state.end_processing(&key).await;
@@ -1022,4 +1026,23 @@ pub async fn retry_handler(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn missing_telegram_file_path_is_an_error() {
+        assert!(telegram_file_url("test-token", None).is_err());
+    }
+
+    #[test]
+    fn telegram_file_url_uses_returned_path() {
+        assert_eq!(
+            telegram_file_url("test-token", Some("dir/file.ogg".to_string()))
+                .expect("Telegram file URL"),
+            "https://api.telegram.org/file/bottest-token/dir/file.ogg"
+        );
+    }
 }
