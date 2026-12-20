@@ -1,7 +1,10 @@
 //! `/model` — picker for the AI model, with a filter, ten models per page,
 //! catalog refresh, and Back / Search / Next buttons.
 
+use std::collections::BTreeSet;
+
 use log::warn;
+use regex::RegexBuilder;
 use tgbot::api::Client;
 use tgbot::types::{
     AnswerCallbackQuery, CallbackQuery, ForceReply, InlineKeyboardMarkup,
@@ -51,6 +54,7 @@ pub async fn cmd_model(
         .unwrap_or_else(|| "default".to_string());
 
     let filter = command_filter(tg::text(msg).unwrap_or_default());
+    let filter = (!filter.is_empty()).then_some(filter);
     let models = match CliSession::list_models().await {
         Ok(models) => models,
         Err(e) => {
@@ -577,9 +581,9 @@ pub async fn consume_filter_reply(bot: &Client, msg: &Message, state: &HandlerSt
     }
 
     let filter = if text.trim() == "-" {
-        String::new()
+        None
     } else {
-        text.trim().to_string()
+        Some(text.trim().to_string())
     };
     let models = match CliSession::list_models().await {
         Ok(models) => models,
@@ -597,8 +601,13 @@ pub async fn consume_filter_reply(bot: &Client, msg: &Message, state: &HandlerSt
     let current = current_model(chat_id, thread_id, state).await;
     if let Err(e) = send_picker(bot, chat_id, thread_id, state, &current, models, filter).await {
         warn!("failed to send model picker: error={e}");
-        let _ = transport::send_in_html(bot, chat_id, thread_id, "❌ Could not create model picker.")
-            .await;
+        let _ = transport::send_in_html(
+            bot,
+            chat_id,
+            thread_id,
+            format!("❌ Could not create model picker: {}", escape_html(&e.to_string())),
+        )
+        .await;
     }
     true
 }
@@ -641,7 +650,50 @@ fn skipped_report_chunks(text: &str) -> Vec<String> {
     )
 }
 
+/// Validate an explicit search against the current catalog.
+///
+/// The expression checks only length and character membership. It deliberately
+/// does not require a provider/model format. Empty catalogs are left to the
+/// normal empty-catalogue response.
+fn validate_filter(filter: &str, models: &[ModelInfo]) -> Result<(), TgpiError> {
+    if models.is_empty() {
+        return Ok(());
+    }
+
+    let mut allowed = BTreeSet::new();
+    let mut max_chars = 1;
+    for model in models {
+        let id = model.to_string();
+        max_chars = max_chars.max(id.chars().count());
+        allowed.extend(id.chars());
+    }
+    // Callback-safe IDs are bounded; the cap also keeps a long catalog entry
+    // from producing an unbounded picker header.
+    let max_chars = max_chars.clamp(1, keyboard::MAX_CALLBACK_DATA_LEN);
+    let allowed = allowed
+        .into_iter()
+        .map(|ch| regex::escape(&ch.to_string()))
+        .collect::<Vec<_>>()
+        .join("");
+    let pattern = format!(r"^[{allowed}]{{1,{max_chars}}}$");
+    let regex = RegexBuilder::new(&pattern)
+        .case_insensitive(true)
+        .build()
+        .map_err(|e| {
+            TgpiError::InvalidMessage(format!("cannot build model filter validator: {e}"))
+        })?;
+
+    if regex.is_match(filter) {
+        Ok(())
+    } else {
+        Err(TgpiError::InvalidMessage(format!(
+            "filter must contain 1..={max_chars} characters from the current model catalog"
+        )))
+    }
+}
+
 /// Send and cache a new picker message.
+/// `None` means an unfiltered picker; `Some` is an explicit search.
 /// Returns whether a picker was created, or `false` after an empty-catalogue report.
 async fn send_picker(
     bot: &Client,
@@ -650,8 +702,15 @@ async fn send_picker(
     state: &HandlerState,
     current: &str,
     models: Vec<ModelInfo>,
-    filter: String,
+    filter: Option<String>,
 ) -> crate::error::Result<bool> {
+    let filter = match filter {
+        Some(filter) => {
+            validate_filter(&filter, &models)?;
+            filter
+        }
+        None => String::new(),
+    };
     let (models, skipped) = partition_models(models);
     report_skipped_models(bot, chat_id, &skipped).await;
 
@@ -713,7 +772,7 @@ async fn recover_picker(
         state,
         &current,
         models,
-        filter,
+        (!filter.is_empty()).then_some(filter),
     )
     .await
     {
@@ -969,6 +1028,20 @@ mod tests {
             command_filter("/model  mistral / large "),
             "mistral / large"
         );
+    }
+
+    #[test]
+    fn filter_validation_checks_length_and_allowed_characters() {
+        let models = vec![model("a.b", "c-d")];
+        assert!(validate_filter("a", &models).is_ok());
+        assert!(validate_filter("A.B/C-D", &models).is_ok());
+        assert!(validate_filter("", &models).is_err());
+        assert!(validate_filter("a b", &models).is_err());
+        assert!(validate_filter("a!", &models).is_err());
+
+        let models = vec![model("provider", &"x".repeat(100))];
+        assert!(validate_filter(&"x".repeat(64), &models).is_ok());
+        assert!(validate_filter(&"x".repeat(65), &models).is_err());
     }
 
     #[test]
