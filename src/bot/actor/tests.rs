@@ -8,6 +8,7 @@ use crate::bot::handler::HandlerState;
 use crate::bot::picker::PickerCache;
 use crate::bot::router::Router;
 use crate::bot::state::BotChatState;
+use crate::bot::tool_state::ToolStateStore;
 use crate::config::TgpiConfig;
 use crate::pi::registry::SessionRegistry;
 use crate::store::ChatStore;
@@ -60,6 +61,7 @@ fn handler_state(dir: &std::path::Path) -> HandlerState {
         chat_state: BotChatState::new(),
         http: reqwest::Client::new(),
         picker_cache: PickerCache::default(),
+        tool_state: ToolStateStore::default(),
         store,
         bot_username: None,
         config,

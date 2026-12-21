@@ -144,6 +144,9 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
     let store = Arc::new(ChatStore::load(ChatStore::default_path()));
     let sessions = SessionRegistry::new(config.clone(), store.clone());
     let chat_state = state::BotChatState::new();
+    let tool_state = tool_state::ToolStateStore::with_ttl(tool_state::tool_state_ttl(
+        config.pi_timeout_secs,
+    ));
 
     let handler_state = HandlerState {
         config: config.clone(),
@@ -151,6 +154,7 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
         chat_state: chat_state.clone(),
         http: http_client,
         picker_cache: picker::PickerCache::default(),
+        tool_state: tool_state.clone(),
         store,
         bot_username,
     };
@@ -202,6 +206,28 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
     );
     let bot_handler = BotHandler::new(tg.clone(), handler_state, router.handle());
 
+    let (tool_maintenance_stop_tx, tool_maintenance_stop_rx) = smol::channel::bounded(1);
+    let maintenance_tool_state = tool_state.clone();
+    let tool_maintenance_task = smol::spawn(async move {
+        loop {
+            let stop = smol::future::or(
+                async {
+                    smol::Timer::after(router::DEFAULT_MAINTENANCE_INTERVAL).await;
+                    false
+                },
+                async {
+                    tool_maintenance_stop_rx.recv().await.ok();
+                    true
+                },
+            )
+            .await;
+            if stop {
+                break;
+            }
+            maintenance_tool_state.purge();
+        }
+    });
+
     let mut attempt = 0;
     loop {
         attempt += 1;
@@ -225,6 +251,8 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
         smol::Timer::after(POLL_RETRY_DELAY).await;
     }
 
+    tool_maintenance_stop_tx.try_send(()).ok();
+    tool_maintenance_task.await;
     router.shutdown().await;
     Ok(())
 }

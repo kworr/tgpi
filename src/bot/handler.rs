@@ -13,7 +13,7 @@ use crate::bot::state::{self, BotChatState, ChatKey};
 use crate::bot::status;
 use crate::bot::temp_file::TempFile;
 use crate::bot::tg;
-use crate::bot::tool_state::{self, ActiveTools};
+use crate::bot::tool_state::{self, ToolStateGuard, ToolStateStore};
 use crate::bot::transport;
 use crate::config::TgpiConfig;
 use crate::error::to_friendly_error;
@@ -32,6 +32,8 @@ pub struct HandlerState {
     pub http: reqwest::Client,
     /// Temporary model-picker views keyed by chat and message ID.
     pub picker_cache: PickerCache,
+    /// Active tool messages checked out by the current actor and restored on drop.
+    pub(crate) tool_state: ToolStateStore,
     /// Durable chat state: session path and status message id per chat.
     pub store: Arc<ChatStore>,
     /// This bot's own username from `getMe`, used to ignore commands addressed
@@ -704,7 +706,7 @@ async fn process_prompt(
         // Each Pi turn owns one answer buffer, posted complete at turn_end.
         let mut pending = TurnBuffer::default();
         let mut thinking = String::new();
-        let mut tools = ActiveTools::new();
+        let mut tools = ToolStateGuard::new(status_state.tool_state.clone(), &chat_key);
 
         while let Ok(event) = rx.recv().await {
             if status_activity_event(&event)
