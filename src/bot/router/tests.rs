@@ -432,6 +432,48 @@ fn public_outgoing_channel_is_independent_per_key() {
 }
 
 #[test]
+fn recovery_stop_signal_releases_actor_work() {
+    smol::block_on(async {
+        let (started_tx, started_rx) = smol::channel::unbounded();
+        let (released_tx, released_rx) = smol::channel::unbounded();
+        let mut inner = RouterInner::new_with_recovery(
+            move |ctx, rx| {
+                let started_tx = started_tx.clone();
+                let released_tx = released_tx.clone();
+                async move {
+                    let update = rx.recv().await.expect("actor update");
+                    ctx.running(update.seq).await;
+                    started_tx.try_send(()).ok();
+                    let stop = ctx.clone();
+                    smol::future::or(
+                        async move { stop.stopped().await },
+                        std::future::pending::<()>(),
+                    )
+                    .await;
+                    released_tx.try_send(()).ok();
+                    ctx.exited(update.seq).await;
+                }
+            },
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            move |ctx| async move {
+                ctx.stop();
+            },
+            move |_key, _generation, _reason, _range| async { Ok::<(), String>(()) },
+        );
+        let key = key();
+        inner.route_update(key.clone(), "one").expect("first update");
+        recv_within(&started_rx).await;
+
+        inner.recover(&key, "test stop".to_string()).await;
+
+        recv_within(&released_rx).await;
+        assert!(!inner.actors.contains_key(&key));
+        inner.shutdown().await;
+    });
+}
+
+#[test]
 fn handler_actions_run_without_creating_an_actor() {
     smol::block_on(async {
         let starts = Arc::new(AtomicU64::new(0));

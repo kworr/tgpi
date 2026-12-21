@@ -1,6 +1,33 @@
 use super::*;
 
 impl<P: Send + 'static> ActorContext<P> {
+    pub fn key(&self) -> &ConversationKey {
+        &self.key
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    /// Signal the owning actor to drop its current work and exit.
+    pub fn stop(&self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        self.stop_tx.try_send(()).ok();
+    }
+
+    /// Wait until Router requests actor termination.
+    /// Only the owning actor loop receives from the shared stop channel.
+    pub async fn stopped(&self) {
+        if self.is_stopped() {
+            return;
+        }
+        self.stop_rx.recv().await.ok();
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stop_flag.load(Ordering::Relaxed)
+    }
+
     pub async fn running(&self, seq: u64) {
         self.emit(ActorStatus::Running {
             key: self.key.clone(),

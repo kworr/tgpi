@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use async_compat::Compat;
 use log::{info, warn};
 use smol::channel as mpsc;
 use smol::prelude::*;
@@ -245,7 +246,7 @@ impl<P: Send + 'static> Router<P> {
         let rx = inner.control_rx.take().expect("Router receiver");
         Self {
             handle,
-            task: Some(smol::spawn(inner.run(rx))),
+            task: Some(smol::spawn(Compat::new(inner.run(rx)))),
         }
     }
 
@@ -267,6 +268,9 @@ pub struct ActorContext<P> {
     generation: u64,
     progress: Arc<AtomicU64>,
     exited: Arc<AtomicBool>,
+    stop_tx: mpsc::Sender<()>,
+    stop_rx: mpsc::Receiver<()>,
+    stop_flag: Arc<AtomicBool>,
 }
 
 impl<P> Clone for ActorContext<P> {
@@ -277,6 +281,9 @@ impl<P> Clone for ActorContext<P> {
             generation: self.generation,
             progress: self.progress.clone(),
             exited: self.exited.clone(),
+            stop_tx: self.stop_tx.clone(),
+            stop_rx: self.stop_rx.clone(),
+            stop_flag: self.stop_flag.clone(),
         }
     }
 }
@@ -500,6 +507,7 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
         self.next_generation += 1;
         let generation = self.next_generation;
         let (sender, receiver) = mpsc::unbounded();
+        let (stop_tx, stop_rx) = mpsc::bounded(1);
         let context = ActorContext {
             control: RouterHandle {
                 control: self.control_sender(),
@@ -508,11 +516,14 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
             generation,
             progress: Arc::new(AtomicU64::new(0)),
             exited: Arc::new(AtomicBool::new(false)),
+            stop_tx,
+            stop_rx,
+            stop_flag: Arc::new(AtomicBool::new(false)),
         };
         self.outbound_barrier(&key, generation);
         let run = (self.factory)(context.clone(), receiver);
         let handle_context = context.clone();
-        let task = smol::spawn(async move {
+        let task = smol::spawn(Compat::new(async move {
             let result = AssertUnwindSafe(run).catch_unwind().await;
             match result {
                 Ok(()) if !context.is_exited() => {
@@ -529,7 +540,7 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
                         .await;
                 }
             }
-        });
+        }));
         self.actors.insert(
             key,
             ConversationHandle {
@@ -690,8 +701,19 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
     }
 
     async fn shutdown(&mut self) {
+        let contexts = self
+            .actors
+            .values()
+            .map(|handle| handle.context.clone())
+            .collect::<Vec<_>>();
+        for context in &contexts {
+            context.stop();
+        }
         for handle in self.actors.values() {
             handle.sender.close();
+        }
+        for context in contexts {
+            (self.stop_factory)(context).await;
         }
         let tasks = self
             .actors
