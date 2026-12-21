@@ -15,6 +15,7 @@ mod temp_file;
 mod tool_state;
 mod update_handler;
 
+use std::future::Future;
 use std::sync::Arc;
 
 use log::{info, warn};
@@ -32,6 +33,54 @@ use update_handler::BotHandler;
 const MAX_POLL_RETRIES: u32 = 5;
 /// Delay between polling retries.
 const POLL_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+
+fn recovery_target(
+    key: &router::ConversationKey,
+) -> Result<(i64, Option<i64>), String> {
+    match key {
+        router::ConversationKey::Telegram { chat_id, .. } => Ok((*chat_id, None)),
+        router::ConversationKey::PromptInbox => {
+            Err("no visible PromptInbox error destination; preserving actor".to_string())
+        }
+    }
+}
+
+async fn report_recovery_with<F, Fut>(
+    key: router::ConversationKey,
+    reason: String,
+    send: F,
+) -> Result<(), String>
+where
+    F: FnOnce(i64, Option<i64>, String) -> Fut,
+    Fut: Future<Output = Result<(), String>>,
+{
+    let (chat_id, thread_id) = recovery_target(&key)?;
+    match send(chat_id, thread_id, reason.clone()).await {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            eprintln!("actor recovery report failed for key={key:?}: {error}; reason={reason}");
+            Ok(())
+        }
+    }
+}
+
+async fn report_recovery(
+    bot: &tgbot::api::Client,
+    key: router::ConversationKey,
+    reason: String,
+) -> Result<(), String> {
+    let bot = bot.clone();
+    report_recovery_with(key, reason, move |chat_id, thread_id, reason| {
+        let bot = bot.clone();
+        async move {
+            transport::send_error(&bot, chat_id, thread_id, &reason)
+                .await
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
+    })
+    .await
+}
 
 /// Build and run the Telegram bot.
 pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
@@ -148,25 +197,7 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
         },
         move |key, _generation, reason, _range| {
             let bot = report_bot.clone();
-            async move {
-                match key {
-                    router::ConversationKey::Telegram {
-                        chat_id,
-                        message_thread_id,
-                    } => transport::send_error(
-                        &bot,
-                        chat_id,
-                        message_thread_id.map(i64::from),
-                        &reason,
-                    )
-                    .await
-                    .map(|_| ())
-                    .map_err(|error| error.to_string()),
-                    router::ConversationKey::PromptInbox => Err(
-                        "no visible PromptInbox error destination; preserving actor".to_string(),
-                    ),
-                }
-            }
+            async move { report_recovery(&bot, key, reason).await }
         },
     );
     let inbox_state = handler_state.clone();
@@ -208,6 +239,24 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
 mod tests {
     use super::*;
     use tgbot::types::{CallbackQuery, Message, Update, UpdateType};
+
+    #[test]
+    fn recovery_report_uses_general_and_accepts_stderr_fallback() {
+        smol::block_on(async {
+            let key = router::ConversationKey::Telegram {
+                chat_id: 10,
+                message_thread_id: Some(20),
+            };
+            let result = report_recovery_with(key, "boom".to_string(), |chat, thread, _| async move {
+                assert_eq!(chat, 10);
+                assert_eq!(thread, None);
+                Err("Telegram unavailable".to_string())
+            })
+            .await;
+            assert!(result.is_ok());
+            assert!(recovery_target(&router::ConversationKey::PromptInbox).is_err());
+        });
+    }
 
     #[test]
     fn test_chat_key_from_update_message() {
