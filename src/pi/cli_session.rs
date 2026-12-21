@@ -733,6 +733,12 @@ impl PiSession for CliSession {
         self.execute_streaming(args, &tx).await
     }
 
+    async fn steer(&self, _text: &str, _images: &[PathBuf]) -> Result<()> {
+        Err(TgpiError::PiSession(
+            "steering requires a persistent RPC session".to_string(),
+        ))
+    }
+
     async fn abort(&self) -> Result<()> {
         let mut running = self.running_child.lock().await;
         let Some(child) = running.as_mut() else {

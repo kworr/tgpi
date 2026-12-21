@@ -375,6 +375,12 @@ impl PiSession for RpcSession {
         self.run(text, Vec::new(), &tx).await
     }
 
+    async fn steer(&self, text: &str, images: &[PathBuf]) -> Result<()> {
+        let images = load_images(images).await?;
+        self.client.steer(text, images).await?;
+        Ok(())
+    }
+
     async fn abort(&self) -> Result<()> {
         self.client.abort().await
     }
@@ -578,6 +584,71 @@ mod tests {
     }
 
     #[test]
+    fn session_steers_while_prompt_is_running() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let program = adapter_script(dir.path(), "adapter-steering.sh", ADAPTER_RPC);
+        smol::block_on(async {
+            let options = RpcClientOptions {
+                program,
+                cwd: Some(dir.path().to_path_buf()),
+                request_timeout: Duration::from_secs(1),
+                ..RpcClientOptions::default()
+            };
+            let session = Arc::new(
+                RpcSession::with_client(
+                    options,
+                    SessionContext {
+                        chat_id: 1,
+                        message_thread_id: None,
+                    },
+                    dir.path().to_path_buf(),
+                    Duration::from_secs(1),
+                )
+                .await
+                .expect("RPC session"),
+            );
+            let (tx, rx) = mpsc::unbounded();
+            let running = {
+                let session = session.clone();
+                smol::spawn(async move { session.prompt_streaming("wait", tx).await })
+            };
+            let first = smol::future::or(
+                async { Some(rx.recv().await) },
+                async {
+                    smol::Timer::after(Duration::from_secs(1)).await;
+                    None
+                },
+            )
+            .await
+            .expect("turn start timeout")
+            .expect("turn start event");
+            assert!(matches!(first, PiEvent::TurnStart));
+
+            session.steer("next", &[]).await.expect("steer prompt");
+            let response = running.await.expect("steered prompt response");
+            assert_eq!(response.text, "steered");
+            let mut events = Vec::new();
+            while let Ok(event) = rx.recv().await {
+                events.push(event);
+            }
+            assert!(events.iter().any(|event| matches!(
+                event,
+                PiEvent::TextDelta { delta } if delta == "steered"
+            )));
+            session.dispose().await.expect("dispose");
+
+            let log = std::fs::read_to_string(dir.path().join("rpc-commands.jsonl"))
+                .expect("command log");
+            assert!(
+                log.find("\"type\":\"prompt\"")
+                    .zip(log.find("\"type\":\"steer\""))
+                    .is_some_and(|(prompt, steer)| prompt < steer),
+                "{log}"
+            );
+        });
+    }
+
+    #[test]
     fn session_turn_deadline_aborts() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let body = ADAPTER_RPC.replace(
@@ -644,9 +715,18 @@ while IFS= read -r line; do
         *'"type":"prompt"'*)
             printf '{"id":"%s","type":"response","command":"prompt","success":true,"data":{"disposition":"started","agentInvoked":true}}\n' "$id"
             printf '{"type":"turn_start"}\n'
-            printf '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"answer"}}\n'
-            printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"answer"}],"usage":{"input":10,"output":5,"cost":{"total":0.25}}}}\n'
-            printf '{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"answer"}],"usage":{"input":10,"output":5,"cost":{"total":0.25}}}}\n'
+            case "$line" in
+                *'"message":"wait"'*) ;;
+                *)
+                    printf '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"answer"}}\n'
+                    printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"answer"}],"usage":{"input":10,"output":5,"cost":{"total":0.25}}}}\n'
+                    printf '{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"answer"}],"usage":{"input":10,"output":5,"cost":{"total":0.25}}}}\n'
+                    printf '{"type":"agent_settled","aborted":false}\n' ;;
+            esac ;;
+        *'"type":"steer"'*)
+            printf '{"id":"%s","type":"response","command":"steer","success":true,"data":{"disposition":"queued"}}\n' "$id"
+            printf '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"steered"}}\n'
+            printf '{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"steered"}]}}\n'
             printf '{"type":"agent_settled","aborted":false}\n' ;;
         *'"type":"get_session_stats"'*)
             printf '{"id":"%s","type":"response","command":"get_session_stats","success":true,"data":{"sessionId":"session-1","totalMessages":2,"tokens":{"input":10,"output":5},"cost":0.25}}\n' "$id" ;;
