@@ -28,12 +28,6 @@ pub async fn cmd_model(
     msg: &Message,
     state: &HandlerState,
 ) -> crate::error::Result<()> {
-    if !tg::message_sender_allowed(msg, &state.config.telegram_allowed_user_ids, false) {
-        transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), "⛔ You are not authorized.")
-            .await?;
-        return Ok(());
-    }
-
     let chat_id = tg::chat_id(msg);
     let thread_id = tg::thread_id(msg);
     let key = crate::bot::state::chat_key(chat_id, thread_id);
@@ -93,11 +87,6 @@ pub async fn handle_model_callback(
     query: &CallbackQuery,
     state: &HandlerState,
 ) -> crate::error::Result<()> {
-    if !tg::callback_sender_allowed(query, &state.config.telegram_allowed_user_ids) {
-        answer(bot, query, "⛔ You are not authorized.").await?;
-        return Ok(());
-    }
-
     let Some(data) = query.data.clone() else {
         answer(bot, query, "❌ Invalid callback.").await?;
         return Ok(());
@@ -562,9 +551,6 @@ async fn open_search(
 
 /// Consume one pending search reply and create a new picker message.
 pub async fn consume_filter_reply(bot: &Client, msg: &Message, state: &HandlerState) -> bool {
-    if !tg::message_sender_allowed(msg, &state.config.telegram_allowed_user_ids, false) {
-        return false;
-    }
     let chat_id = tg::chat_id(msg);
     let thread_id = tg::thread_id(msg);
     let key = crate::bot::state::chat_key(chat_id, thread_id);
