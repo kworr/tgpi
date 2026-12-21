@@ -27,7 +27,8 @@ Conversation identity is the full `(chat_id, message_thread_id)` key. General-to
 
 - Post partial answer text once before an error, then clear the turn buffer.
 - On detected RPC process failure, report that the current update and RPC-queued steering will not be replayed, then attempt session removal and recreation at most three times. Actor-local pending updates remain queued. A successful restart restores the durable session path and continues without replaying partial work. New session paths are persisted even when status messages are disabled.
-- After the third failed restart attempt, the actor reports `Failed`. Router reports the failure to the same chat's General topic (`message_thread_id=None`). If Telegram delivery fails, stderr is the fallback visible report and recovery proceeds. PromptInbox still needs an approved General chat ID; its current reporter preserves the actor and queue.
+- After the third failed restart attempt, the actor reports `Failed`. Router reports the failure to the same chat's General topic (`message_thread_id=None`). If Telegram delivery fails, stderr is the fallback visible report and recovery proceeds.
+- PromptInbox uses stderr/log only; no General destination or new config is required. Failed `.txt` files are preserved and tagged with their `mtime`. The legacy poller skips each failed file until that file changes, preventing retry spam and automatic replay. RPC process failures use the same maximum of three restart attempts. Full PromptInbox actor routing remains a separate migration step.
 - The first eligible conversation consumes the configured bootstrap `pi_session_path`; later conversations use their stored paths.
 - Do not use a Router-held receiver clone in the initial actor implementation. Abnormal update loss requires a visible error first.
 - Reactions are cleared at the end of the overall agent run, not between steering turns.
