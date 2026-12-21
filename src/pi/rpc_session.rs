@@ -10,7 +10,7 @@ use smol::channel as mpsc;
 use crate::config::TgpiConfig;
 use crate::error::{Result, TgpiError};
 use crate::pi::rpc::{
-    PromptDisposition, QueueMode, RpcClient, RpcClientOptions, RpcImage,
+    PromptDisposition, QueueMode, RpcClient, RpcClientOptions, RpcImage, collect_until_settled,
 };
 use crate::pi::session::{
     PiEvent, PiSession, PromptResponse, SessionContext, SessionInfo, SessionStats,
@@ -18,6 +18,8 @@ use crate::pi::session::{
 
 mod mapper;
 use mapper::EventMapper;
+
+const ABORT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Persistent RPC-backed Pi session used by the production registry.
 pub struct RpcSession {
@@ -389,7 +391,15 @@ impl PiSession for RpcSession {
     }
 
     async fn abort(&self) -> Result<()> {
-        self.client.abort().await
+        let mut records = self.client.subscribe();
+        let streaming = self.client.get_state().await?.is_streaming;
+        self.client.abort().await?;
+        if !streaming {
+            return Ok(());
+        }
+        collect_until_settled(&mut records, ABORT_CONFIRM_TIMEOUT)
+            .await
+            .map(drop)
     }
 
     async fn set_model(&self, model: &str) -> Result<()> {
@@ -692,6 +702,47 @@ mod tests {
             let log = std::fs::read_to_string(dir.path().join("rpc-commands.jsonl"))
                 .expect("command log");
             assert!(log.contains("\"type\":\"abort\""));
+        });
+    }
+
+    #[test]
+    fn abort_waits_until_rpc_turn_settles() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let body = ADAPTER_RPC
+            .replace("\"isStreaming\":false", "\"isStreaming\":true")
+            .replace(
+                r#"            printf '{"id":"%s","type":"response","command":"abort","success":true}\n' "$id" ;;"#,
+                r#"            printf '{"id":"%s","type":"response","command":"abort","success":true}\n' "$id"
+            sleep 1
+            printf done > abort-settled
+            printf '{"type":"agent_settled","aborted":true}\n' ;;"#,
+            );
+        assert!(body.contains("abort-settled"));
+        let program = adapter_script(dir.path(), "adapter-delayed-abort.sh", &body);
+        smol::block_on(async {
+            let session = RpcSession::with_client(
+                RpcClientOptions {
+                    program,
+                    cwd: Some(dir.path().to_path_buf()),
+                    request_timeout: Duration::from_secs(2),
+                    ..RpcClientOptions::default()
+                },
+                SessionContext {
+                    chat_id: 1,
+                    message_thread_id: None,
+                },
+                dir.path().to_path_buf(),
+                Duration::from_secs(1),
+            )
+            .await
+            .expect("RPC session");
+
+            session.abort().await.expect("confirmed abort");
+            assert!(
+                dir.path().join("abort-settled").exists(),
+                "abort returned before agent_settled"
+            );
+            session.dispose().await.expect("dispose");
         });
     }
 

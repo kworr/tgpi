@@ -771,11 +771,14 @@ impl PiSession for CliSession {
                     TgpiError::PiProcess(format!("pi process error: {e}"))
                 })?;
                 info!("pi process exited after abort: status={status}");
+                *running = None;
                 Ok(())
             }
             None => {
                 warn!("pi did not exit within 10s after SIGTERM");
-                Ok(())
+                Err(TgpiError::PiProcess(
+                    "pi did not exit within 10s after SIGTERM".to_string(),
+                ))
             }
         }
     }

@@ -52,6 +52,14 @@ struct RunningWork {
     seq: u64,
 }
 
+fn finish_abort(result: &Result<()>, running: &mut Option<RunningWork>) -> bool {
+    if result.is_err() {
+        return false;
+    }
+    *running = None;
+    true
+}
+
 struct Actor {
     ctx: ActorContext<BotUpdate>,
     bot: Client,
@@ -457,17 +465,18 @@ impl Actor {
     }
 
     async fn abort(&self, message: &Message, running: &mut Option<RunningWork>) {
-        running.take();
         let key = chat_key(self.ctx.key());
         if let Some(key) = &key {
             self.state.chat_state.cancel_search_reply(key).await;
         }
-        let result = match self.session().await {
+        let session = self.session().await;
+        let result = match &session {
             Some(session) => session.abort().await,
             None => Ok(()),
         };
-        if result.is_ok()
-            && let Some(session) = self.session().await
+        let confirmed = finish_abort(&result, running);
+        if confirmed
+            && let Some(session) = session
         {
             handler::mark_aborted_turn(&session).await;
         }

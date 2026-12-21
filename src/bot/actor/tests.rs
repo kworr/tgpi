@@ -210,6 +210,22 @@ fn telegram_session_context_preserves_the_full_key() {
 }
 
 #[test]
+fn failed_abort_preserves_running_work() {
+    let mut running = Some(RunningWork {
+        future: Box::pin(async {}),
+        kind: WorkKind::Prompt,
+        seq: 1,
+    });
+    let failure = Err(TgpiError::PiProcess("abort failed".to_string()));
+    assert!(!finish_abort(&failure, &mut running));
+    assert!(running.is_some());
+
+    let confirmed = Ok(());
+    assert!(finish_abort(&confirmed, &mut running));
+    assert!(running.is_none());
+}
+
+#[test]
 fn immediate_controls_do_not_reorder_ordinary_work() {
     let text = BotUpdate::Text(message());
     assert_eq!(
