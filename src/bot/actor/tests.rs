@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use tgbot::types::Message;
 
 use crate::bot::handler::HandlerState;
-use crate::bot::picker::PickerCache;
+use crate::bot::picker::{ModelPicker, PickerCache};
 use crate::bot::router::Router;
 use crate::bot::state::BotChatState;
 use crate::bot::tool_state::ToolStateStore;
@@ -66,6 +66,32 @@ fn handler_state(dir: &std::path::Path) -> HandlerState {
         bot_username: None,
         config,
     }
+}
+
+#[test]
+fn handler_state_clones_share_picker_and_search_state() {
+    let dir = tempfile::TempDir::new().expect("temp dir");
+    let state = handler_state(dir.path());
+    let replacement = state.clone();
+
+    smol::block_on(async {
+        state
+            .picker_cache
+            .insert(10, 99, Some(20), ModelPicker::default())
+            .await;
+        state.picker_cache.retire(10, 99, Some(20)).await;
+        let key = "10::20".to_string();
+        state.chat_state.begin_search_reply(&key).await;
+
+        assert!(
+            replacement
+                .picker_cache
+                .get(10, 99)
+                .await
+                .is_some_and(|picker| picker.retired)
+        );
+        assert!(replacement.chat_state.has_search_reply(&key).await);
+    });
 }
 
 #[test]
