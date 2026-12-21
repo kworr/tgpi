@@ -107,6 +107,13 @@ impl SessionRegistry {
             select_session_path(inner.bootstrap_session_path.take(), stored)
         };
         let session = (self.factory)(self.config.clone(), ctx.clone(), bootstrap).await?;
+        let session_path = session.info().session_path.clone();
+        // Restart must restore this conversation even when status messages are off.
+        self.store
+            .update(&ctx.to_string(), |chat| {
+                chat.session_path = Some(session_path);
+            })
+            .await?;
         self.inner
             .write()
             .await
@@ -228,6 +235,63 @@ mod tests {
             status_pin: false,
             config_source: crate::config::ConfigSource::Missing,
         })
+    }
+
+    #[test]
+    fn session_creation_persists_path_for_restart() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let session_path = dir.path().join("session.jsonl");
+        std::fs::write(&session_path, "").expect("write session");
+        let store = Arc::new(ChatStore::load(dir.path().join("state.toml")));
+        let bootstraps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let factory_bootstraps = bootstraps.clone();
+        let factory: Arc<SessionFactory> = Arc::new(move |config, ctx, bootstrap| {
+            let session_path = session_path.clone();
+            let bootstraps = factory_bootstraps.clone();
+            Box::pin(async move {
+                bootstraps.lock().expect("bootstrap log").push(bootstrap.clone());
+                let session = CliSession::create(
+                    config,
+                    ctx,
+                    bootstrap.or(Some(session_path)),
+                )
+                .await?;
+                Ok(Arc::new(session) as Arc<dyn PiSession>)
+            })
+        });
+        let registry = SessionRegistry::with_factory(
+            test_config(dir.path()),
+            store.clone(),
+            factory,
+        );
+        let ctx = SessionContext {
+            chat_id: 1,
+            message_thread_id: None,
+        };
+
+        smol::block_on(async {
+            registry
+                .get_or_create(&ctx)
+                .await
+                .expect("create session");
+            let stored = store
+                .get(&ctx.to_string())
+                .await
+                .and_then(|chat| chat.session_path);
+            assert_eq!(stored.as_deref(), Some(dir.path().join("session.jsonl").as_path()));
+
+            registry.remove(&ctx).await;
+            registry
+                .get_or_create(&ctx)
+                .await
+                .expect("restart session");
+            let bootstraps = bootstraps.lock().expect("bootstrap log");
+            assert_eq!(bootstraps.len(), 2);
+            assert_eq!(
+                bootstraps[1].as_deref(),
+                Some(dir.path().join("session.jsonl").as_path())
+            );
+        });
     }
 
     #[test]

@@ -3,7 +3,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use log::warn;
+use log::{info, warn};
 use smol::channel as mpsc;
 use tgbot::api::Client;
 use tgbot::types::{CallbackQuery, Message};
@@ -15,6 +15,7 @@ use super::{commands, handler, state, tg, topic, transport};
 use crate::error::{Result, TgpiError};
 use crate::pi::session::{PiSession, SessionContext};
 
+mod recovery;
 mod steering;
 
 #[derive(Debug)]
@@ -237,21 +238,71 @@ impl Actor {
             if context.is_stopped() {
                 return;
             }
-            let mut failed = false;
-            if let Err(error) = result {
-                warn!("actor update failed: key={key:?} generation={generation} error={error}");
-                if matches!(&error, TgpiError::PiProcess(_)) {
-                    context.failed(seq, error.to_string()).await;
-                    failed = true;
+            let mut rpc_error = match result {
+                Ok(()) => None,
+                Err(error) => {
+                    warn!("actor update failed: key={key:?} generation={generation} error={error}");
+                    match error {
+                        TgpiError::PiProcess(_) => Some(error),
+                        _ => None,
+                    }
+                }
+            };
+            if rpc_error.is_none()
+                && let Some(session_ctx) = session_ctx.clone()
+                && let Some(session) = state.sessions.get(&session_ctx).await
+            {
+                match session.is_running().await {
+                    Ok(_) => {}
+                    Err(error) => {
+                        warn!("actor RPC state failed: key={key:?} generation={generation} error={error}");
+                        rpc_error = Some(error);
+                    }
                 }
             }
-            if !failed
-                && let Some(session_ctx) = session_ctx
-                && let Some(session) = state.sessions.get(&session_ctx).await
-                && let Err(error) = session.is_running().await
+            let Some(error) = rpc_error else {
+                return;
+            };
+
+            if let ConversationKey::Telegram {
+                chat_id,
+                message_thread_id,
+            } = &key
             {
-                warn!("actor RPC state failed: key={key:?} generation={generation} error={error}");
+                let report = format!(
+                    "❌ Pi RPC failed: {error}. Attempting restart; current update and RPC-queued steering will not be replayed."
+                );
+                if let Err(report_error) = transport::send_error(
+                    &bot,
+                    *chat_id,
+                    message_thread_id.map(i64::from),
+                    &report,
+                )
+                .await
+                {
+                    context
+                        .failed(
+                            seq,
+                            format!("RPC error report failed: {report_error}; original error: {error}"),
+                        )
+                        .await;
+                    return;
+                }
+            }
+
+            let Some(session_ctx) = session_ctx else {
                 context.failed(seq, error.to_string()).await;
+                return;
+            };
+            match recovery::restart(&state, &session_ctx).await {
+                Ok(()) => {
+                    info!("RPC restarted: key={key:?} generation={generation}; current update and RPC-queued steering were not replayed");
+                }
+                Err(failure) => {
+                    context
+                        .failed(seq, format!("{failure}; original error: {error}"))
+                        .await;
+                }
             }
         };
         RunningWork {
