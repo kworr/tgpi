@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use async_compat::Compat;
 use log::{error, info, warn};
 use smol::channel as mpsc;
 
@@ -699,7 +698,7 @@ async fn process_prompt(
     // Create event channel
     let (tx, rx) = mpsc::bounded::<PiEvent>(256);
 
-    // Spawn the task that posts reasoning, tool calls and complete answers
+    // Build the event consumer in the same owning task as the prompt.
     let bot_clone = bot.clone();
     let status_state = state.clone();
     let status_path = info.session_path.clone();
@@ -708,9 +707,7 @@ async fn process_prompt(
     let chat_key = key.clone();
     let posted = Arc::new(AtomicBool::new(false));
     let posted_flag = posted.clone();
-    // Posts go out over tgbot/reqwest, so the task needs the Tokio reactor that
-    // Compat provides on a smol worker thread.
-    let edit_task = smol::spawn(Compat::new(async move {
+    let edit_task = async move {
         let posted = posted_flag;
         // Each Pi turn owns one answer buffer, posted complete at turn_end.
         let mut pending = TurnBuffer::default();
@@ -875,28 +872,16 @@ async fn process_prompt(
         // The channel closed: post whatever text and reasoning are left.
         flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
         flush_text(&bot_clone, chat_id, thread_id, &mut pending, &posted).await;
-    }));
+    };
 
-    // Run the streaming prompt
-    let result = session.prompt_streaming(prompt, tx).await;
-
-    // Wait for the streaming task to drain. It may still be sending tool and
-    // reasoning messages when the turn ends; cancelling it early would drop the
-    // answer, so it gets a generous bound and a drop is logged.
-    let drained = smol::future::or(
-        async {
-            smol::Timer::after(std::time::Duration::from_secs(60)).await;
-            None
-        },
-        async {
-			let _: () = edit_task.await;
-			Some(())
-		},
+    // Poll prompt production and Telegram consumption in the same task. Dropping
+    // this future during recovery therefore drops both sides and cannot leave a
+    // detached sender behind.
+    let (result, ()) = smol::future::zip(
+        session.prompt_streaming(prompt, tx),
+        edit_task,
     )
     .await;
-    if drained.is_none() {
-        warn!("streaming task did not finish within 60s; posting only what was not sent");
-    }
 
     // The streaming task posted nothing: deliver the whole answer at once.
     if !posted.load(Ordering::Relaxed)
