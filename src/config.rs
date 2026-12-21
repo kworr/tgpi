@@ -93,7 +93,7 @@ pub struct VoiceSection {
 #[serde(default)]
 pub struct StatusSection {
     pub enabled: Option<bool>,
-    /// Tool steps between two status updates; 0 turns mid-turn updates off.
+    /// Deprecated compatibility setting; refreshes follow Pi LLM events.
     pub update_every: Option<u64>,
     /// Pin the status message on creation.
     pub pin: Option<bool>,
@@ -129,7 +129,7 @@ pub struct TgpiConfig {
     pub pi_timeout_secs: u64,
     /// Keep a status message per chat, mirroring pi's status line.
     pub status_enabled: bool,
-    /// Tool steps between two status updates; 0 turns mid-turn updates off.
+    /// Deprecated compatibility setting; refreshes follow Pi LLM events.
     pub status_update_every: u64,
     /// Pin the status message when it is created.
     pub status_pin: bool,
