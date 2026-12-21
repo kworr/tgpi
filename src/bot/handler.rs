@@ -313,7 +313,7 @@ pub async fn photo_handler(
         return Ok(());
     }
 
-    react(bot, tg::chat_id(msg), msg.id, SEEN).await;
+    react(bot, msg, state, &key, SEEN).await;
 
     // Get the caption as prompt text, or use a default
     let caption = tg::caption(msg)
@@ -475,7 +475,6 @@ pub async fn photo_handler(
         }
     }
 
-    clear_reaction(bot, tg::chat_id(msg), msg.id).await;
     Ok(())
 }
 
@@ -492,17 +491,44 @@ fn log_edit(result: Result<(), tgbot::api::ExecuteError>) -> bool {
 
 /// Reaction on a prompt while its turn runs.
 const SEEN: &str = "👀";
-/// React to a prompt, replacing an earlier reaction; a failure is not fatal.
-async fn react(bot: &Client, chat_id: i64, message_id: transport::MessageId, emoji: &str) {
-    if let Err(e) = transport::react(bot, chat_id, message_id, emoji).await {
+/// React to a prompt and retain its identity for every cleanup path.
+async fn react(bot: &Client, msg: &Message, state: &HandlerState, key: &ChatKey, emoji: &str) {
+    let chat_id = tg::chat_id(msg);
+    state.chat_state.track_reaction(key, chat_id, msg.id).await;
+    if let Err(e) = transport::react(bot, chat_id, msg.id, emoji).await {
         warn!("failed to react to the prompt: emoji={} error={}", emoji, e);
     }
 }
 
-/// Remove the prompt reaction when the overall run settles.
-async fn clear_reaction(bot: &Client, chat_id: i64, message_id: transport::MessageId) {
-    if let Err(e) = transport::clear_reaction(bot, chat_id, message_id).await {
-        warn!("failed to clear the prompt reaction: error={}", e);
+/// Remove a tracked reaction after normal work, actor stop, or Router recovery.
+pub(crate) async fn clear_tracked_reaction(
+    bot: &Client,
+    chat_state: &BotChatState,
+    key: &ChatKey,
+) {
+    clear_tracked_reaction_with(chat_state, key, |(chat_id, message_id)| {
+        transport::clear_reaction(bot, chat_id, message_id)
+    })
+    .await;
+}
+
+async fn clear_tracked_reaction_with<F, Fut, E>(
+    chat_state: &BotChatState,
+    key: &ChatKey,
+    clear: F,
+) where
+    F: FnOnce((i64, i64)) -> Fut,
+    Fut: std::future::Future<Output = Result<(), E>>,
+    E: std::fmt::Display,
+{
+    let Some(target) = chat_state.take_reaction(key).await else {
+        return;
+    };
+    if let Err(error) = clear(target).await {
+        warn!(
+            "failed to clear tracked reaction: key={key} chat_id={} message_id={} error={error}",
+            target.0, target.1
+        );
     }
 }
 
@@ -645,7 +671,7 @@ async fn process_prompt(
     prompt: &str,
 ) -> crate::error::Result<()> {
     let ctx = state::chat_key_to_context(key);
-    react(bot, tg::chat_id(msg), msg.id, SEEN).await;
+    react(bot, msg, state, key, SEEN).await;
     let session = state.sessions.get_or_create(&ctx).await?;
 
     // The pinned status message mirrors pi's status line for this chat.
@@ -875,7 +901,6 @@ async fn process_prompt(
         status::sync_topic(bot, state, key, chat_id, thread_id, &info.session_path).await;
     }
 
-    clear_reaction(bot, chat_id, msg.id).await;
     result?;
 
     Ok(())
@@ -1018,6 +1043,27 @@ mod tests {
         assert!(!status_activity_event(&PiEvent::TurnEnd {
             text: String::new(),
         }));
+    }
+
+    #[test]
+    fn tracked_reaction_is_cleared_once() {
+        smol::block_on(async {
+            let chat_state = BotChatState::new();
+            let key = state::chat_key(10, Some(20));
+            chat_state.track_reaction(&key, 10, 42).await;
+            let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+            for _ in 0..2 {
+                let calls = calls.clone();
+                clear_tracked_reaction_with(&chat_state, &key, move |target| {
+                    calls.lock().expect("call log").push(target);
+                    async { Ok::<(), String>(()) }
+                })
+                .await;
+            }
+
+            assert_eq!(*calls.lock().expect("call log"), vec![(10, 42)]);
+        });
     }
 
     #[test]

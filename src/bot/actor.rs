@@ -185,6 +185,9 @@ impl Actor {
             &pending,
         );
         drop(running);
+        if let Some(key) = chat_key(self.ctx.key()) {
+            handler::clear_tracked_reaction(&self.bot, &self.state.chat_state, &key).await;
+        }
         self.report_dropped(dropped).await;
         self.ctx.exited(latest_seq).await;
     }
@@ -233,6 +236,9 @@ impl Actor {
         let session_ctx = session_context(self.ctx.key());
         let future = async move {
             let result = dispatch_work(&bot, &state, update.payload).await;
+            if let Some(chat_key) = chat_key(&key) {
+                handler::clear_tracked_reaction(&bot, &state.chat_state, &chat_key).await;
+            }
             if context.is_stopped() {
                 return;
             }
@@ -469,6 +475,7 @@ impl Actor {
             self.state.chat_state.end_processing(key).await;
             self.state.chat_state.end_transcribing(key).await;
             self.state.chat_state.end_switching(key).await;
+            handler::clear_tracked_reaction(&self.bot, &self.state.chat_state, key).await;
         }
         if self.ctx.is_stopped() {
             return;

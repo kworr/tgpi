@@ -29,5 +29,5 @@ Conversation identity is the full `(chat_id, message_thread_id)` key. General-to
 - After the third failed restart attempt, the actor reports `Failed`. Router reports the failure to the same chat's General topic (`message_thread_id=None`). If Telegram delivery fails, stderr is the fallback visible report and recovery proceeds.
 - The first eligible conversation consumes the configured bootstrap `pi_session_path`; later conversations use their stored paths.
 - Do not use a Router-held receiver clone in the initial actor implementation. Abnormal update loss requires a visible error first.
-- Reactions are cleared at the end of the overall agent run, not between steering turns.
+- Reactions are cleared at the end of the overall agent run, not between steering turns. Reaction IDs are shared across normal completion, `/abort`, actor stop, and Router recovery; concurrent cleanup sends at most one clear request.
 - ToolState entries are removed after the final tool completion is published with its duration. No later update is expected for that tool. Active entries remain until that final edit; TTL is only a stale-entry safeguard.

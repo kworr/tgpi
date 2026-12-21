@@ -62,6 +62,7 @@ struct SearchReplyWait {
 #[derive(Debug, Default)]
 struct BotChatStateInner {
     statuses: HashMap<ChatKey, ChatStatus>,
+    reactions: HashMap<ChatKey, (i64, i64)>,
     last_prompts: HashMap<ChatKey, String>,
     /// Presence means WaitingForSearchReply; absence means Normal.
     search_waiting: HashMap<ChatKey, SearchReplyWait>,
@@ -167,6 +168,20 @@ impl BotChatState {
     pub async fn end_transcribing(&self, key: &ChatKey) {
         let mut inner = self.inner.lock().await;
         inner.statuses.remove(key);
+    }
+
+    /// Track the Telegram reaction that needs cleanup after normal or recovered work.
+    pub async fn track_reaction(&self, key: &ChatKey, chat_id: i64, message_id: i64) {
+        self.inner
+            .lock()
+            .await
+            .reactions
+            .insert(key.clone(), (chat_id, message_id));
+    }
+
+    /// Take reaction ownership so concurrent cleanup paths cannot both send it.
+    pub async fn take_reaction(&self, key: &ChatKey) -> Option<(i64, i64)> {
+        self.inner.lock().await.reactions.remove(key)
     }
 
     /// Remember the latest prompt without changing the busy status.

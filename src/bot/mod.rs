@@ -159,6 +159,7 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
     let actor_state = handler_state.clone();
     let stop_sessions = sessions.clone();
     let stop_chat_state = chat_state.clone();
+    let stop_bot = tg.clone();
     let report_bot = tg.clone();
     let watchdog = std::time::Duration::from_secs(
         config
@@ -177,15 +178,20 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
         move |ctx| {
             let sessions = stop_sessions.clone();
             let chat_state = stop_chat_state.clone();
+            let bot = stop_bot.clone();
             async move {
                 ctx.stop();
+                let key = actor::chat_key(ctx.key());
+                if let Some(key) = &key {
+                    handler::clear_tracked_reaction(&bot, &chat_state, key).await;
+                }
                 if let Some(session_ctx) = actor::session_context(ctx.key()) {
                     sessions.remove(&session_ctx).await;
                 }
-                if let Some(key) = actor::chat_key(ctx.key()) {
-                    chat_state.end_processing(&key).await;
-                    chat_state.end_transcribing(&key).await;
-                    chat_state.end_switching(&key).await;
+                if let Some(key) = &key {
+                    chat_state.end_processing(key).await;
+                    chat_state.end_transcribing(key).await;
+                    chat_state.end_switching(key).await;
                 }
             }
         },
