@@ -40,6 +40,23 @@ fn conversation_key_includes_chat_and_thread() {
 }
 
 #[test]
+fn try_update_enqueue_does_not_wait_for_router_ack() {
+    let inner = RouterInner::new(
+        move |_ctx, _rx| async move {},
+        Duration::from_secs(60),
+    );
+    let handle = RouterHandle {
+        control: inner.control.clone(),
+    };
+
+    let receipt = handle
+        .try_update(key(), "payload")
+        .expect("enqueue without Router polling");
+
+    assert!(lock(&receipt.payload).is_some());
+}
+
+#[test]
 fn only_fresh_sleeping_retires_and_late_exit_preserves_replacement() {
     smol::block_on(async {
         let mut inner = RouterInner::new(

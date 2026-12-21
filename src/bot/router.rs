@@ -131,6 +131,28 @@ pub struct UpdateError<P> {
     pub reason: String,
 }
 
+pub struct UpdateReceipt<P> {
+    payload: SharedPayload<P>,
+    ack: mpsc::Receiver<Result<(), String>>,
+}
+
+impl<P> UpdateReceipt<P> {
+    /// Wait for the routing result without doing actor work on the caller.
+    pub async fn wait(self) -> Result<(), UpdateError<P>> {
+        match self.ack.recv().await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(reason)) => Err(UpdateError {
+                payload: lock(&self.payload).take(),
+                reason,
+            }),
+            Err(_) => Err(UpdateError {
+                payload: lock(&self.payload).take(),
+                reason: "Router acknowledgement lost; delivery is unknown".to_string(),
+            }),
+        }
+    }
+}
+
 pub struct RouterHandle<P> {
     control: mpsc::Sender<RouterControl<P>>,
 }
@@ -144,12 +166,12 @@ impl<P> Clone for RouterHandle<P> {
 }
 
 impl<P: Send + 'static> RouterHandle<P> {
-    /// Wait only for Router routing, never for actor work or Telegram I/O.
-    pub async fn update(
+    /// Enqueue without waiting for Router, actor work, or Telegram I/O.
+    pub fn try_update(
         &self,
         key: ConversationKey,
         payload: P,
-    ) -> Result<(), UpdateError<P>> {
+    ) -> Result<UpdateReceipt<P>, UpdateError<P>> {
         let payload = Arc::new(Mutex::new(Some(payload)));
         let (ack, ack_rx) = mpsc::bounded(1);
         let control = RouterControl::Update {
@@ -157,7 +179,7 @@ impl<P: Send + 'static> RouterHandle<P> {
             payload: payload.clone(),
             ack,
         };
-        if let Err(error) = self.control.send(control).await {
+        if let Err(error) = self.control.try_send(control) {
             let RouterControl::Update { payload, .. } = error.into_inner() else {
                 unreachable!("update control changed variant");
             };
@@ -166,17 +188,20 @@ impl<P: Send + 'static> RouterHandle<P> {
                 reason: "Router is stopped".to_string(),
             });
         }
-        match ack_rx.recv().await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(reason)) => Err(UpdateError {
-                payload: lock(&payload).take(),
-                reason,
-            }),
-            Err(_) => Err(UpdateError {
-                payload: lock(&payload).take(),
-                reason: "Router acknowledgement lost; delivery is unknown".to_string(),
-            }),
-        }
+        Ok(UpdateReceipt {
+            payload,
+            ack: ack_rx,
+        })
+    }
+
+    /// Enqueue and wait for Router's routing acknowledgment.
+    /// LongPoll uses `try_update` and monitors the receipt independently.
+    pub async fn update(
+        &self,
+        key: ConversationKey,
+        payload: P,
+    ) -> Result<(), UpdateError<P>> {
+        self.try_update(key, payload)?.wait().await
     }
 
     pub async fn send_outgoing(&self, action: OutgoingAction) -> Result<(), OutgoingError> {
