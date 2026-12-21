@@ -106,7 +106,7 @@ pub async fn dispatch(
         Command::Sessions => sessions::cmd_sessions(bot, msg, state).await?,
         Command::Handback => sessions::cmd_handback(bot, msg, state).await?,
         Command::Abort => {
-            crate::bot::handler::abort_handler(bot, msg, state).await?;
+            crate::bot::handler::abort_handler(bot, msg).await?;
         }
         Command::Retry => {
             crate::bot::handler::retry_handler(bot, msg, state).await?;

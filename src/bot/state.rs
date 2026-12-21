@@ -5,15 +5,6 @@ use std::time::{Duration, Instant};
 
 use crate::pi::session::SessionContext;
 
-/// Per-chat busy state tracking.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChatStatus {
-    Idle,
-    Processing,
-    Switching,
-    Transcribing,
-}
-
 /// Key identifying a unique Telegram conversation context.
 /// Maps to a single Pi session.
 pub type ChatKey = String;
@@ -44,7 +35,7 @@ pub fn chat_key_to_context(key: &ChatKey) -> SessionContext {
     }
 }
 
-/// Thread-safe per-chat busy and search-input state tracker.
+/// Shared search input, prompt history, and reaction cleanup state.
 #[derive(Debug, Clone)]
 pub struct BotChatState {
     inner: Arc<Mutex<BotChatStateInner>>,
@@ -61,7 +52,6 @@ struct SearchReplyWait {
 
 #[derive(Debug, Default)]
 struct BotChatStateInner {
-    statuses: HashMap<ChatKey, ChatStatus>,
     reactions: HashMap<ChatKey, (i64, i64)>,
     last_prompts: HashMap<ChatKey, String>,
     /// Presence means WaitingForSearchReply; absence means Normal.
@@ -130,46 +120,6 @@ impl BotChatState {
             .retain(|_, wait| wait.expires_at > now);
     }
 
-    pub async fn status(&self, key: &ChatKey) -> ChatStatus {
-        let inner = self.inner.lock().await;
-        *inner.statuses.get(key).unwrap_or(&ChatStatus::Idle)
-    }
-
-    pub async fn is_busy(&self, key: &ChatKey) -> bool {
-        self.status(key).await != ChatStatus::Idle
-    }
-
-    pub async fn begin_processing(&self, key: &ChatKey, prompt: &str) {
-        let mut inner = self.inner.lock().await;
-        inner.statuses.insert(key.clone(), ChatStatus::Processing);
-        inner.last_prompts.insert(key.clone(), prompt.to_string());
-    }
-
-    pub async fn end_processing(&self, key: &ChatKey) {
-        let mut inner = self.inner.lock().await;
-        inner.statuses.remove(key);
-    }
-
-    pub async fn begin_switching(&self, key: &ChatKey) {
-        let mut inner = self.inner.lock().await;
-        inner.statuses.insert(key.clone(), ChatStatus::Switching);
-    }
-
-    pub async fn end_switching(&self, key: &ChatKey) {
-        let mut inner = self.inner.lock().await;
-        inner.statuses.remove(key);
-    }
-
-    pub async fn begin_transcribing(&self, key: &ChatKey) {
-        let mut inner = self.inner.lock().await;
-        inner.statuses.insert(key.clone(), ChatStatus::Transcribing);
-    }
-
-    pub async fn end_transcribing(&self, key: &ChatKey) {
-        let mut inner = self.inner.lock().await;
-        inner.statuses.remove(key);
-    }
-
     /// Track the Telegram reaction that needs cleanup after normal or recovered work.
     pub async fn track_reaction(&self, key: &ChatKey, chat_id: i64, message_id: i64) {
         self.inner
@@ -184,7 +134,7 @@ impl BotChatState {
         self.inner.lock().await.reactions.remove(key)
     }
 
-    /// Remember the latest prompt without changing the busy status.
+    /// Remember the latest prompt for `/retry` and steering.
     pub async fn record_prompt(&self, key: &ChatKey, prompt: &str) {
         self.inner
             .lock()
@@ -228,7 +178,7 @@ mod tests {
     }
 
     #[test]
-    fn recorded_prompt_does_not_mark_chat_busy() {
+    fn recorded_prompt_is_available_for_retry() {
         smol::block_on(async {
             let state = BotChatState::new();
             let key = chat_key(1, None);
@@ -236,7 +186,6 @@ mod tests {
             state.record_prompt(&key, "steered").await;
 
             assert_eq!(state.last_prompt(&key).await.as_deref(), Some("steered"));
-            assert!(!state.is_busy(&key).await);
         });
     }
 

@@ -20,7 +20,7 @@ tgpi is a Rust binary that bridges Telegram messages to the Pi coding agent CLI.
 
 ## Architecture Overview
 
-Three-layer design: CLI entry (`main.rs`, `cli.rs`) → Bot layer (`bot/`) → Session layer (`pi/`). Bot layer handles Telegram updates, manages per-chat busy state, streams the answer, the reasoning and each tool call, and keeps one pinned status message per chat. Session layer abstracts Pi agent interactions via `PiSession` trait (currently backed by CLI subprocess with JSON streaming protocol). Support modules provide TOML + env config loading, platform-aware path resolution, error handling, durable chat state in `state.toml`, the pi status line, and platform-specific service installation.
+Three-layer design: CLI entry (`main.rs`, `cli.rs`) → Bot layer (`bot/`) → Session layer (`pi/`). Bot layer handles Telegram updates, serializes each conversation through its actor, streams the answer, the reasoning and each tool call, and keeps one pinned status message per chat. Session layer abstracts Pi agent interactions via `PiSession` trait (currently backed by CLI subprocess with JSON streaming protocol). Support modules provide TOML + env config loading, platform-aware path resolution, error handling, durable chat state in `state.toml`, the pi status line, and platform-specific service installation.
 
 ## Key Modules
 
@@ -81,7 +81,7 @@ cp .env.example .env                     # Or use .env as fallback
 - **Config resolution**: `TGPI_CONFIG` env → `./tgpi.toml` → `~/.pi/tgpi/config.toml`; env vars override individual TOML fields
 - **Error handling**: `thiserror` enum (`TgpiError`) with `to_friendly_error()`; `From<tgbot::api::ExecuteError>` for API errors; only `main()` uses `stacked_errors`
 - **Session management**: per-chat isolation via `SessionRegistry` (HashMap + `Arc<RwLock>`)
-- **Busy guard**: prevents concurrent prompts per chat with `BotChatState` (`Arc<Mutex>`)
+- **Conversation actors**: serialize updates per full chat/thread key; active text uses RPC steering
 - **Streaming**: `PiEvent` enum + mpsc channel; `bot/progress.rs` sends the answer, each reasoning block and every tool call as separate messages
 - **Status message**: one pinned message per chat key, edited in place; `/new` posts a fresh one
 - **Proxy**: set on the shared `reqwest::Client` in `bot/mod.rs`, not via env vars

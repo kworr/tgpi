@@ -883,40 +883,15 @@ pub(crate) async fn mark_aborted_turn(session: &Arc<dyn PiSession>) {
     }
 }
 
-/// Teloxide endpoint: handle /abort command.
-pub async fn abort_handler(
-    bot: &Client,
-    msg: &Message,
-    state: &HandlerState,
-) -> crate::error::Result<()> {
-    let key = state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
-
-    if !state.chat_state.is_busy(&key).await {
-        transport::send_in(
-            bot,
-            tg::chat_id(msg),
-            tg::thread_id(msg),
-            "Nothing to abort.",
-        )
-        .await?;
-        return Ok(());
-    }
-
-    // Get the session and abort it
-    let ctx = state::chat_key_to_context(&key);
-    match state.sessions.get_or_create(&ctx).await {
-        Ok(session) => match session.abort().await {
-            Ok(()) => mark_aborted_turn(&session).await,
-            Err(e) => warn!("abort failed: error={}", e),
-        },
-        Err(e) => {
-            warn!("could not get session for abort: error={}", e);
-        }
-    }
-
-    state.chat_state.end_processing(&key).await;
-    transport::send_in(bot, tg::chat_id(msg), tg::thread_id(msg), "🛑 Aborted.").await?;
-
+/// Handle `/abort` when the conversation actor is idle. Active aborts stay in the actor.
+pub async fn abort_handler(bot: &Client, msg: &Message) -> crate::error::Result<()> {
+    transport::send_in(
+        bot,
+        tg::chat_id(msg),
+        tg::thread_id(msg),
+        "Nothing to abort.",
+    )
+    .await?;
     Ok(())
 }
 
