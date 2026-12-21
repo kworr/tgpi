@@ -3,6 +3,7 @@ pub mod handler;
 pub mod keyboard;
 pub mod progress;
 pub mod picker;
+pub mod router;
 pub mod prompt_inbox;
 pub mod state;
 pub mod status;
