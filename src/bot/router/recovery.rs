@@ -18,6 +18,7 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
                 handle.sender.len(),
             )
         };
+        self.retire_outbound(key, generation);
         let reason = format!(
             "{reason}; key={key:?} generation={generation} queued={queued} range={range:?}"
         );

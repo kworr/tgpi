@@ -10,7 +10,12 @@ use log::{info, warn};
 use smol::channel as mpsc;
 use smol::prelude::*;
 
+mod context;
 mod recovery;
+mod outbound;
+
+pub use outbound::{OutgoingAction, OutgoingError};
+use outbound::OutboundWorker;
 
 pub const DEFAULT_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 const TASK_GRACE: Duration = Duration::from_secs(1);
@@ -115,6 +120,7 @@ enum RouterControl<P> {
         ack: mpsc::Sender<Result<(), String>>,
     },
     Status(ActorStatus),
+    Outgoing(OutgoingAction),
     Shutdown,
 }
 
@@ -170,6 +176,13 @@ impl<P: Send + 'static> RouterHandle<P> {
                 reason: "Router acknowledgement lost; delivery is unknown".to_string(),
             }),
         }
+    }
+
+    pub async fn send_outgoing(&self, action: OutgoingAction) -> Result<(), OutgoingError> {
+        self.control
+            .send(RouterControl::Outgoing(action))
+            .await
+            .map_err(|_| OutgoingError::Stopped)
     }
 
     async fn emit(&self, status: ActorStatus) {
@@ -268,60 +281,6 @@ impl<P> Clone for ActorContext<P> {
     }
 }
 
-impl<P: Send + 'static> ActorContext<P> {
-    pub async fn running(&self, seq: u64) {
-        self.emit(ActorStatus::Running {
-            key: self.key.clone(),
-            generation: self.generation,
-            seq,
-        })
-        .await;
-    }
-
-    pub async fn sleeping(&self, seq: u64) {
-        self.emit(ActorStatus::Sleeping {
-            key: self.key.clone(),
-            generation: self.generation,
-            seq,
-        })
-        .await;
-    }
-
-    pub async fn exited(&self, seq: u64) {
-        self.exited.store(true, Ordering::Relaxed);
-        self.emit(ActorStatus::Exited {
-            key: self.key.clone(),
-            generation: self.generation,
-            seq,
-        })
-        .await;
-    }
-
-    pub async fn failed(&self, seq: u64, error: String) {
-        self.exited.store(true, Ordering::Relaxed);
-        self.emit(ActorStatus::Failed {
-            key: self.key.clone(),
-            generation: self.generation,
-            seq,
-            error,
-        })
-        .await;
-    }
-
-    fn seq(&self) -> u64 {
-        self.progress.load(Ordering::Relaxed)
-    }
-
-    fn is_exited(&self) -> bool {
-        self.exited.load(Ordering::Relaxed)
-    }
-
-    async fn emit(&self, status: ActorStatus) {
-        self.progress.fetch_max(status.seq(), Ordering::Relaxed);
-        self.control.emit(status).await;
-    }
-}
-
 struct ConversationHandle<P> {
     generation: u64,
     context: ActorContext<P>,
@@ -358,6 +317,7 @@ struct RouterInner<P, Fut> {
     control: mpsc::Sender<RouterControl<P>>,
     control_rx: Option<mpsc::Receiver<RouterControl<P>>>,
     actors: HashMap<ConversationKey, ConversationHandle<P>>,
+    outbound: HashMap<ConversationKey, OutboundWorker>,
     retiring: Vec<RetiringTask>,
     next_generation: u64,
     maintenance: Duration,
@@ -427,6 +387,7 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
             control,
             control_rx: Some(control_rx),
             actors: HashMap::new(),
+            outbound: HashMap::new(),
             retiring: Vec::new(),
             next_generation: 0,
             maintenance,
@@ -457,6 +418,7 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
                     ack,
                 })) => self.route_shared(key, payload, ack).await,
                 Some(Ok(RouterControl::Status(status))) => self.handle_status(status).await,
+                Some(Ok(RouterControl::Outgoing(action))) => self.route_outgoing(action),
                 Some(Ok(RouterControl::Shutdown)) => {
                     self.shutdown().await;
                     break;
@@ -545,6 +507,7 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
             progress: Arc::new(AtomicU64::new(0)),
             exited: Arc::new(AtomicBool::new(false)),
         };
+        self.outbound_barrier(&key, generation);
         let run = (self.factory)(context.clone(), receiver);
         let handle_context = context.clone();
         let task = smol::spawn(async move {
@@ -591,6 +554,7 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
         let seq = status.seq();
         if self.actors.get(&key).map(|handle| handle.generation) != Some(generation) {
             if matches!(status, ActorStatus::Exited { .. }) {
+                self.retire_outbound(&key, generation);
                 self.reap_retired(&key, generation).await;
             }
             return;
@@ -640,6 +604,7 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
             }
         }
         if exited {
+            self.retire_outbound(&key, generation);
             if let Some(handle) = self.actors.remove(&key) {
                 reap_task(handle.task).await;
             }
@@ -735,6 +700,7 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
         for task in tasks {
             reap_task(task).await;
         }
+        self.shutdown_outbound().await;
     }
 }
 

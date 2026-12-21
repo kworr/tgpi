@@ -1,5 +1,7 @@
 use std::time::Duration;
 
+use serde_json::Value;
+
 use super::*;
 
 fn key() -> ConversationKey {
@@ -269,6 +271,162 @@ fn panic_is_reported_and_replaced_after_confirmed_stop() {
         let (second_generation, _) = recv_within(&report_rx).await;
         assert!(second_generation > first_generation);
         recv_within(&stop_rx).await;
+        router.shutdown().await;
+    });
+}
+
+#[test]
+fn outgoing_barrier_fences_old_generation() {
+    smol::block_on(async {
+        let mut inner = RouterInner::new(
+            move |ctx, rx| async move {
+                let mut seq = 0;
+                while let Ok(update) = rx.recv().await {
+                    seq = update.seq;
+                }
+                ctx.exited(seq).await;
+            },
+            Duration::from_secs(60),
+        );
+        let key = key();
+        inner.route_update(key.clone(), "one").expect("first update");
+        let first_generation = inner.actors[&key].generation;
+        let (old, old_result) = OutgoingAction::new(
+            key.clone(),
+            first_generation,
+            async { Ok::<Value, String>(serde_json::json!("old")) },
+        );
+        inner.route_outgoing(old);
+
+        inner.actors.get_mut(&key).expect("actor").state = ActorLifecycle::Draining;
+        inner.route_update(key.clone(), "two").expect("replacement");
+        let second_generation = inner.actors[&key].generation;
+        let (late, late_result) = OutgoingAction::new(
+            key.clone(),
+            first_generation,
+            async { Ok::<Value, String>(serde_json::json!("late")) },
+        );
+        let (new, new_result) = OutgoingAction::new(
+            key.clone(),
+            second_generation,
+            async { Ok::<Value, String>(serde_json::json!("new")) },
+        );
+        inner.route_outgoing(late);
+        inner.route_outgoing(new);
+
+        assert_eq!(recv_within(&old_result).await.expect("old action"), serde_json::json!("old"));
+        assert_eq!(recv_within(&late_result).await, Err(OutgoingError::StaleGeneration));
+        assert_eq!(recv_within(&new_result).await.expect("new action"), serde_json::json!("new"));
+        inner.shutdown().await;
+    });
+}
+
+#[test]
+fn recovery_retires_outgoing_generation() {
+    smol::block_on(async {
+        let mut inner = RouterInner::new_with_recovery(
+            move |ctx, rx| async move {
+                let mut seq = 0;
+                while let Ok(update) = rx.recv().await {
+                    seq = update.seq;
+                }
+                ctx.exited(seq).await;
+            },
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            move |_ctx| async {},
+            move |_key, _generation, _reason, _range| async { Ok::<(), String>(()) },
+        );
+        let key = key();
+        inner.route_update(key.clone(), "one").expect("first update");
+        let generation = inner.actors[&key].generation;
+        inner.recover(&key, "boom".to_string()).await;
+        let (late, late_result) = OutgoingAction::new(
+            key.clone(),
+            generation,
+            async { Ok::<Value, String>(serde_json::json!("late")) },
+        );
+        inner.route_outgoing(late);
+        assert_eq!(recv_within(&late_result).await, Err(OutgoingError::StaleGeneration));
+        inner.shutdown().await;
+    });
+}
+
+#[test]
+fn public_outgoing_channel_is_independent_per_key() {
+    smol::block_on(async {
+        let generations = Arc::new(Mutex::new(HashMap::new()));
+        let actor_generations = generations.clone();
+        let router: Router<String> = Router::spawn(
+            move |ctx, rx| {
+                let generations = actor_generations.clone();
+                async move {
+                    lock(&generations).insert(ctx.key.clone(), ctx.generation);
+                    let mut seq = 0;
+                    while let Ok(update) = rx.recv().await {
+                        seq = update.seq;
+                    }
+                    ctx.exited(seq).await;
+                }
+            },
+            Duration::from_secs(60),
+        );
+        let first_key = key();
+        let second_key = ConversationKey::Telegram {
+            chat_id: 11,
+            message_thread_id: Some(20),
+        };
+        router
+            .handle()
+            .update(first_key.clone(), "one".to_string())
+            .await
+            .expect("first key");
+        router
+            .handle()
+            .update(second_key.clone(), "two".to_string())
+            .await
+            .expect("second key");
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while lock(&generations).len() < 2 && Instant::now() < deadline {
+            smol::Timer::after(Duration::from_millis(1)).await;
+        }
+        let (first_generation, second_generation) = {
+            let generations = lock(&generations);
+            (
+                generations[&first_key],
+                generations[&second_key],
+            )
+        };
+
+        let (release_tx, release_rx) = smol::channel::bounded(1);
+        let (blocked, blocked_result) = OutgoingAction::new(
+            first_key,
+            first_generation,
+            async move {
+                release_rx.recv().await.ok();
+                Ok::<Value, String>(serde_json::json!("first"))
+            },
+        );
+        let (independent, independent_result) = OutgoingAction::new(
+            second_key,
+            second_generation,
+            async { Ok::<Value, String>(serde_json::json!("second")) },
+        );
+        router.handle().send_outgoing(blocked).await.expect("queue blocked");
+        router
+            .handle()
+            .send_outgoing(independent)
+            .await
+            .expect("queue independent");
+        assert_eq!(
+            recv_within(&independent_result).await.expect("independent result"),
+            serde_json::json!("second")
+        );
+        release_tx.try_send(()).ok();
+        assert_eq!(
+            recv_within(&blocked_result).await.expect("blocked result"),
+            serde_json::json!("first")
+        );
         router.shutdown().await;
     });
 }
