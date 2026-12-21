@@ -105,6 +105,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Clone)]
 pub struct RpcClient {
     shared: Arc<Shared>,
+    owners: Arc<()>,
     stdin: Arc<smol::lock::Mutex<Option<ChildStdin>>>,
     kill: mpsc::Sender<()>,
     tasks: Arc<Mutex<Vec<smol::Task<()>>>>,
@@ -170,6 +171,7 @@ impl RpcClient {
 
         let client = Self {
             shared,
+            owners: Arc::new(()),
             stdin: Arc::new(smol::lock::Mutex::new(Some(stdin))),
             kill,
             tasks,
@@ -331,6 +333,19 @@ impl RpcClient {
     }
 }
 
+impl Drop for RpcClient {
+    fn drop(&mut self) {
+        if Arc::strong_count(&self.owners) == 1 {
+            self.kill.try_send(()).ok();
+            // Task handles cancel on drop. Let the wait task consume the kill
+            // signal, reap the child, and publish the confirmed exit status.
+            for task in lock(&self.tasks).drain(..) {
+                task.detach();
+            }
+        }
+    }
+}
+
 fn parse_response(kind: &str, response: Value) -> Result<Value> {
     if response.get("command").and_then(Value::as_str) != Some(kind) {
         return Err(TgpiError::PiProcess(format!(
@@ -454,6 +469,8 @@ fn exit_message(status: io::Result<ExitStatus>, stderr: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use serde_json::json;
     use smol::channel as mpsc;
 
@@ -490,5 +507,54 @@ mod tests {
             events_rx.try_recv().expect("session event")["type"],
             "agent_settled"
         );
+    }
+
+    #[test]
+    fn dropping_the_last_client_kills_the_process() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let program = dir.path().join("sleep.sh");
+        let pid_path = dir.path().join("child.pid");
+        std::fs::write(
+            &program,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$$\" > \"{}\"\nexec sleep 30\n",
+                pid_path.display()
+            ),
+        )
+        .expect("write script");
+        let mut permissions = std::fs::metadata(&program)
+            .expect("script metadata")
+            .permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        std::fs::set_permissions(&program, permissions).expect("make script executable");
+
+        smol::block_on(async {
+            let client = RpcClient::start(RpcClientOptions {
+                program,
+                request_timeout: Duration::from_millis(100),
+                ..RpcClientOptions::default()
+            })
+            .await
+            .expect("start RPC client");
+            let shared = client.shared.clone();
+            drop(client);
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while lock(&shared.exit_error).is_none() && Instant::now() < deadline {
+                smol::Timer::after(Duration::from_millis(10)).await;
+            }
+            let exited = lock(&shared.exit_error).is_some();
+            if !exited {
+                let pid = std::fs::read_to_string(&pid_path)
+                    .expect("child pid")
+                    .trim()
+                    .parse::<i32>()
+                    .expect("numeric child pid");
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                }
+            }
+            assert!(exited, "RPC process survived its last client");
+        });
     }
 }
