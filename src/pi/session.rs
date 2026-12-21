@@ -173,6 +173,9 @@ pub trait PiSession: Send + Sync {
     /// Queue user input for the active run without waiting for that run to finish.
     async fn steer(&self, text: &str, images: &[PathBuf]) -> crate::error::Result<()>;
 
+    /// Whether Pi is actively streaming a run, rather than merely having a session.
+    async fn is_running(&self) -> crate::error::Result<bool>;
+
     /// Abort the current running prompt.
     async fn abort(&self) -> crate::error::Result<()>;
 

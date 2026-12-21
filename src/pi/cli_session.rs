@@ -739,6 +739,10 @@ impl PiSession for CliSession {
         ))
     }
 
+    async fn is_running(&self) -> Result<bool> {
+        Ok(self.running_child.lock().await.is_some())
+    }
+
     async fn abort(&self) -> Result<()> {
         let mut running = self.running_child.lock().await;
         let Some(child) = running.as_mut() else {

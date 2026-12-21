@@ -381,6 +381,13 @@ impl PiSession for RpcSession {
         Ok(())
     }
 
+    async fn is_running(&self) -> Result<bool> {
+        self.client
+            .get_state()
+            .await
+            .map(|state| state.is_streaming)
+    }
+
     async fn abort(&self) -> Result<()> {
         self.client.abort().await
     }
@@ -686,6 +693,39 @@ mod tests {
                 .expect("command log");
             assert!(log.contains("\"type\":\"abort\""));
         });
+    }
+
+    #[test]
+    fn rpc_run_state_comes_from_get_state() {
+        for (streaming, expected) in [("false", false), ("true", true)] {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let body = ADAPTER_RPC.replace(
+                "\"isStreaming\":false",
+                &format!("\"isStreaming\":{streaming}"),
+            );
+            assert!(body.contains(&format!("\"isStreaming\":{streaming}")));
+            let program = adapter_script(dir.path(), "adapter-state.sh", &body);
+            smol::block_on(async {
+                let session = RpcSession::with_client(
+                    RpcClientOptions {
+                        program,
+                        cwd: Some(dir.path().to_path_buf()),
+                        request_timeout: Duration::from_secs(1),
+                        ..RpcClientOptions::default()
+                    },
+                    SessionContext {
+                        chat_id: 1,
+                        message_thread_id: None,
+                    },
+                    dir.path().to_path_buf(),
+                    Duration::from_secs(1),
+                )
+                .await
+                .expect("RPC session");
+                assert_eq!(session.is_running().await.expect("run state"), expected);
+                session.dispose().await.expect("dispose");
+            });
+        }
     }
 
     #[test]
