@@ -3,7 +3,7 @@
 //! Every outbound message carries the forum topic it answers: without
 //! `message_thread_id` Telegram delivers it to the General topic.
 
-use log::warn;
+use log::{error, warn};
 use tgbot::api::{Client, ExecuteError};
 use tgbot::types::{
     ChatAction, ChatPeerId, DeleteMessage, EditMessageText, InlineKeyboardMarkup, InputText,
@@ -154,36 +154,54 @@ pub async fn send_text(
     Ok(last.expect("at least one chunk"))
 }
 
-/// Send text as new messages, split at the Telegram limit.
+/// Validate complete HTML, prepare every chunk, then send new messages.
 ///
-/// HTML is tried first; a payload Telegram rejects is resent as plain text, so
-/// no piece of an answer is lost. Nothing is edited: every piece stays final.
+/// Invalid HTML uses decoded plain text for every chunk. Telegram rejections
+/// are returned instead of mixing HTML and plain fallback within one answer.
 pub async fn send_html_split(
     bot: &Client,
     chat: ChatId,
     thread: Option<ThreadId>,
     text: &str,
 ) -> Result<Option<Message>, ExecuteError> {
+    let (chunks, is_html) = match crate::telegram_html::prepare(text, TELEGRAM_MESSAGE_LIMIT) {
+        crate::telegram_html::PreparedMessage::Html {
+            chunks,
+            diagnostics,
+        } => {
+            for diagnostic in diagnostics {
+                warn!(
+                    "Telegram HTML repaired: line={} reason={} context={}",
+                    diagnostic.line, diagnostic.reason, diagnostic.context
+                );
+            }
+            (chunks, true)
+        }
+        crate::telegram_html::PreparedMessage::Plain {
+            chunks,
+            diagnostic,
+        } => {
+            error!(
+                "Telegram HTML validation failed; using decoded plain text: line={} reason={} context={} html={:?}",
+                diagnostic.line, diagnostic.reason, diagnostic.context, text
+            );
+            (chunks, false)
+        }
+    };
+
     let mut last = None;
-    for chunk in split_text(text, TELEGRAM_MESSAGE_LIMIT) {
-        let input = InputText::from(chunk.clone()).with_format(ParseMode::Html);
+    for chunk in chunks {
+        let input = InputText::from(chunk);
+        let input = if is_html {
+            input.with_format(ParseMode::Html)
+        } else {
+            input
+        };
         let mut request = SendMessage::new(ChatPeerId::from(chat), input);
         if let Some(thread) = thread {
             request = request.with_message_thread_id(thread);
         }
-        match bot.execute(request).await {
-            Ok(message) => last = Some(message),
-            Err(e) if is_parse_error(&e) => {
-                warn!("HTML rejected, sending the piece as plain text: error={}", e);
-                let plain = InputText::from(crate::format::strip_html_tags(&chunk));
-                let mut request = SendMessage::new(ChatPeerId::from(chat), plain);
-                if let Some(thread) = thread {
-                    request = request.with_message_thread_id(thread);
-                }
-                last = Some(bot.execute(request).await?);
-            }
-            Err(e) => return Err(e),
-        }
+        last = Some(bot.execute(request).await?);
     }
     Ok(last)
 }

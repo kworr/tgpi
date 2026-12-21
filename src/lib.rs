@@ -8,6 +8,7 @@ pub mod paths;
 pub mod pi;
 pub mod status;
 pub mod store;
+pub mod telegram_html;
 pub mod title;
 pub mod version;
 pub mod voice;

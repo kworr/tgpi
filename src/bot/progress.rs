@@ -1,7 +1,7 @@
 //! Streaming messages: the answer, the reasoning and the tool calls.
 //!
-//! Each part is its own Telegram message. The answer is posted in pieces, one
-//! message per piece, and never edited afterwards; a reasoning block becomes an
+//! Each part is its own Telegram message. A complete answer is posted at each
+//! Pi turn boundary and never edited afterwards; a reasoning block becomes an
 //! expandable blockquote, so Telegram folds it; a tool call becomes a
 //! notification with its full command.
 //! `pi.tool_verbosity` decides how much of a tool call the chat sees, and a
@@ -19,11 +19,6 @@ const TAIL_LINES: usize = 5;
 const COMMAND_CHUNK: usize = 3000;
 /// Longest escaped reasoning chunk: the blockquote tags need the rest.
 const THINKING_CHUNK: usize = 3500;
-/// Smallest piece of the streamed answer posted as its own message.
-pub const TEXT_CHUNK_MIN: usize = 300;
-/// Largest piece of the streamed answer: one post stays below the Telegram limit.
-pub const TEXT_CHUNK_MAX: usize = 3500;
-
 /// A tool call as the chat shows it.
 #[derive(Debug, Clone)]
 pub struct ToolCall {
@@ -121,45 +116,9 @@ pub fn thinking_messages(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// The streamed answer, formatted for Telegram.
+/// The complete answer, formatted for Telegram.
 pub fn answer_body(accumulated: &str) -> String {
     markdown_to_telegram_html(accumulated).trim_end().to_string()
-}
-
-/// Cut the next piece of the streamed answer to post.
-///
-/// A piece ends at a paragraph break, or at a line break once the buffer grows
-/// past [`TEXT_CHUNK_MAX`]. A buffer below [`TEXT_CHUNK_MIN`] stays whole, so a
-/// stream does not become one message per token.
-pub fn take_text_chunk(buffer: &mut String) -> Option<String> {
-    if buffer.len() < TEXT_CHUNK_MIN {
-        return None;
-    }
-    let limit = floor_boundary(buffer, TEXT_CHUNK_MAX);
-    let prefix = &buffer[..limit];
-    let cut = prefix
-        .rfind("\n\n")
-        .map(|index| index + 2)
-        .filter(|&cut| cut >= TEXT_CHUNK_MIN)
-        .or_else(|| {
-            (buffer.len() > TEXT_CHUNK_MAX).then(|| {
-                prefix
-                    .rfind('\n')
-                    .map(|index| index + 1)
-                    .filter(|&cut| cut >= TEXT_CHUNK_MIN)
-                    .unwrap_or(limit)
-            })
-        })?;
-    Some(buffer.drain(..cut).collect())
-}
-
-/// Largest index below `limit` that is a character boundary.
-fn floor_boundary(text: &str, limit: usize) -> usize {
-    let mut index = limit.min(text.len());
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
 }
 
 /// Collect the output of a tool call, keeping the last [`TAIL_LINES`] lines.
@@ -331,53 +290,6 @@ mod tests {
         assert_eq!(answer_body("  "), "");
         assert_eq!(answer_body("hi"), "hi");
         assert_eq!(answer_body("**hi**"), "<b>hi</b>");
-    }
-
-    #[test]
-    fn test_chunk_waits_for_a_paragraph() {
-        let mut buffer = "short text".to_string();
-        assert!(take_text_chunk(&mut buffer).is_none());
-        assert_eq!(buffer, "short text");
-
-        let mut buffer = format!("{}
-
-rest", "a".repeat(TEXT_CHUNK_MIN));
-        assert_eq!(
-            take_text_chunk(&mut buffer),
-            Some(format!("{}
-
-", "a".repeat(TEXT_CHUNK_MIN)))
-        );
-        assert_eq!(buffer, "rest");
-    }
-
-    #[test]
-    fn test_chunk_cuts_a_long_paragraph_at_a_line() {
-        let mut buffer = format!("{}
-{}", "a".repeat(3000), "b".repeat(1000));
-        let chunk = take_text_chunk(&mut buffer).expect("a chunk");
-        assert_eq!(chunk.len(), 3001, "cut after the line break");
-        assert!(chunk.ends_with('\n'));
-        assert_eq!(buffer, "b".repeat(1000));
-    }
-
-    #[test]
-    fn test_chunk_never_splits_a_character() {
-        // 4000 bytes of a two-byte character with no break: the cut lands on a
-        // character boundary, and every character survives.
-        let text = "\u{044f}".repeat(2000);
-        let mut buffer = text.clone();
-        let chunk = take_text_chunk(&mut buffer).expect("a chunk");
-        assert!(chunk.len() <= TEXT_CHUNK_MAX);
-        assert_eq!(chunk.chars().count() * 2, chunk.len());
-        assert_eq!(format!("{chunk}{}", buffer), text);
-    }
-
-    #[test]
-    fn test_chunk_ignores_a_break_too_close_to_the_start() {
-        let mut buffer = format!("x\n\n{}", "y".repeat(400));
-        // The only paragraph break is at the start, so the text waits.
-        assert!(take_text_chunk(&mut buffer).is_none());
     }
 
     #[test]

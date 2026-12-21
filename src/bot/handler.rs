@@ -482,7 +482,13 @@ pub async fn photo_handler(
     match result {
         Ok(response) => {
             let formatted = progress::answer_body(&response.text);
-            transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), formatted).await?;
+            let _ = transport::send_html_split(
+                bot,
+                tg::chat_id(msg),
+                tg::thread_id(msg),
+                &formatted,
+            )
+            .await?;
         }
         Err(e) => {
             error!("failed to process image prompt: error={}", e);
@@ -588,16 +594,14 @@ async fn send_tool(
     first
 }
 
-/// Post one piece of the streamed answer as its own message.
+/// Post one prepared answer as new messages.
 ///
-/// There is no placeholder and no edit: a piece that went out stays as it is and
-/// the next piece is a new message, so the latest text is always at the bottom.
-/// Returns whether the piece reached the chat.
+/// There is no placeholder and no edit. Returns whether the answer reached the chat.
 async fn post_answer(bot: &Client, chat_id: i64, thread_id: Option<i64>, text: &str) -> bool {
     match transport::send_html_split(bot, chat_id, thread_id, text).await {
         Ok(Some(message)) => {
             info!(
-                "answer piece posted: message_id={} text_len={}",
+                "answer chunk posted: message_id={} text_len={}",
                 message.id,
                 text.len()
             );
@@ -605,7 +609,7 @@ async fn post_answer(bot: &Client, chat_id: i64, thread_id: Option<i64>, text: &
         }
         Ok(None) => false,
         Err(e) => {
-            warn!("failed to post an answer piece: error={}", e);
+            warn!("failed to post an answer chunk: error={}", e);
             false
         }
     }
@@ -695,7 +699,7 @@ async fn process_prompt(
     // Create event channel
     let (tx, rx) = mpsc::bounded::<PiEvent>(256);
 
-    // Spawn the task that posts reasoning, tool calls and answer pieces
+    // Spawn the task that posts reasoning, tool calls and complete answers
     let bot_clone = bot.clone();
     let status_state = state.clone();
     let status_path = info.session_path.clone();
