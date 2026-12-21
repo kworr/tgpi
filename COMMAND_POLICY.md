@@ -1,0 +1,32 @@
+# Conversation actor command policy
+
+This table records the policies approved for the Stage 4 actor migration. Authorization happens in the update handler before an actor is created. Actors receive authorized data only. LongPoll and the handler do not wait for Pi or Telegram I/O; outbound requests go through Router or an outbound worker.
+
+Conversation identity is the full `(chat_id, message_thread_id)` key. General-topic and no-thread mappings stay unchanged. `PromptInbox` is a distinct key, not a string chat ID.
+
+| Input | Idle actor | Running actor | Execution and ordering |
+|---|---|---|---|
+| Ordinary text | Start with RPC `prompt` | RPC `steer` | Actor reads inbox during the run. Pi delivers steering after the current tool batch, default `one-at-a-time`. |
+| Photo/document image | Download, validate, then RPC `prompt` with image content blocks | Download, validate, then RPC `steer` with image content blocks | Download and cleanup stay in actor work; no RPC `@file` arguments. |
+| Voice/audio | Transcribe, then RPC `prompt` with transcript | Transcribe, then RPC `steer` with transcript | Temporary files are cleaned on every path. |
+| Prompt-inbox text | Same as ordinary text | Same as ordinary text | `PromptInbox` has its own actor and sequence space. |
+| `/abort` | Report nothing to abort, or follow current idle behavior | Immediate control | Send `clear_queue`, then `abort`; do not wait for the current turn. Old steering must not run afterward. |
+| `/new` | Create a fresh session with RPC `new_session` | Reject immediately with an explicit agent-busy response | Never queue a fresh-session request behind a running turn. Persist the new durable path and reset actor-owned outgoing state. |
+| `/retry` | Re-send the last prompt with RPC `prompt` | Reject immediately with an explicit agent-busy response | Never queue a retry behind a running turn. |
+| `/start`, `/help` | Render welcome/session information | Queue in the actor inbox | Execute at the next idle boundary in sequence order. No generic `Still processing` reply. |
+| `/sessions`, `/handback` | List/switch sessions using RPC session commands where equivalent | Queue in the actor inbox | Execute at the next idle boundary. Persist selected session path and refresh session/status state. |
+| `/model` | Open picker; catalog refresh remains a serialized one-shot operation | Queue in the actor inbox | Execute at the next idle boundary. Picker generations, refresh state, and retired tombstones remain shared across idle actor replacement. |
+| `/tree`, `/context` | Use RPC `get_tree`, `get_session_stats`, `get_state`, or file-based equivalents | Queue in the actor inbox | Execute at the next idle boundary. Do not read a running session file when RPC provides the same data. |
+| Picker callbacks | Validate and apply against shared picker state | Queue in the actor inbox | Execute at the next idle boundary. Always call `answerCallbackQuery`, including invalid, stale, and expired callbacks. Source message identity and ownership tokens remain mandatory. |
+| Model-search reply | Consume once as the filter, then open the picker | Queue in the actor inbox; do not steer | Consume at the next idle boundary if the ownership token is still valid. Commands and non-text inputs cancel waiting and follow their own policy. |
+| Pin service message | Route deletion to outbound worker | Route deletion to outbound worker | No Pi prompt and no actor-only authorization check. |
+| Topic-name service message | Update shared durable topic state | Queue with the conversation | Serialize with session-title updates at the next idle boundary. |
+| Unauthorized message/callback | Do not create an actor | Do not create an actor | Send rejection or callback answer through outbound worker. |
+
+## Failure and recovery policies
+
+- Post partial answer text once before an error, then clear the turn buffer.
+- The first eligible conversation consumes the configured bootstrap `pi_session_path`; later conversations use their stored paths.
+- Do not use a Router-held receiver clone in the initial actor implementation. Abnormal update loss requires a visible error first.
+- Reactions are cleared at the end of the overall agent run, not between steering turns.
+- ToolState entries are removed after the final tool completion is published with its duration. No later update is expected for that tool. Active entries remain until that final edit; TTL is only a stale-entry safeguard.
