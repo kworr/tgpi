@@ -1,0 +1,677 @@
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use log::warn;
+use serde::Deserialize;
+use serde_json::Value;
+use smol::channel as mpsc;
+
+use crate::config::TgpiConfig;
+use crate::error::{Result, TgpiError};
+use crate::pi::rpc::{
+    PromptDisposition, QueueMode, RpcClient, RpcClientOptions, RpcImage,
+};
+use crate::pi::session::{
+    PiEvent, PiSession, PromptResponse, SessionContext, SessionInfo, SessionStats,
+};
+
+mod mapper;
+use mapper::EventMapper;
+
+/// Persistent RPC-backed Pi session. Registry migration remains a separate change.
+pub struct RpcSession {
+    client: RpcClient,
+    ctx: SessionContext,
+    info: Arc<Mutex<SessionInfo>>,
+    timeout: Duration,
+}
+
+impl std::fmt::Debug for RpcSession {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("RpcSession")
+            .field("ctx", &self.ctx)
+            .field("info", &self.info())
+            .finish()
+    }
+}
+
+impl RpcSession {
+    pub async fn create(
+        config: Arc<TgpiConfig>,
+        ctx: SessionContext,
+        bootstrap_session_path: Option<PathBuf>,
+    ) -> Result<Self> {
+        let session_path = match bootstrap_session_path {
+            Some(path) if path.exists() => path,
+            _ => {
+                let session_id = uuid::Uuid::new_v4().to_string();
+                let directory = dirs::data_dir()
+                    .unwrap_or_else(|| PathBuf::from("/tmp"))
+                    .join("tgpi")
+                    .join("sessions")
+                    .join(session_id);
+                smol::fs::create_dir_all(&directory).await?;
+                directory.join("session.jsonl")
+            }
+        };
+        let (provider, model) = model_flags(config.pi_model.as_deref())?;
+        let program = which::which("pi")
+            .map_err(|_| TgpiError::PiProcess("`pi` CLI not found on PATH".to_string()))?;
+        let options = RpcClientOptions {
+            program,
+            cwd: Some(config.workspace.clone()),
+            session_path: Some(session_path),
+            provider,
+            model,
+            ..RpcClientOptions::default()
+        };
+        Self::with_client(
+            options,
+            ctx,
+            config.workspace.clone(),
+            Duration::from_secs(config.pi_timeout_secs),
+        )
+        .await
+    }
+
+    pub(crate) async fn with_client(
+        options: RpcClientOptions,
+        ctx: SessionContext,
+        workspace: PathBuf,
+        timeout: Duration,
+    ) -> Result<Self> {
+        let requested_path = options.session_path.clone();
+        let client = RpcClient::start(options).await?;
+        let initialized = async {
+            client.set_steering_mode(QueueMode::OneAtATime).await?;
+            client.get_state().await
+        }
+        .await;
+        let state = match initialized {
+            Ok(state) => state,
+            Err(error) => {
+                client.stop().await;
+                return Err(error);
+            }
+        };
+        let Some(session_path) = state
+            .session_file
+            .clone()
+            .map(PathBuf::from)
+            .or(requested_path)
+        else {
+            client.stop().await;
+            return Err(TgpiError::PiSession(
+                "RPC get_state returned no session file".to_string(),
+            ));
+        };
+        let model = state.model.as_ref().map(|model| {
+            format!("{}/{}", model.provider, model.id)
+        });
+        let info = SessionInfo {
+            session_id: state.session_id.clone(),
+            session_path,
+            workspace,
+            model,
+            session_name: state.session_name.clone(),
+        };
+        Ok(Self {
+            client,
+            ctx,
+            info: Arc::new(Mutex::new(info)),
+            timeout,
+        })
+    }
+
+    async fn resolve_model(&self, value: &str) -> Result<(String, String)> {
+        if value.contains('/') {
+            return parse_model(value);
+        }
+        let models = self.client.get_available_models().await?;
+        let mut matches = models.into_iter().filter(|model| model.id == value);
+        let Some(model) = matches.next() else {
+            return Err(TgpiError::PiSession(format!("Model not found: {value}")));
+        };
+        if matches.next().is_some() {
+            return Err(TgpiError::PiSession(format!(
+                "Model ID is ambiguous; use provider/model: {value}"
+            )));
+        }
+        Ok((model.provider, model.id))
+    }
+
+    async fn fail_turn<T>(&self, error: TgpiError) -> Result<T> {
+        if let Err(abort_error) = self.client.abort().await {
+            warn!("failed to abort erroneous RPC turn: {abort_error}");
+        }
+        Err(error)
+    }
+
+    async fn run(
+        &self,
+        text: &str,
+        images: Vec<RpcImage>,
+        tx: &mpsc::Sender<PiEvent>,
+    ) -> Result<PromptResponse> {
+        let records = self.client.subscribe();
+        let disposition = self.client.prompt(text, images).await?;
+        let mut mapper = EventMapper::default();
+        if disposition == PromptDisposition::Handled {
+            while let Ok(record) = records.try_recv() {
+                if let Err(error) = send_mapped(&mut mapper, record, tx).await {
+                    return self.fail_turn(error).await;
+                }
+            }
+            return mapper.into_result();
+        }
+
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let received = smol::future::or(
+                async { Some(records.recv().await) },
+                async {
+                    smol::Timer::after(remaining).await;
+                    None
+                },
+            )
+            .await;
+            match received {
+                Some(Ok(record)) => {
+                    let settled =
+                        record.get("type").and_then(Value::as_str) == Some("agent_settled");
+                    if !settled
+                        && let Err(error) = send_mapped(&mut mapper, record, tx).await
+                    {
+                        return self.fail_turn(error).await;
+                    }
+                    if settled {
+                        if let Some(event) = mapper.finish() {
+                            tx.send(event).await.ok();
+                        }
+                        return mapper.into_result();
+                    }
+                }
+                Some(Err(_)) => {
+                    return self
+                        .fail_turn(TgpiError::PiProcess(self.client.exit_error().unwrap_or_else(|| {
+                            "RPC event stream closed before agent_settled".to_string()
+                        })))
+                        .await;
+                }
+                None => {
+                    return self
+                        .fail_turn(TgpiError::PiProcess(format!(
+                            "pi RPC turn timed out after {}s",
+                            self.timeout.as_secs_f64()
+                        )))
+                        .await;
+                }
+            }
+        }
+    }
+
+    async fn prompt_internal(
+        &self,
+        text: &str,
+        images: Vec<RpcImage>,
+    ) -> Result<PromptResponse> {
+        let (tx, rx) = mpsc::unbounded();
+        let drain = smol::spawn(async move {
+            while rx.recv().await.is_ok() {}
+        });
+        let result = self.run(text, images, &tx).await;
+        drop(tx);
+        drain.await;
+        result
+    }
+}
+
+async fn send_mapped(
+    mapper: &mut EventMapper,
+    record: Value,
+    tx: &mpsc::Sender<PiEvent>,
+) -> Result<()> {
+    for event in mapper.map(record)? {
+        tx.send(event).await.ok();
+    }
+    Ok(())
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|error| error.into_inner())
+}
+
+fn parse_model(value: &str) -> Result<(String, String)> {
+    let (provider, model) = value.split_once('/').ok_or_else(|| {
+        TgpiError::PiSession(format!("RPC model must be provider/model: {value}"))
+    })?;
+    if provider.is_empty() || model.is_empty() {
+        return Err(TgpiError::PiSession(format!(
+            "RPC model must be provider/model: {value}"
+        )));
+    }
+    Ok((provider.to_string(), model.to_string()))
+}
+
+fn model_flags(value: Option<&str>) -> Result<(Option<String>, Option<String>)> {
+    value
+        .map(|value| {
+            if value.contains('/') {
+                let (provider, model) = parse_model(value)?;
+                Ok((Some(provider), Some(model)))
+            } else if value.is_empty() {
+                Err(TgpiError::PiSession("RPC model ID is empty".to_string()))
+            } else {
+                Ok((None, Some(value.to_string())))
+            }
+        })
+        .unwrap_or(Ok((None, None)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RpcStats {
+    session_id: String,
+    total_messages: usize,
+    tokens: RpcTokens,
+    cost: f64,
+}
+
+#[derive(Deserialize)]
+struct RpcTokens {
+    input: u64,
+    output: u64,
+}
+
+fn image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else {
+        None
+    }
+}
+
+async fn load_images(paths: &[PathBuf]) -> Result<Vec<RpcImage>> {
+    let mut images = Vec::new();
+    for path in paths {
+        let bytes = smol::fs::read(path).await.map_err(|error| {
+            TgpiError::PiSession(format!("cannot read image {}: {error}", path.display()))
+        })?;
+        let mime = image_mime(&bytes).ok_or_else(|| {
+            TgpiError::PiSession(format!("unsupported image format: {}", path.display()))
+        })?;
+        images.push(RpcImage::from_bytes(&bytes, mime)?);
+    }
+    Ok(images)
+}
+
+#[async_trait::async_trait]
+impl PiSession for RpcSession {
+    fn info(&self) -> SessionInfo {
+        lock(&self.info).clone()
+    }
+
+    async fn selected_model(&self) -> Option<String> {
+        self.info().model
+    }
+
+    async fn stats(&self) -> SessionStats {
+        let result = async {
+            let value = self.client.get_session_stats().await?;
+            let stats: RpcStats = serde_json::from_value(value).map_err(|error| {
+                TgpiError::PiProcess(format!("Invalid RPC session stats: {error}"))
+            })?;
+            Ok::<SessionStats, TgpiError>(SessionStats {
+                session_id: stats.session_id,
+                total_messages: stats.total_messages,
+                tokens_in: stats.tokens.input,
+                tokens_out: stats.tokens.output,
+                cost: stats.cost,
+            })
+        }
+        .await;
+        match result {
+            Ok(stats) => stats,
+            Err(error) => {
+                warn!("cannot read RPC session stats: {error}");
+                SessionStats {
+                    session_id: self.info().session_id,
+                    total_messages: 0,
+                    tokens_in: 0,
+                    tokens_out: 0,
+                    cost: 0.0,
+                }
+            }
+        }
+    }
+
+    async fn prompt(&self, text: &str) -> Result<PromptResponse> {
+        self.prompt_internal(text, Vec::new()).await
+    }
+
+    async fn prompt_with_images(
+        &self,
+        text: &str,
+        images: &[PathBuf],
+    ) -> Result<PromptResponse> {
+        let images = load_images(images).await?;
+        self.prompt_internal(text, images).await
+    }
+
+    async fn prompt_streaming(
+        &self,
+        text: &str,
+        tx: mpsc::Sender<PiEvent>,
+    ) -> Result<PromptResponse> {
+        self.run(text, Vec::new(), &tx).await
+    }
+
+    async fn abort(&self) -> Result<()> {
+        self.client.abort().await
+    }
+
+    async fn set_model(&self, model: &str) -> Result<()> {
+        let (provider, model_id) = self.resolve_model(model).await?;
+        let selected = self.client.set_model(&provider, &model_id).await?;
+        lock(&self.info).model = Some(format!("{}/{}", selected.provider, selected.id));
+        Ok(())
+    }
+
+    async fn dispose(&self) -> Result<()> {
+        self.client.stop().await;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::time::Duration;
+
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn rpc_events_keep_turns_and_tool_messages_separate() {
+        let mut mapper = EventMapper::default();
+        assert!(matches!(
+            mapper.map(json!({"type": "turn_start"})).expect("turn start")[..],
+            [PiEvent::TurnStart]
+        ));
+        let delta = mapper
+            .map(json!({
+                "type": "message_update",
+                "assistantMessageEvent": {"type": "text_delta", "delta": "first "}
+            }))
+            .expect("delta");
+        assert!(matches!(&delta[..], [PiEvent::TextDelta { delta }] if delta == "first "));
+        let tool = mapper
+            .map(json!({
+                "type": "tool_execution_start",
+                "toolCallId": "call-1",
+                "toolName": "bash",
+                "args": {"command": "cargo test"}
+            }))
+            .expect("tool start");
+        assert!(matches!(&tool[..], [PiEvent::ToolStart { tool_call_id, .. }] if tool_call_id == "call-1"));
+        let done = mapper
+            .map(json!({
+                "type": "tool_execution_end",
+                "toolCallId": "call-1",
+                "result": {"content": [{"type": "text", "text": "ok"}]},
+                "isError": false,
+                "durationMs": 12
+            }))
+            .expect("tool end");
+        assert_eq!(done.len(), 2);
+        let message = json!({
+            "role": "assistant",
+            "content": [{"type": "text", "text": "first answer"}],
+            "usage": {"input": 10, "output": 5, "cost": {"total": 0.25}}
+        });
+        let ended = mapper
+            .map(json!({"type": "turn_end", "message": message}))
+            .expect("turn end");
+        assert!(matches!(&ended[..], [PiEvent::Usage { .. }, PiEvent::TurnEnd { text }] if text == "first answer"));
+
+        mapper.map(json!({"type": "turn_start"})).expect("second start");
+        mapper
+            .map(json!({
+                "type": "message_update",
+                "assistantMessageEvent": {"type": "text_delta", "delta": "second answer"}
+            }))
+            .expect("second delta");
+        let ended = mapper
+            .map(json!({"type": "turn_end", "message": null}))
+            .expect("second end");
+        assert!(matches!(&ended[..], [PiEvent::TurnEnd { text }] if text == "second answer"));
+        assert_eq!(mapper.into_result().expect("response").text, "second answer");
+    }
+
+    #[test]
+    fn command_output_is_an_answer_and_provider_errors_are_returned() {
+        let mut mapper = EventMapper::default();
+        let output = mapper
+            .map(json!({"type": "command_output", "text": "context report"}))
+            .expect("command output");
+        assert!(matches!(&output[..], [PiEvent::TurnEnd { text }] if text == "context report"));
+        assert_eq!(mapper.into_result().expect("response").text, "context report");
+
+        let mut mapper = EventMapper::default();
+        mapper
+            .map(json!({
+                "type": "message_end",
+                "message": {
+                    "role": "assistant",
+                    "content": [{"type": "text", "text": "partial"}],
+                    "stopReason": "error",
+                    "errorMessage": "provider failed"
+                }
+            }))
+            .expect("error message");
+        assert_eq!(
+            mapper.into_result().expect_err("provider error").to_string(),
+            "pi session error: provider failed"
+        );
+    }
+
+    #[test]
+    fn session_streams_prompts_images_stats_and_model_changes() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let program = adapter_script(dir.path(), "adapter-rpc.sh", ADAPTER_RPC);
+        smol::block_on(async {
+            let options = RpcClientOptions {
+                program,
+                cwd: Some(dir.path().to_path_buf()),
+                session_path: Some(dir.path().join("session.jsonl")),
+                request_timeout: Duration::from_secs(1),
+                ..RpcClientOptions::default()
+            };
+            let ctx = SessionContext {
+                chat_id: 1,
+                message_thread_id: None,
+            };
+            let session = RpcSession::with_client(
+                options,
+                ctx,
+                dir.path().to_path_buf(),
+                Duration::from_secs(1),
+            )
+            .await
+            .expect("RPC session");
+            assert_eq!(session.info().session_id, "session-1");
+            assert_eq!(
+                session.info().session_path,
+                PathBuf::from("/tmp/session.jsonl")
+            );
+            assert_eq!(session.info().model.as_deref(), Some("p/m"));
+            assert_eq!(session.info().session_name.as_deref(), Some("named"));
+
+            let image_path = dir.path().join("pixel.png");
+            std::fs::write(&image_path, b"\x89PNG\r\n\x1a\nimage").expect("image");
+            let response = session
+                .prompt_with_images("image", &[image_path])
+                .await
+                .expect("image prompt");
+            assert_eq!(response.text, "answer");
+
+            let (tx, rx) = mpsc::unbounded();
+            let response = session
+                .prompt_streaming("hello", tx)
+                .await
+                .expect("streaming prompt");
+            assert_eq!(response.text, "answer");
+            let mut events = Vec::new();
+            while let Ok(event) = rx.recv().await {
+                events.push(event);
+            }
+            assert!(matches!(events.first(), Some(PiEvent::TurnStart)));
+            assert_eq!(
+                events
+                    .iter()
+                    .filter(|event| matches!(event, PiEvent::Usage { .. }))
+                    .count(),
+                1
+            );
+            assert!(matches!(
+                events.last(),
+                Some(PiEvent::TurnEnd { text }) if text == "answer"
+            ));
+
+            let stats = session.stats().await;
+            assert_eq!(stats.total_messages, 2);
+            assert_eq!((stats.tokens_in, stats.tokens_out), (10, 5));
+            assert_eq!(stats.cost, 0.25);
+            session.set_model("p/m2").await.expect("set model");
+            assert_eq!(session.selected_model().await.as_deref(), Some("p/m2"));
+            session.set_model("m2").await.expect("catalog model");
+            assert_eq!(session.selected_model().await.as_deref(), Some("p/m2"));
+            session.abort().await.expect("abort");
+            session.dispose().await.expect("dispose");
+
+            let log = std::fs::read_to_string(dir.path().join("rpc-commands.jsonl"))
+                .expect("command log");
+            let prompts: Vec<_> = log
+                .lines()
+                .filter(|line| line.contains("\"type\":\"prompt\""))
+                .collect();
+            assert_eq!(prompts.len(), 2);
+            assert!(prompts.iter().any(|line| line.contains("\"images\"")));
+            assert!(log.contains("\"modelId\":\"m2\""));
+        assert!(log.contains("\"type\":\"get_available_models\""));
+            assert!(
+                log.find("\"type\":\"clear_queue\"")
+                    .zip(log.find("\"type\":\"abort\""))
+                    .is_some_and(|(clear, abort)| clear < abort)
+            );
+        });
+    }
+
+    #[test]
+    fn session_turn_deadline_aborts() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let body = ADAPTER_RPC.replace(
+            "            printf '{\"type\":\"agent_settled\",\"aborted\":false}\\n' ;;",
+            "            ;;",
+        );
+        assert_ne!(body, ADAPTER_RPC);
+        let program = adapter_script(dir.path(), "adapter-no-settled.sh", &body);
+        smol::block_on(async {
+            let options = RpcClientOptions {
+                program,
+                cwd: Some(dir.path().to_path_buf()),
+                request_timeout: Duration::from_secs(1),
+                ..RpcClientOptions::default()
+            };
+            let session = RpcSession::with_client(
+                options,
+                SessionContext {
+                    chat_id: 1,
+                    message_thread_id: None,
+                },
+                dir.path().to_path_buf(),
+                Duration::from_millis(20),
+            )
+            .await
+            .expect("RPC session");
+            let (tx, _rx) = mpsc::unbounded();
+            let error = session
+                .prompt_streaming("hello", tx)
+                .await
+                .expect_err("turn deadline");
+            assert!(error.to_string().contains("timed out"), "{error}");
+            session.dispose().await.expect("dispose");
+            let log = std::fs::read_to_string(dir.path().join("rpc-commands.jsonl"))
+                .expect("command log");
+            assert!(log.contains("\"type\":\"abort\""));
+        });
+    }
+
+    #[test]
+    fn model_ids_require_provider_and_model() {
+        assert!(parse_model("model-only").is_err());
+        assert!(parse_model("/model").is_err());
+        assert_eq!(
+            parse_model("provider/model/with/slashes").expect("model"),
+            ("provider".to_string(), "model/with/slashes".to_string())
+        );
+        assert_eq!(
+            model_flags(Some("model-only")).expect("startup model"),
+            (None, Some("model-only".to_string()))
+        );
+    }
+
+    const ADAPTER_RPC: &str = r#"
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> rpc-commands.jsonl
+    rest=${line#*\"id\":\"}
+    id=${rest%%\"*}
+    case "$line" in
+        *'"type":"set_steering_mode"'*)
+            printf '{"id":"%s","type":"response","command":"set_steering_mode","success":true}\n' "$id" ;;
+        *'"type":"get_state"'*)
+            printf '{"id":"%s","type":"response","command":"get_state","success":true,"data":{"sessionId":"session-1","sessionFile":"/tmp/session.jsonl","sessionName":"named","isStreaming":false,"model":{"id":"m","provider":"p"}}}\n' "$id" ;;
+        *'"type":"prompt"'*)
+            printf '{"id":"%s","type":"response","command":"prompt","success":true,"data":{"disposition":"started","agentInvoked":true}}\n' "$id"
+            printf '{"type":"turn_start"}\n'
+            printf '{"type":"message_update","assistantMessageEvent":{"type":"text_delta","delta":"answer"}}\n'
+            printf '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"answer"}],"usage":{"input":10,"output":5,"cost":{"total":0.25}}}}\n'
+            printf '{"type":"turn_end","message":{"role":"assistant","content":[{"type":"text","text":"answer"}],"usage":{"input":10,"output":5,"cost":{"total":0.25}}}}\n'
+            printf '{"type":"agent_settled","aborted":false}\n' ;;
+        *'"type":"get_session_stats"'*)
+            printf '{"id":"%s","type":"response","command":"get_session_stats","success":true,"data":{"sessionId":"session-1","totalMessages":2,"tokens":{"input":10,"output":5},"cost":0.25}}\n' "$id" ;;
+        *'"type":"get_available_models"'*)
+            printf '{"id":"%s","type":"response","command":"get_available_models","success":true,"data":{"models":[{"id":"m2","provider":"p"},{"id":"other","provider":"p"}]}}\n' "$id" ;;
+        *'"type":"set_model"'*)
+            printf '{"id":"%s","type":"response","command":"set_model","success":true,"data":{"id":"m2","provider":"p"}}\n' "$id" ;;
+        *'"type":"clear_queue"'*)
+            printf '{"id":"%s","type":"response","command":"clear_queue","success":true,"data":{"steering":[],"followUp":[]}}\n' "$id" ;;
+        *'"type":"abort"'*)
+            printf '{"id":"%s","type":"response","command":"abort","success":true}\n' "$id" ;;
+        *)
+            printf '{"id":"%s","type":"response","success":false,"error":"unexpected command"}\n' "$id" ;;
+    esac
+done
+"#;
+
+    fn adapter_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        let write = "printf '#!/bin/sh\\n%s\\n' \"$1\" > \"$2\" && chmod 755 \"$2\"";
+        let status = std::process::Command::new("/bin/sh")
+            .args(["-c", write, "sh", body, path.to_str().unwrap()])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        path
+    }
+}

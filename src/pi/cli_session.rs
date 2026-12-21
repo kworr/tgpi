@@ -45,7 +45,7 @@ impl std::fmt::Debug for CliSession {
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type")]
 #[allow(dead_code)]
-enum JsonEvent {
+pub(crate) enum JsonEvent {
     #[serde(rename = "session")]
     Session { id: Option<String> },
     #[serde(rename = "agent_start")]
@@ -94,10 +94,10 @@ enum JsonEvent {
 
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
-struct JsonMessage {
-    role: Option<String>,
+pub(crate) struct JsonMessage {
+    pub(crate) role: Option<String>,
     content: Option<serde_json::Value>,
-    usage: Option<JsonUsage>,
+    pub(crate) usage: Option<JsonUsage>,
     #[serde(rename = "stopReason")]
     stop_reason: Option<String>,
     #[serde(rename = "errorMessage")]
@@ -109,26 +109,26 @@ struct JsonMessage {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
-struct JsonUsage {
-    input: Option<u64>,
-    output: Option<u64>,
+pub(crate) struct JsonUsage {
+    pub(crate) input: Option<u64>,
+    pub(crate) output: Option<u64>,
     #[serde(rename = "cacheRead")]
     cache_read: Option<u64>,
     #[serde(rename = "cacheWrite")]
     cache_write: Option<u64>,
-    cost: Option<JsonCost>,
+    pub(crate) cost: Option<JsonCost>,
 }
 
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
-struct JsonCost {
-    total: Option<f64>,
+pub(crate) struct JsonCost {
+    pub(crate) total: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 #[allow(dead_code)]
-enum AssistantMessageEvent {
+pub(crate) enum AssistantMessageEvent {
     #[serde(rename = "thinking_start")]
     ThinkingStart { content_index: Option<u32>, partial: Option<JsonMessage> },
     #[serde(rename = "thinking_delta")]
@@ -173,7 +173,7 @@ enum AssistantMessageEvent {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(dead_code)]
-struct ToolCallInfo {
+pub(crate) struct ToolCallInfo {
     name: Option<String>,
     #[serde(rename = "toolCallId")]
     tool_call_id: Option<String>,
@@ -181,7 +181,7 @@ struct ToolCallInfo {
 
 /// The main argument of a tool call: the full command of `bash`, the path of
 /// `read`. Line breaks are kept, so the chat shows the command as it is.
-fn tool_summary(tool_name: &str, args: Option<&serde_json::Value>) -> Option<String> {
+pub(crate) fn tool_summary(tool_name: &str, args: Option<&serde_json::Value>) -> Option<String> {
     let args = args?;
     let key = match tool_name {
         "bash" => "command",
@@ -201,7 +201,7 @@ fn tool_summary(tool_name: &str, args: Option<&serde_json::Value>) -> Option<Str
 }
 
 /// Text blocks of an assistant message; `None` when it carries no text.
-fn message_text(message: &JsonMessage) -> Option<String> {
+pub(crate) fn message_text(message: &JsonMessage) -> Option<String> {
     let items = message.content.as_ref()?.as_array()?;
     let text: String = items
         .iter()
@@ -212,7 +212,7 @@ fn message_text(message: &JsonMessage) -> Option<String> {
 }
 
 /// Provider failure carried by an assistant message.
-fn message_error(message: &JsonMessage) -> Option<String> {
+pub(crate) fn message_error(message: &JsonMessage) -> Option<String> {
     if message.role.as_deref() != Some("assistant")
         || message.stop_reason.as_deref() != Some("error")
     {
@@ -228,7 +228,7 @@ fn message_error(message: &JsonMessage) -> Option<String> {
 }
 
 /// Extract the text of a pi tool result or partial result.
-fn tool_result_text(value: &serde_json::Value) -> Option<String> {
+pub(crate) fn tool_result_text(value: &serde_json::Value) -> Option<String> {
     if let Some(items) = value.get("content").and_then(|c| c.as_array()) {
         let text: String = items
             .iter()

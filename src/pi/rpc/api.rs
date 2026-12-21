@@ -138,6 +138,13 @@ impl RpcClient {
         decode(data)
     }
 
+    pub async fn get_available_models(&self) -> Result<Vec<RpcModel>> {
+        let data = self
+            .request(json!({"type": "get_available_models"}))
+            .await?;
+        field(&data, "models")
+    }
+
     pub async fn get_session_stats(&self) -> Result<Value> {
         self.request(json!({"type": "get_session_stats"})).await
     }
