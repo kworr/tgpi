@@ -472,9 +472,6 @@ impl Actor {
             handler::mark_aborted_turn(&session).await;
         }
         if let Some(key) = &key {
-            self.state.chat_state.end_processing(key).await;
-            self.state.chat_state.end_transcribing(key).await;
-            self.state.chat_state.end_switching(key).await;
             handler::clear_tracked_reaction(&self.bot, &self.state.chat_state, key).await;
         }
         if self.ctx.is_stopped() {

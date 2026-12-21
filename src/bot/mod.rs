@@ -192,11 +192,6 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
                 if let Some(session_ctx) = actor::session_context(ctx.key()) {
                     sessions.remove(&session_ctx).await;
                 }
-                if let Some(key) = &key {
-                    chat_state.end_processing(key).await;
-                    chat_state.end_transcribing(key).await;
-                    chat_state.end_switching(key).await;
-                }
             }
         },
         move |key, _generation, reason, _range| {
