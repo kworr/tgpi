@@ -36,12 +36,10 @@ const POLL_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn recovery_target(
     key: &router::ConversationKey,
-) -> Result<(i64, Option<i64>), String> {
+) -> Option<(i64, Option<i64>)> {
     match key {
-        router::ConversationKey::Telegram { chat_id, .. } => Ok((*chat_id, None)),
-        router::ConversationKey::PromptInbox => {
-            Err("no visible PromptInbox error destination; preserving actor".to_string())
-        }
+        router::ConversationKey::Telegram { chat_id, .. } => Some((*chat_id, None)),
+        router::ConversationKey::PromptInbox => None,
     }
 }
 
@@ -54,7 +52,10 @@ where
     F: FnOnce(i64, Option<i64>, String) -> Fut,
     Fut: Future<Output = Result<(), String>>,
 {
-    let (chat_id, thread_id) = recovery_target(&key)?;
+    let Some((chat_id, thread_id)) = recovery_target(&key) else {
+        eprintln!("actor recovery report for key={key:?}: {reason}");
+        return Ok(());
+    };
     match send(chat_id, thread_id, reason.clone()).await {
         Ok(()) => Ok(()),
         Err(error) => {
@@ -241,7 +242,7 @@ mod tests {
     use tgbot::types::{CallbackQuery, Message, Update, UpdateType};
 
     #[test]
-    fn recovery_report_uses_general_and_accepts_stderr_fallback() {
+    fn recovery_report_uses_general_and_prompt_inbox_uses_stderr() {
         smol::block_on(async {
             let key = router::ConversationKey::Telegram {
                 chat_id: 10,
@@ -254,7 +255,23 @@ mod tests {
             })
             .await;
             assert!(result.is_ok());
-            assert!(recovery_target(&router::ConversationKey::PromptInbox).is_err());
+
+            let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let send_called = called.clone();
+            let inbox = report_recovery_with(
+                router::ConversationKey::PromptInbox,
+                "inbox boom".to_string(),
+                move |_, _, _| {
+                    let called = send_called.clone();
+                    async move {
+                        called.store(true, std::sync::atomic::Ordering::Relaxed);
+                        Ok(())
+                    }
+                },
+            )
+            .await;
+            assert!(inbox.is_ok());
+            assert!(!called.load(std::sync::atomic::Ordering::Relaxed));
         });
     }
 
