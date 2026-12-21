@@ -533,23 +533,67 @@ async fn send_tool(
     (!message_ids.is_empty()).then_some((message_ids, first_chunk))
 }
 
-/// Post one prepared answer as new messages.
-///
-/// There is no placeholder and no edit. Returns whether the answer reached the chat.
-async fn post_answer(bot: &Client, chat_id: i64, thread_id: Option<i64>, text: &str) -> bool {
-    match transport::send_html_split(bot, chat_id, thread_id, text).await {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AnswerDelivery {
+    Complete,
+    NotDelivered,
+    Incomplete,
+}
+
+impl AnswerDelivery {
+    fn suppresses_fallback(self) -> bool {
+        matches!(self, Self::Complete | Self::Incomplete)
+    }
+}
+
+/// Post one prepared answer and report whether a full fallback is safe.
+async fn post_answer(
+    bot: &Client,
+    chat_id: i64,
+    thread_id: Option<i64>,
+    text: &str,
+) -> AnswerDelivery {
+    let mut accepted = 0;
+    let mut total = 0;
+    let result = transport::send_html_split_with_progress(
+        bot,
+        chat_id,
+        thread_id,
+        text,
+        |done, all| {
+            accepted = done;
+            total = all;
+        },
+    )
+    .await;
+
+    match result {
         Ok(Some(message)) => {
             info!(
                 "answer chunk posted: message_id={} text_len={}",
                 message.id,
                 text.len()
             );
-            true
+            AnswerDelivery::Complete
         }
-        Ok(None) => false,
+        Ok(None) => AnswerDelivery::NotDelivered,
+        Err(e) if accepted == 0 => {
+            warn!("failed to post the first answer chunk: error={}", e);
+            AnswerDelivery::NotDelivered
+        }
         Err(e) => {
-            warn!("failed to post an answer chunk: error={}", e);
-            false
+            warn!(
+                "answer delivery incomplete: accepted={accepted} total={total} error={e}"
+            );
+            let warning = format!(
+                "⚠️ Answer incomplete: Telegram accepted {accepted} of {total} messages. Please retry."
+            );
+            if let Err(warning_error) =
+                transport::send_in(bot, chat_id, thread_id, warning).await
+            {
+                warn!("failed to report incomplete answer: error={warning_error}");
+            }
+            AnswerDelivery::Incomplete
         }
     }
 }
@@ -567,7 +611,11 @@ async fn flush_text(
         return;
     }
     let text = progress::answer_body(&pending);
-    if !text.is_empty() && post_answer(bot, chat_id, thread_id, &text).await {
+    if !text.is_empty()
+        && post_answer(bot, chat_id, thread_id, &text)
+            .await
+            .suppresses_fallback()
+    {
         posted.store(true, Ordering::Relaxed);
     }
 }
@@ -686,7 +734,10 @@ async fn process_prompt(
                     flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
                     if !text.trim().is_empty() {
                         let formatted = progress::answer_body(&text);
-                        if post_answer(&bot_clone, chat_id, thread_id, &formatted).await {
+                        if post_answer(&bot_clone, chat_id, thread_id, &formatted)
+                            .await
+                            .suppresses_fallback()
+                        {
                             posted.store(true, Ordering::Relaxed);
                         }
                     }
@@ -800,7 +851,10 @@ async fn process_prompt(
                     // Keep the existing error-path behavior for partial text.
                     flush_text(&bot_clone, chat_id, thread_id, &mut pending, &posted).await;
                     let err_text = format!("❌ <i>{}</i>", escape_html(&message));
-                    if post_answer(&bot_clone, chat_id, thread_id, &err_text).await {
+                    if post_answer(&bot_clone, chat_id, thread_id, &err_text)
+                        .await
+                        .suppresses_fallback()
+                    {
                         posted.store(true, Ordering::Relaxed);
                     }
                 }
@@ -827,8 +881,18 @@ async fn process_prompt(
         && !response.text.trim().is_empty()
     {
         let formatted = progress::answer_body(&response.text);
-        if post_answer(bot, chat_id, thread_id, &formatted).await {
+        let delivery = post_answer(bot, chat_id, thread_id, &formatted).await;
+        if delivery.suppresses_fallback() {
             posted.store(true, Ordering::Relaxed);
+        } else if let Err(e) = transport::send_in(
+            bot,
+            chat_id,
+            thread_id,
+            "❌ Answer delivery failed. Please retry.",
+        )
+        .await
+        {
+            warn!("failed to report answer delivery failure: error={e}");
         }
     }
 
@@ -936,6 +1000,13 @@ pub async fn retry_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn partial_answer_delivery_suppresses_full_fallback() {
+        assert!(AnswerDelivery::Complete.suppresses_fallback());
+        assert!(AnswerDelivery::Incomplete.suppresses_fallback());
+        assert!(!AnswerDelivery::NotDelivered.suppresses_fallback());
+    }
 
     #[test]
     fn missing_telegram_file_path_is_an_error() {
