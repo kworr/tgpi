@@ -2,6 +2,7 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 
+use async_compat::Compat;
 use serde_json::Value;
 use smol::channel as mpsc;
 
@@ -18,8 +19,8 @@ type ActionFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 
 pub type ActionResult = Result<Value, OutgoingError>;
 
 pub struct OutgoingAction {
-    key: ConversationKey,
-    generation: u64,
+    key: Option<ConversationKey>,
+    generation: Option<u64>,
     run: Option<ActionFuture>,
     result: Option<mpsc::Sender<ActionResult>>,
 }
@@ -28,6 +29,33 @@ impl OutgoingAction {
     pub fn new<F>(
         key: ConversationKey,
         generation: u64,
+        future: F,
+    ) -> (Self, mpsc::Receiver<ActionResult>)
+    where
+        F: Future<Output = Result<Value, String>> + Send + 'static,
+    {
+        Self::with_target(Some(key), Some(generation), future)
+    }
+
+    /// Run handler-owned I/O for a conversation without actor fencing.
+    pub fn unfenced<F>(key: ConversationKey, future: F) -> (Self, mpsc::Receiver<ActionResult>)
+    where
+        F: Future<Output = Result<Value, String>> + Send + 'static,
+    {
+        Self::with_target(Some(key), None, future)
+    }
+
+    /// Run handler-owned I/O that has no conversation, such as an inline callback.
+    pub fn global<F>(future: F) -> (Self, mpsc::Receiver<ActionResult>)
+    where
+        F: Future<Output = Result<Value, String>> + Send + 'static,
+    {
+        Self::with_target(None, None, future)
+    }
+
+    fn with_target<F>(
+        key: Option<ConversationKey>,
+        generation: Option<u64>,
         future: F,
     ) -> (Self, mpsc::Receiver<ActionResult>)
     where
@@ -45,8 +73,12 @@ impl OutgoingAction {
         )
     }
 
-    pub(super) fn key(&self) -> &ConversationKey {
-        &self.key
+    pub(super) fn key(&self) -> Option<&ConversationKey> {
+        self.key.as_ref()
+    }
+
+    pub(super) fn generation(&self) -> Option<u64> {
+        self.generation
     }
 
     fn send(mut self, result: ActionResult) {
@@ -90,7 +122,7 @@ impl OutboundWorker {
         let (sender, receiver) = mpsc::unbounded();
         Self {
             sender,
-            task: smol::spawn(run_worker(receiver)),
+            task: smol::spawn(Compat::new(run_worker(receiver))),
         }
     }
 
@@ -119,7 +151,7 @@ async fn run_worker(rx: mpsc::Receiver<OutboundControl>) {
                 }
             }
             OutboundControl::Action(action) => {
-                if current == Some(action.generation) {
+                if action.generation.is_none() || current == action.generation {
                     action.execute().await;
                 } else {
                     action.fail(OutgoingError::StaleGeneration);
@@ -132,14 +164,23 @@ async fn run_worker(rx: mpsc::Receiver<OutboundControl>) {
 
 impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P, Fut> {
     pub(super) fn route_outgoing(&mut self, action: OutgoingAction) {
-        let key = action.key().clone();
-        if let Some(worker) = self.outbound.get(&key) {
-            if let Err(OutboundControl::Action(action)) =
-                worker.send(OutboundControl::Action(action))
-            {
-                action.fail(OutgoingError::Stopped);
+        let key = action.key().cloned();
+        let generation = action.generation();
+        let worker = match key {
+            Some(key) => {
+                if generation.is_some() && !self.outbound.contains_key(&key) {
+                    action.fail(OutgoingError::Stopped);
+                    return;
+                }
+                self.outbound
+                    .entry(key)
+                    .or_insert_with(OutboundWorker::spawn)
             }
-        } else {
+            None => self.global_outbound.get_or_insert_with(OutboundWorker::spawn),
+        };
+        if let Err(OutboundControl::Action(action)) =
+            worker.send(OutboundControl::Action(action))
+        {
             action.fail(OutgoingError::Stopped);
         }
     }
@@ -161,6 +202,9 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
     pub(super) async fn shutdown_outbound(&mut self) {
         let workers = self.outbound.drain().map(|(_, worker)| worker).collect::<Vec<_>>();
         for worker in workers {
+            worker.shutdown().await;
+        }
+        if let Some(worker) = self.global_outbound.take() {
             worker.shutdown().await;
         }
     }

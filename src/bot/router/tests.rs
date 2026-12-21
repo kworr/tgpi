@@ -432,6 +432,84 @@ fn public_outgoing_channel_is_independent_per_key() {
 }
 
 #[test]
+fn handler_actions_run_without_creating_an_actor() {
+    smol::block_on(async {
+        let starts = Arc::new(AtomicU64::new(0));
+        let actor_starts = starts.clone();
+        let router: Router<String> = Router::spawn(
+            move |_ctx, _rx| {
+                let starts = actor_starts.clone();
+                async move {
+                    starts.fetch_add(1, Ordering::Relaxed);
+                }
+            },
+            Duration::from_secs(60),
+        );
+        let (keyed, keyed_result) = OutgoingAction::unfenced(
+            key(),
+            async { Ok::<Value, String>(serde_json::json!("keyed")) },
+        );
+        router
+            .handle()
+            .send_outgoing(keyed)
+            .await
+            .expect("queue keyed action");
+        assert_eq!(
+            recv_within(&keyed_result).await.expect("keyed result"),
+            serde_json::json!("keyed")
+        );
+
+        let (global, global_result) = OutgoingAction::global(async {
+            Ok::<Value, String>(serde_json::json!("global"))
+        });
+        router
+            .handle()
+            .send_outgoing(global)
+            .await
+            .expect("queue global action");
+        assert_eq!(
+            recv_within(&global_result).await.expect("global result"),
+            serde_json::json!("global")
+        );
+        assert_eq!(starts.load(Ordering::Relaxed), 0);
+        router.shutdown().await;
+    });
+}
+
+#[test]
+fn unfenced_action_survives_a_generation_barrier() {
+    smol::block_on(async {
+        let mut inner = RouterInner::new(
+            move |ctx, rx| async move {
+                let mut seq = 0;
+                while let Ok(update) = rx.recv().await {
+                    seq = update.seq;
+                }
+                ctx.exited(seq).await;
+            },
+            Duration::from_secs(60),
+        );
+        let key = key();
+        inner.route_update(key.clone(), "one").expect("first update");
+        let first_generation = inner.actors[&key].generation;
+        inner.actors.get_mut(&key).expect("actor").state = ActorLifecycle::Draining;
+        inner.route_update(key.clone(), "two").expect("replacement");
+        assert_ne!(inner.actors[&key].generation, first_generation);
+
+        let (action, result) = OutgoingAction::unfenced(
+            key,
+            async { Ok::<Value, String>(serde_json::json!("handler")) },
+        );
+        inner.route_outgoing(action);
+        assert_eq!(
+            recv_within(&result).await.expect("handler result"),
+            serde_json::json!("handler")
+        );
+        inner.shutdown().await;
+    });
+}
+
+#[test]
 fn routing_error_returns_payload_to_caller() {
     smol::block_on(async {
         let (dropped_tx, dropped_rx) = smol::channel::unbounded();
