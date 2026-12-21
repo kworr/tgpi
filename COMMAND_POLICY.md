@@ -2,14 +2,13 @@
 
 This table records the policies approved for the Stage 4 actor migration. Authorization happens in the update handler before an actor is created. Actors receive authorized data only. LongPoll and the handler do not wait for Pi or Telegram I/O; outbound requests go through Router or an outbound worker.
 
-Conversation identity is the full `(chat_id, message_thread_id)` key. General-topic and no-thread mappings stay unchanged. `PromptInbox` is a distinct key, not a string chat ID.
+Conversation identity is the full `(chat_id, message_thread_id)` key. General-topic and no-thread mappings stay unchanged.
 
 | Input | Idle actor | Running actor | Execution and ordering |
 |---|---|---|---|
 | Ordinary text | Start with RPC `prompt` | RPC `steer` | Actor reads inbox during the run. Pi delivers steering after the current tool batch, default `one-at-a-time`. |
 | Photo/document image | Download, validate, then RPC `prompt` with image content blocks | Download, validate, then RPC `steer` with image content blocks | Download and cleanup stay in actor work; no RPC `@file` arguments. |
 | Voice/audio | Transcribe, then RPC `prompt` with transcript | Transcribe, then RPC `steer` with transcript | Temporary files are cleaned on every path. |
-| Prompt-inbox text | Same as ordinary text | Same as ordinary text | `PromptInbox` has its own actor and sequence space. |
 | `/abort` | Report nothing to abort, or follow current idle behavior | Immediate control | Send `clear_queue`, then `abort`; do not wait for the current turn. Old steering must not run afterward. |
 | `/new` | Create a fresh session with RPC `new_session` | Reject immediately with an explicit agent-busy response | Never queue a fresh-session request behind a running turn. Persist the new durable path and reset actor-owned outgoing state. |
 | `/retry` | Re-send the last prompt with RPC `prompt` | Reject immediately with an explicit agent-busy response | Never queue a retry behind a running turn. |
@@ -28,7 +27,6 @@ Conversation identity is the full `(chat_id, message_thread_id)` key. General-to
 - Post partial answer text once before an error, then clear the turn buffer.
 - On detected RPC process failure, report that the current update and RPC-queued steering will not be replayed, then attempt session removal and recreation at most three times. Actor-local pending updates remain queued. A successful restart restores the durable session path and continues without replaying partial work. New session paths are persisted even when status messages are disabled.
 - After the third failed restart attempt, the actor reports `Failed`. Router reports the failure to the same chat's General topic (`message_thread_id=None`). If Telegram delivery fails, stderr is the fallback visible report and recovery proceeds.
-- PromptInbox uses stderr/log only; no General destination or new config is required. Failed `.txt` files are preserved and tagged with their `mtime`. The legacy poller skips each failed file until that file changes, preventing retry spam and automatic replay. RPC process failures use the same maximum of three restart attempts. Full PromptInbox actor routing remains a separate migration step.
 - The first eligible conversation consumes the configured bootstrap `pi_session_path`; later conversations use their stored paths.
 - Do not use a Router-held receiver clone in the initial actor implementation. Abnormal update loss requires a visible error first.
 - Reactions are cleared at the end of the overall agent run, not between steering turns.

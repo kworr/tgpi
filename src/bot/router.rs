@@ -27,7 +27,6 @@ pub enum ConversationKey {
         chat_id: i64,
         message_thread_id: Option<i32>,
     },
-    PromptInbox,
 }
 
 #[derive(Debug)]

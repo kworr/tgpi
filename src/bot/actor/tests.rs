@@ -43,8 +43,6 @@ fn handler_state(dir: &std::path::Path) -> HandlerState {
         proxy: None,
         log_level: String::new(),
         tool_verbosity: Default::default(),
-        prompt_inbox_dir: None,
-        prompt_inbox_interval_ms: 0,
         openai_api_key: None,
         sherpa_onnx_model_dir: None,
         sherpa_onnx_num_threads: 1,
@@ -181,7 +179,6 @@ fn telegram_session_context_preserves_the_full_key() {
         })
     );
     assert_eq!(chat_key(&key).as_deref(), Some("10::20"));
-    assert_eq!(session_context(&ConversationKey::PromptInbox), None);
 }
 
 #[test]

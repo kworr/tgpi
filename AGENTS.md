@@ -16,17 +16,17 @@
 
 ## Overview
 
-tgpi is a Rust binary that bridges Telegram messages to the Pi coding agent CLI. Users send messages to a Telegram bot, which spawns `pi --mode json` subprocesses and returns formatted responses. Supports per-chat sessions, service installation (launchd/systemd), voice transcription backends, and a filesystem-based prompt inbox for external tool integration.
+tgpi is a Rust binary that bridges Telegram messages to the Pi coding agent CLI. Users send messages to a Telegram bot, which spawns `pi --mode json` subprocesses and returns formatted responses. Supports per-chat sessions, service installation (launchd/systemd), and voice transcription backends.
 
 ## Architecture Overview
 
-Three-layer design: CLI entry (`main.rs`, `cli.rs`) → Bot layer (`bot/`) → Session layer (`pi/`). Bot layer handles Telegram updates, manages per-chat busy state, streams the answer, the reasoning and each tool call, and keeps one pinned status message per chat. Session layer abstracts Pi agent interactions via `PiSession` trait (currently backed by CLI subprocess with JSON streaming protocol). Support modules provide TOML + env config loading, platform-aware path resolution, error handling, durable chat state in `state.toml`, the pi status line, and platform-specific service installation. Prompt inbox lets external tools inject prompts via filesystem polling.
+Three-layer design: CLI entry (`main.rs`, `cli.rs`) → Bot layer (`bot/`) → Session layer (`pi/`). Bot layer handles Telegram updates, manages per-chat busy state, streams the answer, the reasoning and each tool call, and keeps one pinned status message per chat. Session layer abstracts Pi agent interactions via `PiSession` trait (currently backed by CLI subprocess with JSON streaming protocol). Support modules provide TOML + env config loading, platform-aware path resolution, error handling, durable chat state in `state.toml`, the pi status line, and platform-specific service installation.
 
 ## Key Modules
 
 | Module | Path | Purpose |
 |--------|------|---------|
-| `bot/` | `src/bot/` | Update handler, commands, per-chat state, transport, progress stream, status message, forum topic titles, prompt inbox |
+| `bot/` | `src/bot/` | Update handler, commands, per-chat state, transport, progress stream, status message, forum topic titles |
 | `pi/` | `src/pi/` | Pi agent session management (trait + CLI impl + registry + tree + notes) |
 | `install/` | `src/install/` | Gateway service installation for launchd/systemd |
 | `voice/` | `src/voice/` | Voice message transcription (3 backends, only OpenAI wired) |
@@ -84,7 +84,6 @@ cp .env.example .env                     # Or use .env as fallback
 - **Busy guard**: prevents concurrent prompts per chat with `BotChatState` (`Arc<Mutex>`)
 - **Streaming**: `PiEvent` enum + mpsc channel; `bot/progress.rs` sends the answer, each reasoning block and every tool call as separate messages
 - **Status message**: one pinned message per chat key, edited in place; `/new` posts a fresh one
-- **Prompt inbox**: filesystem polling for `.txt` files, configurable interval
 - **Proxy**: set on the shared `reqwest::Client` in `bot/mod.rs`, not via env vars
 
 ## Public Interfaces

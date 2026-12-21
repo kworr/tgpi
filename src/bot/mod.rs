@@ -5,7 +5,6 @@ pub mod keyboard;
 pub mod progress;
 pub mod picker;
 pub mod router;
-pub mod prompt_inbox;
 pub mod state;
 pub mod status;
 pub mod tg;
@@ -34,12 +33,9 @@ const MAX_POLL_RETRIES: u32 = 5;
 /// Delay between polling retries.
 const POLL_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
 
-fn recovery_target(
-    key: &router::ConversationKey,
-) -> Option<(i64, Option<i64>)> {
+fn recovery_target(key: &router::ConversationKey) -> (i64, Option<i64>) {
     match key {
-        router::ConversationKey::Telegram { chat_id, .. } => Some((*chat_id, None)),
-        router::ConversationKey::PromptInbox => None,
+        router::ConversationKey::Telegram { chat_id, .. } => (*chat_id, None),
     }
 }
 
@@ -52,10 +48,7 @@ where
     F: FnOnce(i64, Option<i64>, String) -> Fut,
     Fut: Future<Output = Result<(), String>>,
 {
-    let Some((chat_id, thread_id)) = recovery_target(&key) else {
-        eprintln!("actor recovery report for key={key:?}: {reason}");
-        return Ok(());
-    };
+    let (chat_id, thread_id) = recovery_target(&key);
     match send(chat_id, thread_id, reason.clone()).await {
         Ok(()) => Ok(()),
         Err(error) => {
@@ -201,13 +194,7 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
             async move { report_recovery(&bot, key, reason).await }
         },
     );
-    let inbox_state = handler_state.clone();
     let bot_handler = BotHandler::new(tg.clone(), handler_state, router.handle());
-
-    // Start prompt inbox polling if configured
-    if let Some(task) = prompt_inbox::start_prompt_inbox_polling(config.clone(), inbox_state) {
-        task.detach();
-    }
 
     let mut attempt = 0;
     loop {
@@ -242,7 +229,7 @@ mod tests {
     use tgbot::types::{CallbackQuery, Message, Update, UpdateType};
 
     #[test]
-    fn recovery_report_uses_general_and_prompt_inbox_uses_stderr() {
+    fn recovery_report_uses_general_and_accepts_stderr_fallback() {
         smol::block_on(async {
             let key = router::ConversationKey::Telegram {
                 chat_id: 10,
@@ -255,23 +242,6 @@ mod tests {
             })
             .await;
             assert!(result.is_ok());
-
-            let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let send_called = called.clone();
-            let inbox = report_recovery_with(
-                router::ConversationKey::PromptInbox,
-                "inbox boom".to_string(),
-                move |_, _, _| {
-                    let called = send_called.clone();
-                    async move {
-                        called.store(true, std::sync::atomic::Ordering::Relaxed);
-                        Ok(())
-                    }
-                },
-            )
-            .await;
-            assert!(inbox.is_ok());
-            assert!(!called.load(std::sync::atomic::Ordering::Relaxed));
         });
     }
 

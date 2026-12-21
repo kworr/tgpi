@@ -49,7 +49,6 @@ impl std::fmt::Display for ToolVerbosity {
 pub struct TomlConfig {
     pub telegram: TelegramSection,
     pub pi: PiSection,
-    pub prompt_inbox: PromptInboxSection,
     pub voice: VoiceSection,
     pub status: StatusSection,
     pub proxy: Option<String>,
@@ -71,13 +70,6 @@ pub struct PiSection {
     pub session_path: Option<PathBuf>,
     pub tool_verbosity: Option<ToolVerbosity>,
     pub timeout_secs: Option<u64>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-pub struct PromptInboxSection {
-    pub dir: Option<PathBuf>,
-    pub interval_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -118,8 +110,6 @@ pub struct TgpiConfig {
     pub proxy: Option<String>,
     pub log_level: String,
     pub tool_verbosity: ToolVerbosity,
-    pub prompt_inbox_dir: Option<PathBuf>,
-    pub prompt_inbox_interval_ms: u64,
     pub openai_api_key: Option<String>,
     pub sherpa_onnx_model_dir: Option<PathBuf>,
     pub sherpa_onnx_num_threads: u32,
@@ -197,15 +187,6 @@ pub fn load_config() -> Result<TgpiConfig> {
         .or(toml_config.pi.tool_verbosity)
         .unwrap_or_default();
 
-    let prompt_inbox_dir = env_override("TGPI_PROMPT_INBOX_DIR")
-        .map(PathBuf::from)
-        .or(toml_config.prompt_inbox.dir);
-
-    let prompt_inbox_interval_ms = env_override("TGPI_PROMPT_INBOX_INTERVAL_MS")
-        .and_then(|s| s.parse::<u64>().ok())
-        .or(toml_config.prompt_inbox.interval_ms)
-        .unwrap_or(60_000);
-
     let openai_api_key = env_override("OPENAI_API_KEY")
         .or(toml_config.voice.openai_api_key);
 
@@ -254,8 +235,6 @@ pub fn load_config() -> Result<TgpiConfig> {
         proxy,
         log_level,
         tool_verbosity,
-        prompt_inbox_dir,
-        prompt_inbox_interval_ms,
         openai_api_key,
         sherpa_onnx_model_dir,
         sherpa_onnx_num_threads,
@@ -447,7 +426,6 @@ bot_token = "test-token"
         assert!(config.telegram.allowed_user_ids.is_empty());
         assert!(config.pi.model.is_none());
         assert!(config.pi.tool_verbosity.is_none());
-        assert!(config.prompt_inbox.dir.is_none());
     }
 
     #[test]

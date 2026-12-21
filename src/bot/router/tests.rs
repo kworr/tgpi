@@ -36,7 +36,6 @@ fn conversation_key_includes_chat_and_thread() {
     };
     assert_ne!(first, other_chat);
     assert_ne!(first, other_thread);
-    assert_ne!(first, ConversationKey::PromptInbox);
 }
 
 #[test]

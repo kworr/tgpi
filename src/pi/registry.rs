@@ -222,8 +222,6 @@ mod tests {
             proxy: None,
             log_level: String::new(),
             tool_verbosity: Default::default(),
-            prompt_inbox_dir: None,
-            prompt_inbox_interval_ms: 0,
             openai_api_key: None,
             sherpa_onnx_model_dir: None,
             sherpa_onnx_num_threads: 1,

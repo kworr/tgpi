@@ -97,10 +97,6 @@ tool_verbosity = "summary"
 [voice]
 backend = "openai-whisper"  # openai-whisper, parakeet, sherpa-onnx
 
-[prompt_inbox]
-enabled = false
-poll_interval_secs = 5
-
 [status]
 # One pinned message per chat mirrors pi's status line:
 # ↑input ↓output R/W cache · CH cache hit · session cost · context use;
@@ -141,7 +137,7 @@ directory, e.g. `~/.local/share/tgpi/state.toml`).
 ┌──────────────────▼──────────────────────────┐
 │               Bot Layer                      │
 │  commands/  handler  state  transport        │
-│  progress/  status  topic  prompt_inbox      │
+│  progress/  status  topic                    │
 └──────────────────┬──────────────────────────┘
                    │  PiSession trait
 ┌──────────────────▼──────────────────────────┐
@@ -182,7 +178,6 @@ cargo test
 - **Voice transcription** — send voice messages, get transcribed and processed
 - **Image processing** — send photos for visual analysis
 - **Model picker** — switch AI models via inline keyboard
-- **Prompt inbox** — inject prompts from filesystem (`.txt` polling)
 - **Background service** — launchd (macOS) / systemd (Linux) integration
 - **Status message** — one pinned message per chat mirrors pi's footer numbers
 - **Conversation tree** — view full session history with box-drawing rendering

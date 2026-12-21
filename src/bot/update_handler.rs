@@ -159,22 +159,22 @@ impl BotHandler {
         let reason = format!("❌ Update delivery failed: {}", error.reason);
         if let Some(query) = callback {
             self.reject_callback(query, Some(key), &reason).await;
-        } else if let ConversationKey::Telegram {
+            return;
+        }
+        let ConversationKey::Telegram {
             chat_id,
             message_thread_id,
-        } = &key
-        {
-            let bot = self.tg.clone();
-            let chat_id = *chat_id;
-            let thread_id = message_thread_id.map(i64::from);
-            self.outgoing(Some(key), async move {
-                transport::send_error(&bot, chat_id, thread_id, &reason)
-                    .await
-                    .map(|_| Value::Null)
-                    .map_err(|error| error.to_string())
-            })
-            .await;
-        }
+        } = &key;
+        let bot = self.tg.clone();
+        let chat_id = *chat_id;
+        let thread_id = message_thread_id.map(i64::from);
+        self.outgoing(Some(key), async move {
+            transport::send_error(&bot, chat_id, thread_id, &reason)
+                .await
+                .map(|_| Value::Null)
+                .map_err(|error| error.to_string())
+        })
+        .await;
     }
 
     async fn reject_message(&self, message: &Message) {

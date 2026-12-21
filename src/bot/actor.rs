@@ -82,7 +82,6 @@ pub(crate) fn session_context(key: &ConversationKey) -> Option<SessionContext> {
             chat_id: *chat_id,
             message_thread_id: *message_thread_id,
         }),
-        ConversationKey::PromptInbox => None,
     }
 }
 
@@ -95,7 +94,6 @@ pub(crate) fn chat_key(key: &ConversationKey) -> Option<state::ChatKey> {
             *chat_id,
             message_thread_id.map(i64::from),
         )),
-        ConversationKey::PromptInbox => None,
     }
 }
 
@@ -264,30 +262,28 @@ impl Actor {
                 return;
             };
 
-            if let ConversationKey::Telegram {
+            let ConversationKey::Telegram {
                 chat_id,
                 message_thread_id,
-            } = &key
+            } = &key;
+            let report = format!(
+                "❌ Pi RPC failed: {error}. Attempting restart; current update and RPC-queued steering will not be replayed."
+            );
+            if let Err(report_error) = transport::send_error(
+                &bot,
+                *chat_id,
+                message_thread_id.map(i64::from),
+                &report,
+            )
+            .await
             {
-                let report = format!(
-                    "❌ Pi RPC failed: {error}. Attempting restart; current update and RPC-queued steering will not be replayed."
-                );
-                if let Err(report_error) = transport::send_error(
-                    &bot,
-                    *chat_id,
-                    message_thread_id.map(i64::from),
-                    &report,
-                )
-                .await
-                {
-                    context
-                        .failed(
-                            seq,
-                            format!("RPC error report failed: {report_error}; original error: {error}"),
-                        )
-                        .await;
-                    return;
-                }
+                context
+                    .failed(
+                        seq,
+                        format!("RPC error report failed: {report_error}; original error: {error}"),
+                    )
+                    .await;
+                return;
             }
 
             let Some(session_ctx) = session_ctx else {
@@ -417,20 +413,18 @@ impl Actor {
             return;
         };
         warn!("{reason}");
-        if let ConversationKey::Telegram {
+        let ConversationKey::Telegram {
             chat_id,
             message_thread_id,
-        } = self.ctx.key()
-        {
-            transport::send_error(
-                &self.bot,
-                *chat_id,
-                message_thread_id.map(i64::from),
-                &format!("❌ {reason}"),
-            )
-            .await
-            .ok();
-        }
+        } = self.ctx.key();
+        transport::send_error(
+            &self.bot,
+            *chat_id,
+            message_thread_id.map(i64::from),
+            &format!("❌ {reason}"),
+        )
+        .await
+        .ok();
     }
 
     async fn session(&self) -> Option<Arc<dyn PiSession>> {
