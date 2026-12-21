@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::config::TgpiConfig;
 use crate::error::Result;
-use crate::pi::cli_session::CliSession;
+use crate::pi::rpc_session::RpcSession;
 use crate::pi::session::{PiSession, SessionContext, SessionInfo};
 use crate::store::ChatStore;
 
@@ -57,7 +57,7 @@ impl SessionRegistry {
     pub fn new(config: Arc<TgpiConfig>, store: Arc<ChatStore>) -> Self {
         let factory: Arc<SessionFactory> = Arc::new(|config, ctx, bootstrap| {
             Box::pin(async move {
-                let session = CliSession::create(config, ctx, bootstrap).await?;
+                let session = RpcSession::create(config, ctx, bootstrap).await?;
                 Ok(Arc::new(session) as Arc<dyn PiSession>)
             })
         });
@@ -176,6 +176,7 @@ impl SessionRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pi::cli_session::CliSession;
 
     #[test]
     fn missing_bootstrap_uses_existing_stored_session() {
