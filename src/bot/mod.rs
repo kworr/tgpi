@@ -1,3 +1,4 @@
+pub mod actor;
 pub mod commands;
 pub mod handler;
 pub mod keyboard;
@@ -10,124 +11,26 @@ pub mod status;
 pub mod tg;
 pub mod topic;
 pub mod transport;
+mod temp_file;
+mod update_handler;
 
 use std::sync::Arc;
 
-use async_compat::Compat;
 use log::{info, warn};
-use tgbot::handler::{LongPoll, UpdateHandler};
-use tgbot::types::{CallbackQuery, DeleteWebhook, GetBot, Message, Update, UpdateType};
+use tgbot::handler::{LongPoll, LongPollOptions};
+use tgbot::types::{DeleteWebhook, GetBot};
 
 use crate::config::TgpiConfig;
 use crate::pi::registry::SessionRegistry;
 use crate::store::ChatStore;
 
 use handler::HandlerState;
+use update_handler::BotHandler;
 
 /// Maximum retry attempts before giving up on polling.
 const MAX_POLL_RETRIES: u32 = 5;
 /// Delay between polling retries.
 const POLL_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
-
-/// Update handler: hands every update to a task so one conversation cannot
-/// block another, while the busy state keeps a single chat sequential.
-#[derive(Clone)]
-struct BotHandler {
-    tg: tgbot::api::Client,
-    state: HandlerState,
-}
-
-impl UpdateHandler for BotHandler {
-    async fn handle(&self, update: Update) {
-        let this = self.clone();
-        // Every spawned task needs its own Compat wrapper: the smol worker that
-        // polls it has no Tokio reactor, and tgbot/reqwest need one.
-        smol::spawn(Compat::new(async move {
-            this.dispatch(update).await;
-        }))
-        .detach();
-    }
-}
-
-impl BotHandler {
-    async fn dispatch(&self, update: Update) {
-        match update.update_type {
-            UpdateType::Message(msg) => self.dispatch_message(&msg).await,
-            UpdateType::CallbackQuery(query) => self.dispatch_callback(&query).await,
-            _ => {}
-        }
-    }
-
-    async fn dispatch_message(&self, msg: &Message) {
-        let service = tg::pinned_message_id(msg).is_some() || tg::topic_name(msg).is_some();
-        if !tg::message_sender_allowed(
-            msg,
-            &self.state.config.telegram_allowed_user_ids,
-            service,
-        ) {
-            if let Err(e) = transport::send_in(
-                &self.tg,
-                tg::chat_id(msg),
-                tg::thread_id(msg),
-                "⛔ You are not authorized.",
-            )
-            .await
-            {
-                warn!("failed to send authorization error: error={e}");
-            }
-            return;
-        }
-
-        // Service messages that only mirror bot actions: the pin notice is deleted, and a
-        // topic title is kept for the rename check. Neither is a prompt.
-        if let Some(pinned) = tg::pinned_message_id(msg) {
-            status::drop_pin_notice(&self.tg, &self.state, msg, pinned).await;
-            return;
-        }
-        if let Some(name) = tg::topic_name(msg) {
-            let key = state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
-            topic::remember(&self.state, &key, name).await;
-            return;
-        }
-
-        // A pending /model search consumes one user text message as a filter.
-        if commands::model::consume_filter_reply(&self.tg, msg, &self.state).await {
-            return;
-        }
-
-        let result = match commands::Command::parse(msg, self.state.bot_username.as_deref()) {
-            Some(cmd) => commands::dispatch(&self.tg, msg, cmd, &self.state).await,
-            None if tg::is_voice(msg) => handler::voice_handler(&self.tg, msg, &self.state).await,
-            None if tg::is_image(msg) => handler::photo_handler(&self.tg, msg, &self.state).await,
-            None if tg::text(msg).is_some() => {
-                handler::text_handler(&self.tg, msg, &self.state).await
-            }
-            None => Ok(()),
-        };
-
-        if let Err(e) = result {
-            warn!("update handling failed: error={}", e);
-        }
-    }
-
-    async fn dispatch_callback(&self, query: &CallbackQuery) {
-        if !tg::callback_sender_allowed(query, &self.state.config.telegram_allowed_user_ids) {
-            if let Err(e) = commands::model::answer(
-                &self.tg,
-                query,
-                "⛔ You are not authorized.",
-            )
-            .await
-            {
-                warn!("failed to answer unauthorized callback: error={e}");
-            }
-            return;
-        }
-        if let Err(e) = commands::model::handle_model_callback(&self.tg, query, &self.state).await {
-            warn!("callback handling failed: error={}", e);
-        }
-    }
-}
 
 /// Build and run the Telegram bot.
 pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
@@ -200,23 +103,76 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
 
     let handler_state = HandlerState {
         config: config.clone(),
-        sessions,
-        chat_state,
+        sessions: sessions.clone(),
+        chat_state: chat_state.clone(),
         http: http_client,
         picker_cache: picker::PickerCache::default(),
         store,
         bot_username,
     };
 
-    let bot_handler = BotHandler {
-        tg: tg.clone(),
-        state: handler_state,
-    };
+    let actor_bot = tg.clone();
+    let actor_state = handler_state.clone();
+    let stop_sessions = sessions.clone();
+    let stop_chat_state = chat_state.clone();
+    let report_bot = tg.clone();
+    let watchdog = std::time::Duration::from_secs(
+        config
+            .pi_timeout_secs
+            .saturating_mul(3)
+            .saturating_add(60),
+    );
+    let router: router::Router<actor::BotUpdate> = router::Router::spawn_with_recovery(
+        move |ctx, rx| {
+            let bot = actor_bot.clone();
+            let state = actor_state.clone();
+            async move { actor::run(ctx, rx, bot, state).await }
+        },
+        router::DEFAULT_MAINTENANCE_INTERVAL,
+        watchdog,
+        move |ctx| {
+            let sessions = stop_sessions.clone();
+            let chat_state = stop_chat_state.clone();
+            async move {
+                ctx.stop();
+                if let Some(session_ctx) = actor::session_context(ctx.key()) {
+                    sessions.remove(&session_ctx).await;
+                }
+                if let Some(key) = actor::chat_key(ctx.key()) {
+                    chat_state.end_processing(&key).await;
+                    chat_state.end_transcribing(&key).await;
+                    chat_state.end_switching(&key).await;
+                }
+            }
+        },
+        move |key, _generation, reason, _range| {
+            let bot = report_bot.clone();
+            async move {
+                match key {
+                    router::ConversationKey::Telegram {
+                        chat_id,
+                        message_thread_id,
+                    } => transport::send_error(
+                        &bot,
+                        chat_id,
+                        message_thread_id.map(i64::from),
+                        &reason,
+                    )
+                    .await
+                    .map(|_| ())
+                    .map_err(|error| error.to_string()),
+                    router::ConversationKey::PromptInbox => Err(
+                        "no visible PromptInbox error destination; preserving actor".to_string(),
+                    ),
+                }
+            }
+        },
+    );
+    let inbox_state = handler_state.clone();
+    let bot_handler = BotHandler::new(tg.clone(), handler_state, router.handle());
 
     // Start prompt inbox polling if configured
-    if let Some(task) =
-        prompt_inbox::start_prompt_inbox_polling(config.clone(), bot_handler.state.clone())
-    {
+    if let Some(task) = prompt_inbox::start_prompt_inbox_polling(config.clone(), inbox_state) {
         task.detach();
     }
 
@@ -225,7 +181,10 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
         attempt += 1;
         info!("starting bot polling: attempt={}", attempt);
 
-        LongPoll::new(tg.clone(), bot_handler.clone()).run().await;
+        LongPoll::new(tg.clone(), bot_handler.clone())
+            .with_options(LongPollOptions::default().with_concurrency_limit(1))
+            .run()
+            .await;
 
         if attempt >= MAX_POLL_RETRIES {
             warn!("polling stopped after max retries: attempts={}", attempt);
@@ -240,12 +199,14 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
         smol::Timer::after(POLL_RETRY_DELAY).await;
     }
 
+    router.shutdown().await;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tgbot::types::{CallbackQuery, Message, Update, UpdateType};
 
     #[test]
     fn test_chat_key_from_update_message() {

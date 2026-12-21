@@ -11,6 +11,7 @@ use crate::bot::picker::PickerCache;
 use crate::bot::progress::{self, ToolCall};
 use crate::bot::state::{self, BotChatState, ChatKey};
 use crate::bot::status;
+use crate::bot::temp_file::TempFile;
 use crate::bot::tg;
 use crate::bot::transport;
 use crate::config::TgpiConfig;
@@ -134,7 +135,7 @@ fn telegram_file_url(
     ))
 }
 
-async fn download_telegram_file(
+pub(crate) async fn download_telegram_file(
     bot: &Client,
     state: &HandlerState,
     file_id: &str,
@@ -190,9 +191,8 @@ pub async fn voice_handler(
     };
 
     // Download from Telegram
-    let temp_dir = std::env::temp_dir().join("tgpi");
-    smol::fs::create_dir_all(&temp_dir).await.ok();
-    let ogg_path = temp_dir.join(format!("voice_{}.ogg", msg.id));
+    let temp_file = TempFile::new("voice", "ogg");
+    let ogg_path = temp_file.path().to_path_buf();
     let resp = match download_telegram_file(bot, state, &file_id).await {
         Ok(b) => b,
         Err(e) => {
@@ -208,7 +208,7 @@ pub async fn voice_handler(
             return Ok(());
         }
     };
-    if let Err(e) = smol::fs::write(&ogg_path, &resp).await {
+    if let Err(e) = temp_file.write(&resp).await {
         state.chat_state.end_transcribing(&key).await;
         transport::edit_text(
             bot,
@@ -340,9 +340,8 @@ pub async fn photo_handler(
     .await?;
 
     // Download from Telegram
-    let temp_dir = std::env::temp_dir().join("tgpi");
-    smol::fs::create_dir_all(&temp_dir).await.ok();
-    let img_path = temp_dir.join(format!("photo_{}.jpg", msg.id));
+    let temp_file = TempFile::new("photo", "jpg");
+    let img_path = temp_file.path().to_path_buf();
     let resp = match download_telegram_file(bot, state, &file_id).await {
         Ok(b) => b,
         Err(e) => {
@@ -358,7 +357,7 @@ pub async fn photo_handler(
             return Ok(());
         }
     };
-    if let Err(e) = smol::fs::write(&img_path, &resp).await {
+    if let Err(e) = temp_file.write(&resp).await {
         state.chat_state.end_processing(&key).await;
         transport::edit_text(
             bot,
@@ -899,7 +898,7 @@ async fn name_session(session_path: &std::path::Path) {
 /// Leave the abort where the next turn sees it: pi writes `stopReason: aborted`
 /// but drops the empty assistant message from the model context, so the agent
 /// would hunt for an error cause instead of knowing the user cancelled the work.
-async fn mark_aborted_turn(session: &Arc<dyn PiSession>) {
+pub(crate) async fn mark_aborted_turn(session: &Arc<dyn PiSession>) {
     let path = session.info().session_path;
     let note_path = path.clone();
     match smol::unblock(move || crate::pi::note::append_abort_note(&note_path)).await {

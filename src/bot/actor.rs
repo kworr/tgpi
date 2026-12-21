@@ -1,0 +1,555 @@
+use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+use log::warn;
+use smol::channel as mpsc;
+use tgbot::api::Client;
+use tgbot::types::{CallbackQuery, Message};
+
+use super::commands::Command;
+use super::handler::HandlerState;
+use super::router::{ActorContext, ActorUpdate, ConversationKey};
+use super::{commands, handler, state, tg, topic, transport};
+use crate::error::{Result, TgpiError};
+use crate::pi::session::{PiSession, SessionContext};
+
+mod steering;
+
+#[derive(Debug)]
+pub enum BotUpdate {
+    Command { message: Message, command: Command },
+    Text(Message),
+    Voice(Message),
+    Photo(Message),
+    Other(Message),
+    Callback(CallbackQuery),
+    TopicName(Message),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkKind {
+    Prompt,
+    Command,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunningAction {
+    Steer,
+    Queue,
+    Abort,
+    BusyNew,
+    BusyRetry,
+}
+
+type WorkFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+
+struct RunningWork {
+    future: WorkFuture,
+    kind: WorkKind,
+    seq: u64,
+}
+
+struct Actor {
+    ctx: ActorContext<BotUpdate>,
+    bot: Client,
+    state: HandlerState,
+}
+
+enum ActorEvent {
+    Stop,
+    Finished,
+    Update(Box<std::result::Result<ActorUpdate<BotUpdate>, mpsc::RecvError>>),
+}
+
+pub async fn run(
+    ctx: ActorContext<BotUpdate>,
+    rx: mpsc::Receiver<ActorUpdate<BotUpdate>>,
+    bot: Client,
+    state: HandlerState,
+) {
+    Actor { ctx, bot, state }.event_loop(rx).await;
+}
+
+pub(crate) fn session_context(key: &ConversationKey) -> Option<SessionContext> {
+    match key {
+        ConversationKey::Telegram {
+            chat_id,
+            message_thread_id,
+        } => Some(SessionContext {
+            chat_id: *chat_id,
+            message_thread_id: *message_thread_id,
+        }),
+        ConversationKey::PromptInbox => None,
+    }
+}
+
+pub(crate) fn chat_key(key: &ConversationKey) -> Option<state::ChatKey> {
+    match key {
+        ConversationKey::Telegram {
+            chat_id,
+            message_thread_id,
+        } => Some(state::chat_key(
+            *chat_id,
+            message_thread_id.map(i64::from),
+        )),
+        ConversationKey::PromptInbox => None,
+    }
+}
+
+fn work_kind(update: &BotUpdate) -> WorkKind {
+    match update {
+        BotUpdate::Text(_) | BotUpdate::Voice(_) | BotUpdate::Photo(_) => WorkKind::Prompt,
+        BotUpdate::Command { command, .. } if *command == Command::Retry => WorkKind::Prompt,
+        _ => WorkKind::Command,
+    }
+}
+
+fn running_action(
+    update: &BotUpdate,
+    work: WorkKind,
+    queue_empty: bool,
+    search_waiting: bool,
+    session_ready: bool,
+) -> RunningAction {
+    if work == WorkKind::Command {
+        return RunningAction::Queue;
+    }
+    match update {
+        BotUpdate::Command { command, .. } => match command {
+            Command::Abort => RunningAction::Abort,
+            Command::New => RunningAction::BusyNew,
+            Command::Retry => RunningAction::BusyRetry,
+            _ => RunningAction::Queue,
+        },
+        BotUpdate::Text(_) | BotUpdate::Voice(_) | BotUpdate::Photo(_)
+            if queue_empty && !search_waiting && session_ready =>
+        {
+            RunningAction::Steer
+        }
+        _ => RunningAction::Queue,
+    }
+}
+
+impl Actor {
+    async fn event_loop(self, rx: mpsc::Receiver<ActorUpdate<BotUpdate>>) {
+        let mut latest_seq = 0;
+        let mut pending = VecDeque::new();
+        let mut running = None;
+        loop {
+            if running.is_none() {
+                if let Some(update) = pending.pop_front() {
+                    running = Some(self.work(update));
+                    continue;
+                }
+                self.ctx.sleeping(latest_seq).await;
+                match self.idle_event(&rx).await {
+                    ActorEvent::Stop => break,
+                    ActorEvent::Update(result) => match *result {
+                        Ok(update) => {
+                            latest_seq = update.seq;
+                            self.ctx.running(latest_seq).await;
+                            running = Some(self.work(update));
+                        }
+                        Err(_) => break,
+                    },
+                    ActorEvent::Finished => unreachable!("idle actor has no work"),
+                }
+                continue;
+            }
+
+            self.drive_pending(&mut pending, &mut running).await;
+            if running.is_none() {
+                continue;
+            }
+            match self.running_event(&rx, &mut running).await {
+                ActorEvent::Stop => break,
+                ActorEvent::Finished => {
+                    running = None;
+                }
+                ActorEvent::Update(result) => match *result {
+                    Ok(update) => {
+                        latest_seq = update.seq;
+                        self.ctx.running(latest_seq).await;
+                        self.handle_running(update, &mut pending, &mut running)
+                            .await;
+                    }
+                    Err(_) => break,
+                },
+            }
+        }
+        let dropped = dropped_reason(
+            self.ctx.key(),
+            self.ctx.generation(),
+            running.as_ref().map(|work| work.seq),
+            &pending,
+        );
+        drop(running);
+        self.report_dropped(dropped).await;
+        self.ctx.exited(latest_seq).await;
+    }
+
+    async fn idle_event(&self, rx: &mpsc::Receiver<ActorUpdate<BotUpdate>>) -> ActorEvent {
+        smol::future::or(
+            async {
+                self.ctx.stopped().await;
+                ActorEvent::Stop
+            },
+            async { ActorEvent::Update(Box::new(rx.recv().await)) },
+        )
+        .await
+    }
+
+    async fn running_event(
+        &self,
+        rx: &mpsc::Receiver<ActorUpdate<BotUpdate>>,
+        running: &mut Option<RunningWork>,
+    ) -> ActorEvent {
+        let work = running.as_mut().expect("running actor work");
+        smol::future::or(
+            async {
+                self.ctx.stopped().await;
+                ActorEvent::Stop
+            },
+            smol::future::or(
+                async {
+                    (&mut work.future).await;
+                    ActorEvent::Finished
+                },
+                async { ActorEvent::Update(Box::new(rx.recv().await)) },
+            ),
+        )
+        .await
+    }
+
+    fn work(&self, update: ActorUpdate<BotUpdate>) -> RunningWork {
+        let kind = work_kind(&update.payload);
+        let seq = update.seq;
+        let key = self.ctx.key().clone();
+        let generation = self.ctx.generation();
+        let bot = self.bot.clone();
+        let state = self.state.clone();
+        let context = self.ctx.clone();
+        let session_ctx = session_context(self.ctx.key());
+        let future = async move {
+            let result = dispatch_work(&bot, &state, update.payload).await;
+            if context.is_stopped() {
+                return;
+            }
+            let mut failed = false;
+            if let Err(error) = result {
+                warn!("actor update failed: key={key:?} generation={generation} error={error}");
+                if matches!(&error, TgpiError::PiProcess(_)) {
+                    context.failed(seq, error.to_string()).await;
+                    failed = true;
+                }
+            }
+            if !failed
+                && let Some(session_ctx) = session_ctx
+                && let Some(session) = state.sessions.get(&session_ctx).await
+                && let Err(error) = session.is_running().await
+            {
+                warn!("actor RPC state failed: key={key:?} generation={generation} error={error}");
+                context.failed(seq, error.to_string()).await;
+            }
+        };
+        RunningWork {
+            future: Box::pin(future),
+            kind,
+            seq,
+        }
+    }
+
+    async fn drive_pending(
+        &self,
+        pending: &mut VecDeque<ActorUpdate<BotUpdate>>,
+        running: &mut Option<RunningWork>,
+    ) {
+        if running.as_ref().is_none_or(|work| work.kind != WorkKind::Prompt)
+            || pending.is_empty()
+        {
+            return;
+        }
+        let session = self.running_session().await;
+        let search_waiting = self
+            .search_waiting(&pending.front().expect("pending update").payload)
+            .await;
+        let action = running_action(
+            &pending.front().expect("pending update").payload,
+            WorkKind::Prompt,
+            true,
+            search_waiting,
+            session.is_some(),
+        );
+        if action == RunningAction::Queue {
+            return;
+        }
+        let update = pending.pop_front().expect("pending update");
+        self.perform_action(action, update, session, pending, running)
+            .await;
+    }
+
+    async fn handle_running(
+        &self,
+        update: ActorUpdate<BotUpdate>,
+        pending: &mut VecDeque<ActorUpdate<BotUpdate>>,
+        running: &mut Option<RunningWork>,
+    ) {
+        let work = running
+            .as_ref()
+            .map(|running| running.kind)
+            .unwrap_or(WorkKind::Command);
+        let session = if work == WorkKind::Prompt {
+            self.running_session().await
+        } else {
+            None
+        };
+        let search_waiting = self.search_waiting(&update.payload).await;
+        let action = running_action(
+            &update.payload,
+            work,
+            pending.is_empty(),
+            search_waiting,
+            session.is_some(),
+        );
+        self.perform_action(action, update, session, pending, running)
+            .await;
+    }
+
+    async fn perform_action(
+        &self,
+        action: RunningAction,
+        update: ActorUpdate<BotUpdate>,
+        session: Option<Arc<dyn PiSession>>,
+        pending: &mut VecDeque<ActorUpdate<BotUpdate>>,
+        running: &mut Option<RunningWork>,
+    ) {
+        match action {
+            RunningAction::Queue => pending.push_back(update),
+            RunningAction::Steer => {
+                let Some(session) = session else {
+                    pending.push_front(update);
+                    return;
+                };
+                if let Err(error) = steering::steer(&self.bot, &self.state, &update.payload, session).await {
+                    warn!("actor steering failed: error={error}");
+                    if !self.ctx.is_stopped()
+                        && let Some(message) = update_message(&update.payload)
+                    {
+                        transport::send_error(
+                            &self.bot,
+                            tg::chat_id(message),
+                            tg::thread_id(message),
+                            &format!("❌ {error}"),
+                        )
+                        .await
+                        .ok();
+                    }
+                }
+            }
+            RunningAction::Abort => {
+                if let BotUpdate::Command { message, .. } = update.payload {
+                    self.abort(&message, running).await;
+                }
+            }
+            RunningAction::BusyNew | RunningAction::BusyRetry => {
+                if let BotUpdate::Command { message, command } = update.payload {
+                    self.busy(&message, command).await;
+                }
+            }
+        }
+    }
+
+    async fn report_dropped(&self, reason: Option<String>) {
+        let Some(reason) = reason else {
+            return;
+        };
+        warn!("{reason}");
+        if let ConversationKey::Telegram {
+            chat_id,
+            message_thread_id,
+        } = self.ctx.key()
+        {
+            transport::send_error(
+                &self.bot,
+                *chat_id,
+                message_thread_id.map(i64::from),
+                &format!("❌ {reason}"),
+            )
+            .await
+            .ok();
+        }
+    }
+
+    async fn session(&self) -> Option<Arc<dyn PiSession>> {
+        let ctx = session_context(self.ctx.key())?;
+        self.state.sessions.get(&ctx).await
+    }
+
+    async fn running_session(&self) -> Option<Arc<dyn PiSession>> {
+        let session = self.session().await?;
+        match session.is_running().await {
+            Ok(true) => Some(session),
+            Ok(false) | Err(_) => None,
+        }
+    }
+
+    async fn search_waiting(&self, update: &BotUpdate) -> bool {
+        if update_message(update).is_none() {
+            return false;
+        }
+        let Some(key) = chat_key(self.ctx.key()) else {
+            return false;
+        };
+        self.state.chat_state.has_search_reply(&key).await
+    }
+
+    async fn abort(&self, message: &Message, running: &mut Option<RunningWork>) {
+        running.take();
+        let key = chat_key(self.ctx.key());
+        if let Some(key) = &key {
+            self.state.chat_state.cancel_search_reply(key).await;
+        }
+        let result = match self.session().await {
+            Some(session) => session.abort().await,
+            None => Ok(()),
+        };
+        if result.is_ok()
+            && let Some(session) = self.session().await
+        {
+            handler::mark_aborted_turn(&session).await;
+        }
+        if let Some(key) = &key {
+            self.state.chat_state.end_processing(key).await;
+            self.state.chat_state.end_transcribing(key).await;
+            self.state.chat_state.end_switching(key).await;
+        }
+        if self.ctx.is_stopped() {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                transport::send_in(
+                    &self.bot,
+                    tg::chat_id(message),
+                    tg::thread_id(message),
+                    "🛑 Aborted.",
+                )
+                .await
+                .ok();
+            }
+            Err(error) => {
+                transport::send_error(
+                    &self.bot,
+                    tg::chat_id(message),
+                    tg::thread_id(message),
+                    &format!("❌ Abort failed: {error}"),
+                )
+                .await
+                .ok();
+            }
+        }
+    }
+
+    async fn busy(&self, message: &Message, command: Command) {
+        if let Some(key) = chat_key(self.ctx.key()) {
+            self.state.chat_state.cancel_search_reply(&key).await;
+        }
+        if self.ctx.is_stopped() {
+            return;
+        }
+        let name = match command {
+            Command::New => "/new",
+            Command::Retry => "/retry",
+            _ => return,
+        };
+        transport::send_in(
+            &self.bot,
+            tg::chat_id(message),
+            tg::thread_id(message),
+            format!("⏳ Agent is busy. {name} is available when the run finishes."),
+        )
+        .await
+        .ok();
+    }
+}
+
+fn dropped_reason(
+    key: &ConversationKey,
+    generation: u64,
+    running_seq: Option<u64>,
+    pending: &VecDeque<ActorUpdate<BotUpdate>>,
+) -> Option<String> {
+    if running_seq.is_none() && pending.is_empty() {
+        return None;
+    }
+    let pending_range = match (pending.front(), pending.back()) {
+        (Some(first), Some(last)) => format!("{}..{}", first.seq, last.seq),
+        _ => "none".to_string(),
+    };
+    Some(format!(
+        "Actor stopped with unfinished updates; key={key:?} generation={generation} running_seq={running_seq:?} pending_range={pending_range} pending_count={}",
+        pending.len()
+    ))
+}
+
+fn update_message(update: &BotUpdate) -> Option<&Message> {
+    match update {
+        BotUpdate::Command { message, .. }
+        | BotUpdate::Text(message)
+        | BotUpdate::Voice(message)
+        | BotUpdate::Photo(message)
+        | BotUpdate::Other(message)
+        | BotUpdate::TopicName(message) => Some(message),
+        BotUpdate::Callback(_) => None,
+    }
+}
+
+async fn dispatch_work(bot: &Client, state: &HandlerState, update: BotUpdate) -> Result<()> {
+    match update {
+        BotUpdate::Command { message, command } => {
+            if commands::model::consume_filter_reply(bot, &message, state).await {
+                return Ok(());
+            }
+            commands::dispatch(bot, &message, command, state).await
+        }
+        BotUpdate::Text(message) => {
+            if commands::model::consume_filter_reply(bot, &message, state).await {
+                return Ok(());
+            }
+            handler::text_handler(bot, &message, state).await
+        }
+        BotUpdate::Voice(message) => {
+            if commands::model::consume_filter_reply(bot, &message, state).await {
+                return Ok(());
+            }
+            handler::voice_handler(bot, &message, state).await
+        }
+        BotUpdate::Photo(message) => {
+            if commands::model::consume_filter_reply(bot, &message, state).await {
+                return Ok(());
+            }
+            handler::photo_handler(bot, &message, state).await
+        }
+        BotUpdate::Other(message) => {
+            if commands::model::consume_filter_reply(bot, &message, state).await {
+                return Ok(());
+            }
+            Ok(())
+        }
+        BotUpdate::Callback(query) => {
+            commands::model::handle_model_callback(bot, &query, state).await
+        }
+        BotUpdate::TopicName(message) => {
+            if let Some(name) = tg::topic_name(&message) {
+                let key = state::chat_key(tg::chat_id(&message), tg::thread_id(&message));
+                topic::remember(state, &key, name).await;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
