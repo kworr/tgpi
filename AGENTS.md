@@ -16,18 +16,18 @@
 
 ## Overview
 
-tgpi is a Rust binary that bridges Telegram messages to the Pi coding agent CLI. Users send messages to a Telegram bot, which spawns `pi --mode json` subprocesses and returns formatted responses. Supports per-chat sessions, service installation (launchd/systemd), and voice transcription backends.
+tgpi is a Rust binary that bridges Telegram messages to the Pi coding agent CLI. Users send messages to a Telegram bot, which maintains persistent `pi --mode rpc` sessions and returns formatted responses. Supports per-chat sessions, service installation (launchd/systemd), and voice transcription backends.
 
 ## Architecture Overview
 
-Three-layer design: CLI entry (`main.rs`, `cli.rs`) → Bot layer (`bot/`) → Session layer (`pi/`). Bot layer handles Telegram updates, serializes each conversation through its actor, streams the answer, the reasoning and each tool call, and keeps one pinned status message per chat. Session layer abstracts Pi agent interactions via `PiSession` trait (currently backed by CLI subprocess with JSON streaming protocol). Support modules provide TOML + env config loading, platform-aware path resolution, error handling, durable chat state in `state.toml`, the pi status line, and platform-specific service installation.
+Three-layer design: CLI entry (`main.rs`, `cli.rs`) → Bot layer (`bot/`) → Session layer (`pi/`). Bot layer handles Telegram updates, serializes each conversation through its actor, streams the answer, the reasoning and each tool call, and keeps one pinned status message per chat. Session layer abstracts Pi agent interactions via `PiSession` trait (backed by persistent RPC sessions; one-shot CLI remains for model catalog operations). Support modules provide TOML + env config loading, platform-aware path resolution, error handling, durable chat state in `state.toml`, the pi status line, and platform-specific service installation.
 
 ## Key Modules
 
 | Module | Path | Purpose |
 |--------|------|---------|
 | `bot/` | `src/bot/` | Update handler, commands, per-chat state, transport, progress stream, status message, forum topic titles |
-| `pi/` | `src/pi/` | Pi agent session management (trait + CLI impl + registry + tree + notes) |
+| `pi/` | `src/pi/` | Pi agent session management (trait + RPC impl + registry + tree + notes) |
 | `install/` | `src/install/` | Gateway service installation for launchd/systemd |
 | `voice/` | `src/voice/` | Voice message transcription (3 backends, only OpenAI wired) |
 | `cli.rs` | `src/cli.rs` | CLI argument parsing (clap) |

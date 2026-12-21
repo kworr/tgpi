@@ -19,7 +19,7 @@ use crate::pi::session::{
 mod mapper;
 use mapper::EventMapper;
 
-/// Persistent RPC-backed Pi session. Registry migration remains a separate change.
+/// Persistent RPC-backed Pi session used by the production registry.
 pub struct RpcSession {
     client: RpcClient,
     ctx: SessionContext,

@@ -142,7 +142,7 @@ directory, e.g. `~/.local/share/tgpi/state.toml`).
                    │  PiSession trait
 ┌──────────────────▼──────────────────────────┐
 │              Session Layer                    │
-│  CliSession (CLI subprocess + JSON stream)   │
+│  RpcSession (persistent RPC process)         │
 │  SessionRegistry (per-context isolation)     │
 └──────────────────┬──────────────────────────┘
                    │
