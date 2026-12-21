@@ -79,6 +79,7 @@ cp .env.example .env                     # Or use .env as fallback
 ## Conventions
 
 - **Config resolution**: `TGPI_CONFIG` env → `./tgpi.toml` → `~/.pi/tgpi/config.toml`; env vars override individual TOML fields
+- **Validation**: run tests after code changes. Do not block large refactors on Clippy lints; CI or a later clean session handles them. Never claim Clippy is clean without a fresh run.
 - **Error handling**: `thiserror` enum (`TgpiError`) with `to_friendly_error()`; `From<tgbot::api::ExecuteError>` for API errors; only `main()` uses `stacked_errors`
 - **Session management**: per-chat isolation via `SessionRegistry` (HashMap + `Arc<RwLock>`)
 - **Conversation actors**: serialize updates per full chat/thread key; active text uses RPC steering
