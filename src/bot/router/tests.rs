@@ -242,7 +242,8 @@ fn panic_is_reported_and_replaced_after_confirmed_stop() {
         let (report_tx, report_rx) = smol::channel::unbounded();
         let (stop_tx, stop_rx) = smol::channel::unbounded();
         let router: Router<String> = Router::spawn_with_recovery(
-            move |_ctx, _rx| async move {
+            move |_ctx, rx| async move {
+                rx.recv().await.expect("update before panic");
                 panic!("boom");
             },
             Duration::from_millis(5),
