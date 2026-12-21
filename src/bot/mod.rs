@@ -96,8 +96,7 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
         .build()
         .unwrap_or_else(|_| reqwest::Client::new());
 
-    let tg = tgbot::api::Client::new(config.telegram_bot_token.clone())
-        .map_err(|e| crate::error::TgpiError::Telegram(format!("bad bot token: {e}")))?;
+    let tg = transport::client(http_client.clone(), &config.telegram_bot_token);
     let config = Arc::new(config);
 
     // Startup: retry until Telegram is reachable (network/proxy may be temporarily down)

@@ -29,9 +29,9 @@ fn is_parse_error(err: &ExecuteError) -> bool {
     err.to_string().contains("can't parse entities")
 }
 
-/// Build a client for `token`.
-pub fn client(token: &str) -> Result<Client, tgbot::api::ClientError> {
-    Client::new(token)
+/// Build a Telegram client with the shared HTTP routing and timeout policy.
+pub fn client(http: reqwest::Client, token: &str) -> Client {
+    Client::with_http_client(http, token)
 }
 
 /// Send one message into the chat, landing in the forum topic when one is set.
@@ -424,6 +424,48 @@ mod tests {
         )
         .expect("test error response");
         ExecuteError::Response(response.into_result().expect_err("Telegram error"))
+    }
+
+    #[test]
+    fn telegram_client_uses_supplied_http_client() {
+        smol::block_on(async_compat::Compat::new(async {
+            use smol::io::{AsyncReadExt, AsyncWriteExt};
+
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("proxy listener");
+            let address = listener.local_addr().expect("proxy address");
+            let proxy = smol::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("proxy connection");
+                let mut buffer = [0; 1024];
+                let read = stream.read(&mut buffer).await.expect("proxy request");
+                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let body = r#"{"ok":true,"result":true}"#;
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(response.as_bytes()).await.expect("proxy response");
+                request
+            });
+            let http = reqwest::Client::builder()
+                .proxy(reqwest::Proxy::all(format!("http://{address}")).expect("proxy"))
+                .timeout(std::time::Duration::from_secs(1))
+                .build()
+                .expect("HTTP client");
+            let bot = client(http, "token")
+                .with_host("http://telegram.invalid")
+                .with_max_retries(0);
+
+            let cleared = bot
+                .execute(tgbot::types::DeleteWebhook::default())
+                .await
+                .expect("DeleteWebhook");
+            let request = proxy.await;
+            assert!(cleared);
+            assert!(request.contains("telegram.invalid"), "{request}");
+        }));
     }
 
     #[test]
