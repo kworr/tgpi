@@ -15,7 +15,7 @@ use super::{commands, handler, state, tg, topic, transport};
 use crate::error::{Result, TgpiError};
 use crate::pi::session::{PiSession, SessionContext};
 
-mod recovery;
+pub(crate) mod recovery;
 mod steering;
 
 #[derive(Debug)]
