@@ -92,6 +92,13 @@ impl BotChatState {
         token
     }
 
+    /// Check for a live search reply without consuming it.
+    pub async fn has_search_reply(&self, key: &ChatKey) -> bool {
+        let mut inner = self.inner.lock().await;
+        Self::purge_search_replies(&mut inner, Instant::now());
+        inner.search_waiting.contains_key(key)
+    }
+
     /// Consume the pending search reply, if it has not expired.
     pub async fn take_search_reply(&self, key: &ChatKey) -> bool {
         let mut inner = self.inner.lock().await;
@@ -162,6 +169,15 @@ impl BotChatState {
         inner.statuses.remove(key);
     }
 
+    /// Remember the latest prompt without changing the busy status.
+    pub async fn record_prompt(&self, key: &ChatKey, prompt: &str) {
+        self.inner
+            .lock()
+            .await
+            .last_prompts
+            .insert(key.clone(), prompt.to_string());
+    }
+
     pub async fn last_prompt(&self, key: &ChatKey) -> Option<String> {
         let inner = self.inner.lock().await;
         inner.last_prompts.get(key).cloned()
@@ -186,11 +202,26 @@ mod tests {
             let second = chat_key(1, Some(3));
 
             state.begin_search_reply(&first).await;
+            assert!(state.has_search_reply(&first).await);
             let restarted = BotChatState::new();
             assert!(!restarted.take_search_reply(&first).await);
             assert!(!state.take_search_reply(&second).await);
             assert!(state.take_search_reply(&first).await);
+            assert!(!state.has_search_reply(&first).await);
             assert!(!state.take_search_reply(&first).await);
+        });
+    }
+
+    #[test]
+    fn recorded_prompt_does_not_mark_chat_busy() {
+        smol::block_on(async {
+            let state = BotChatState::new();
+            let key = chat_key(1, None);
+
+            state.record_prompt(&key, "steered").await;
+
+            assert_eq!(state.last_prompt(&key).await.as_deref(), Some("steered"));
+            assert!(!state.is_busy(&key).await);
         });
     }
 
