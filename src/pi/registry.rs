@@ -1,5 +1,7 @@
-use smol::lock::RwLock;
+use smol::lock::{Mutex, RwLock};
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::config::TgpiConfig;
@@ -7,6 +9,15 @@ use crate::error::Result;
 use crate::pi::cli_session::CliSession;
 use crate::pi::session::{PiSession, SessionContext, SessionInfo};
 use crate::store::ChatStore;
+
+type SessionFuture = Pin<Box<dyn Future<Output = Result<Arc<dyn PiSession>>> + Send>>;
+type SessionFactory = dyn Fn(
+        Arc<TgpiConfig>,
+        SessionContext,
+        Option<std::path::PathBuf>,
+    ) -> SessionFuture
+    + Send
+    + Sync;
 
 /// Manages per-chat Pi sessions.
 ///
@@ -18,6 +29,7 @@ pub struct SessionRegistry {
     config: Arc<TgpiConfig>,
     /// Durable chat state: a restarted bot resumes the session each chat had.
     store: Arc<ChatStore>,
+    factory: Arc<SessionFactory>,
 }
 
 impl std::fmt::Debug for SessionRegistry {
@@ -28,6 +40,7 @@ impl std::fmt::Debug for SessionRegistry {
 
 struct SessionRegistryInner {
     sessions: HashMap<SessionContext, Arc<dyn PiSession>>,
+    initializing: HashMap<SessionContext, Arc<Mutex<()>>>,
     bootstrap_session_path: Option<std::path::PathBuf>,
 }
 
@@ -42,65 +55,97 @@ fn select_session_path(
 
 impl SessionRegistry {
     pub fn new(config: Arc<TgpiConfig>, store: Arc<ChatStore>) -> Self {
+        let factory: Arc<SessionFactory> = Arc::new(|config, ctx, bootstrap| {
+            Box::pin(async move {
+                let session = CliSession::create(config, ctx, bootstrap).await?;
+                Ok(Arc::new(session) as Arc<dyn PiSession>)
+            })
+        });
+        Self::with_factory(config, store, factory)
+    }
+
+    fn with_factory(
+        config: Arc<TgpiConfig>,
+        store: Arc<ChatStore>,
+        factory: Arc<SessionFactory>,
+    ) -> Self {
         let bootstrap = config.pi_session_path.clone();
         Self {
             inner: Arc::new(RwLock::new(SessionRegistryInner {
                 sessions: HashMap::new(),
+                initializing: HashMap::new(),
                 bootstrap_session_path: bootstrap,
             })),
             config,
             store,
+            factory,
         }
     }
 
     /// Get an existing session or create a new one for the given context.
     pub async fn get_or_create(&self, ctx: &SessionContext) -> Result<Arc<dyn PiSession>> {
-        // Check if session already exists
-        {
-            let inner = self.inner.read().await;
-            if let Some(session) = inner.sessions.get(ctx) {
-                return Ok(session.clone());
-            }
+        if let Some(session) = self.get(ctx).await {
+            return Ok(session);
         }
 
-        // Create a new session
-        let mut inner = self.inner.write().await;
-
-        // Double-check after acquiring write lock
-        if let Some(session) = inner.sessions.get(ctx) {
-            return Ok(session.clone());
+        // Only this chat waits during store I/O and process creation.
+        let initializing = self.initialization_lock(ctx).await;
+        let _initializing = initializing.lock().await;
+        if let Some(session) = self.get(ctx).await {
+            return Ok(session);
         }
 
-        // Consume bootstrap path on first call, else resume what this chat had.
         let stored = self
             .store
             .get(&ctx.to_string())
             .await
             .and_then(|chat| chat.session_path);
-        let bootstrap = select_session_path(inner.bootstrap_session_path.take(), stored);
-
-        let session = CliSession::create(self.config.clone(), ctx.clone(), bootstrap).await?;
-
-        let session: Arc<dyn PiSession> = Arc::new(session);
-        inner.sessions.insert(ctx.clone(), session.clone());
-
+        // The first eligible chat consumes the bootstrap path. The global lock
+        // is held only for this synchronous selection, never for creation I/O.
+        let bootstrap = {
+            let mut inner = self.inner.write().await;
+            select_session_path(inner.bootstrap_session_path.take(), stored)
+        };
+        let session = (self.factory)(self.config.clone(), ctx.clone(), bootstrap).await?;
+        self.inner
+            .write()
+            .await
+            .sessions
+            .insert(ctx.clone(), session.clone());
         Ok(session)
     }
 
-    /// Create and install a fresh session without using the bootstrap path or
-    /// restoring the chat's previous stored session.
-    ///
-    /// The write lock covers replacement and the durable binding update, so a
-    /// concurrent lookup cannot reinsert the old session during `/new`.
-    pub async fn create_new(&self, ctx: &SessionContext) -> Result<Arc<dyn PiSession>> {
-        let mut inner = self.inner.write().await;
-        let session = CliSession::create(self.config.clone(), ctx.clone(), None).await?;
-        let session: Arc<dyn PiSession> = Arc::new(session);
+    /// Get an existing session without creating one.
+    pub async fn get(&self, ctx: &SessionContext) -> Option<Arc<dyn PiSession>> {
+        self.inner.read().await.sessions.get(ctx).cloned()
+    }
 
-        if let Some(old) = inner.sessions.remove(ctx) {
+    async fn initialization_lock(&self, ctx: &SessionContext) -> Arc<Mutex<()>> {
+        self.inner
+            .write()
+            .await
+            .initializing
+            .entry(ctx.clone())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    /// Create and install a fresh session without using the bootstrap path or
+    /// restoring the chat's previous stored session. The per-chat initialization
+    /// lock prevents a concurrent lookup from reinserting the old session.
+    pub async fn create_new(&self, ctx: &SessionContext) -> Result<Arc<dyn PiSession>> {
+        let initializing = self.initialization_lock(ctx).await;
+        let _initializing = initializing.lock().await;
+        let session = (self.factory)(self.config.clone(), ctx.clone(), None).await?;
+        let old = self
+            .inner
+            .write()
+            .await
+            .sessions
+            .insert(ctx.clone(), session.clone());
+        if let Some(old) = old {
             old.dispose().await.ok();
         }
-        inner.sessions.insert(ctx.clone(), session.clone());
 
         let session_path = session.info().session_path.clone();
         self.store
@@ -113,8 +158,10 @@ impl SessionRegistry {
 
     /// Remove a session for the given context.
     pub async fn remove(&self, ctx: &SessionContext) {
-        let mut inner = self.inner.write().await;
-        if let Some(session) = inner.sessions.remove(ctx) {
+        let initializing = self.initialization_lock(ctx).await;
+        let _initializing = initializing.lock().await;
+        let session = self.inner.write().await.sessions.remove(ctx);
+        if let Some(session) = session {
             session.dispose().await.ok();
         }
     }
@@ -157,5 +204,90 @@ mod tests {
             select_session_path(Some(bootstrap.clone()), Some(stored)),
             Some(bootstrap)
         );
+    }
+
+    fn test_config(dir: &std::path::Path) -> Arc<TgpiConfig> {
+        Arc::new(TgpiConfig {
+            telegram_bot_token: String::new(),
+            telegram_allowed_user_ids: Vec::new(),
+            workspace: dir.to_path_buf(),
+            proxy: None,
+            log_level: String::new(),
+            tool_verbosity: Default::default(),
+            prompt_inbox_dir: None,
+            prompt_inbox_interval_ms: 0,
+            openai_api_key: None,
+            sherpa_onnx_model_dir: None,
+            sherpa_onnx_num_threads: 1,
+            pi_session_path: None,
+            pi_model: None,
+            pi_timeout_secs: 1,
+            status_enabled: false,
+            status_update_every: 0,
+            status_pin: false,
+            config_source: crate::config::ConfigSource::Missing,
+        })
+    }
+
+    #[test]
+    fn session_creation_does_not_block_another_chat() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let session_path = dir.path().join("session.jsonl");
+        std::fs::write(&session_path, "").expect("write session");
+        let store = Arc::new(ChatStore::load(dir.path().join("state.toml")));
+        let (entered_tx, entered_rx) = smol::channel::bounded(1);
+        let (release_tx, release_rx) = smol::channel::bounded(1);
+        let factory: Arc<SessionFactory> = Arc::new(move |config, ctx, _bootstrap| {
+            let entered_tx = entered_tx.clone();
+            let release_rx = release_rx.clone();
+            let session_path = session_path.clone();
+            Box::pin(async move {
+                if ctx.chat_id == 1 {
+                    entered_tx.try_send(()).ok();
+                    release_rx.recv().await.ok();
+                }
+                let session = CliSession::create(config, ctx, Some(session_path)).await?;
+                Ok(Arc::new(session) as Arc<dyn PiSession>)
+            })
+        });
+        let registry = SessionRegistry::with_factory(test_config(dir.path()), store, factory);
+
+        smol::block_on(async {
+            let first_registry = registry.clone();
+            let first = smol::spawn(async move {
+                first_registry
+                    .get_or_create(&SessionContext {
+                        chat_id: 1,
+                        message_thread_id: None,
+                    })
+                    .await
+            });
+            entered_rx.recv().await.expect("first creation started");
+
+            let second = smol::future::or(
+                async {
+                    Some(
+                        registry
+                            .get_or_create(&SessionContext {
+                                chat_id: 2,
+                                message_thread_id: None,
+                            })
+                            .await,
+                    )
+                },
+                async {
+                    smol::Timer::after(std::time::Duration::from_millis(100)).await;
+                    None
+                },
+            )
+            .await;
+            release_tx.try_send(()).ok();
+            first.await.expect("first session");
+
+            assert!(
+                matches!(second, Some(Ok(_))),
+                "unrelated chat waited for the first session creation"
+            );
+        });
     }
 }
