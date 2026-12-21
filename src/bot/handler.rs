@@ -13,6 +13,7 @@ use crate::bot::state::{self, BotChatState, ChatKey};
 use crate::bot::status;
 use crate::bot::temp_file::TempFile;
 use crate::bot::tg;
+use crate::bot::tool_state::{self, ActiveTools};
 use crate::bot::transport;
 use crate::config::TgpiConfig;
 use crate::error::to_friendly_error;
@@ -478,10 +479,14 @@ pub async fn photo_handler(
     Ok(())
 }
 
-/// Record a failed streaming edit instead of discarding it silently.
-fn log_edit(result: Result<(), tgbot::api::ExecuteError>) {
-    if let Err(e) = result {
-        warn!("streaming edit failed: error={}", e);
+/// Record a streaming edit result and report whether publication succeeded.
+fn log_edit(result: Result<(), tgbot::api::ExecuteError>) -> bool {
+    match result {
+        Ok(()) => true,
+        Err(e) => {
+            warn!("streaming edit failed: error={}", e);
+            false
+        }
     }
 }
 
@@ -501,28 +506,7 @@ async fn clear_reaction(bot: &Client, chat_id: i64, message_id: transport::Messa
     }
 }
 
-/// A tool call that the stream shows as its own notification.
-struct ActiveTool {
-    call: ToolCall,
-    tail: Vec<String>,
-    /// The first command chunk, kept to rebuild the message when the call ends.
-    first_chunk: Option<String>,
-    /// The first message of the notification, `None` while nothing is posted.
-    message_id: Option<transport::MessageId>,
-}
-
-impl ActiveTool {
-    fn new(call: ToolCall) -> Self {
-        Self {
-            call,
-            tail: Vec::new(),
-            first_chunk: None,
-            message_id: None,
-        }
-    }
-}
-
-/// Post a tool call as its own notification; return its first message.
+/// Post a tool call and return every published message ID plus the first chunk.
 ///
 /// A command too long for one message goes out as several messages, so the
 /// whole command line stays visible. The first message carries the header and
@@ -534,12 +518,12 @@ async fn send_tool(
     call: &ToolCall,
     tail: &[String],
     verbosity: crate::config::ToolVerbosity,
-) -> Option<(transport::MessageId, Option<String>)> {
+) -> Option<(Vec<transport::MessageId>, Option<String>)> {
     let chunks = progress::command_chunks(call.summary.as_deref());
     if chunks.is_empty() {
         let text = progress::tool_message(call, None, tail, verbosity);
         return match transport::send_in_html(bot, chat_id, thread_id, text).await {
-            Ok(message) => Some((message.id, None)),
+            Ok(message) => Some((vec![message.id], None)),
             Err(e) => {
                 warn!("failed to post a tool call: error={}", e);
                 None
@@ -547,7 +531,8 @@ async fn send_tool(
         };
     }
 
-    let mut first = None;
+    let mut message_ids = Vec::new();
+    let mut first_chunk = None;
     for (index, chunk) in chunks.iter().enumerate() {
         let text = if index == 0 {
             progress::tool_message(call, Some(chunk), tail, verbosity)
@@ -556,8 +541,9 @@ async fn send_tool(
         };
         match transport::send_in_html(bot, chat_id, thread_id, text).await {
             Ok(message) => {
+                message_ids.push(message.id);
                 if index == 0 {
-                    first = Some((message.id, Some(chunk.clone())));
+                    first_chunk = Some(chunk.clone());
                 }
             }
             Err(e) => {
@@ -566,7 +552,7 @@ async fn send_tool(
             }
         }
     }
-    first
+    (!message_ids.is_empty()).then_some((message_ids, first_chunk))
 }
 
 /// Post one prepared answer as new messages.
@@ -692,7 +678,7 @@ async fn process_prompt(
         // Each Pi turn owns one answer buffer, posted complete at turn_end.
         let mut pending = TurnBuffer::default();
         let mut thinking = String::new();
-        let mut current: Option<ActiveTool> = None;
+        let mut tools = ActiveTools::new();
 
         while let Ok(event) = rx.recv().await {
             if status_activity_event(&event)
@@ -740,34 +726,22 @@ async fn process_prompt(
                 }
                 PiEvent::ToolStart { tool_name, tool_call_id, summary } => {
                     flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
-                    // One call sends two events: the streaming announcement, which
-                    // names the tool, and the execution start, which adds its
-                    // arguments. Only the first one counts as a new tool step.
-                    let repeated = current
-                        .as_ref()
-                        .is_some_and(|tool| tool.call.id == tool_call_id);
-                    let summary = summary.or_else(|| {
-                        current
-                            .as_ref()
-                            .filter(|tool| tool.call.id == tool_call_id)
-                            .and_then(|tool| tool.call.summary.clone())
-                    });
-                    if !repeated {
-                        current =
-                            Some(ActiveTool::new(ToolCall::new(tool_call_id, tool_name, summary)));
-                    } else if let Some(tool) = current.as_mut() {
-                        // The execution start carries the full arguments.
-                        tool.call.summary = summary;
-                    }
+                    // The execution start enriches the same call with full arguments.
+                    let repeated = tool_state::start(
+                        &mut tools,
+                        tool_call_id.clone(),
+                        tool_name,
+                        summary,
+                    );
 
                     // Post the call once, on the event that carries its arguments.
-                    let should_post = current.as_ref().is_some_and(|tool| {
-                        tool.message_id.is_none()
+                    let should_post = tools.get(&tool_call_id).is_some_and(|tool| {
+                        tool.message_ids.is_empty()
                             && (repeated || tool.call.summary.is_some())
                             && progress::is_visible(verbosity, &tool.call)
                     });
                     if should_post
-                        && let Some(tool) = current.as_mut()
+                        && let Some(tool) = tools.get_mut(&tool_call_id)
                     {
                         let posted = send_tool(
                             &bot_clone,
@@ -778,8 +752,8 @@ async fn process_prompt(
                             verbosity,
                         )
                         .await;
-                        if let Some((message_id, first_chunk)) = posted {
-                            tool.message_id = Some(message_id);
+                        if let Some((message_ids, first_chunk)) = posted {
+                            tool.message_ids = message_ids;
                             tool.first_chunk = first_chunk;
                         }
                     }
@@ -790,43 +764,52 @@ async fn process_prompt(
                     if is_error.is_none() {
                         continue;
                     }
-                    let Some(tool) = current.as_mut().filter(|tool| tool.call.id == tool_call_id)
-                    else {
-                        continue;
-                    };
-                    tool.call.is_error = is_error;
-                    tool.call.duration_ms = duration_ms;
-                    if let Some(message_id) = tool.message_id {
-                        let text = progress::tool_message(
-                            &tool.call,
-                            tool.first_chunk.as_deref(),
-                            &tool.tail,
-                            verbosity,
-                        );
-                        log_edit(
-                            transport::edit_text(&bot_clone, chat_id, message_id, &text).await,
-                        );
-                    } else if progress::is_visible(verbosity, &tool.call) {
-                        // `errors-only` posts a failed call only now, with its output.
-                        let posted = send_tool(
-                            &bot_clone,
-                            chat_id,
-                            thread_id,
-                            &tool.call,
-                            &tool.tail,
-                            verbosity,
-                        )
-                        .await;
-                        if let Some((message_id, first_chunk)) = posted {
-                            tool.message_id = Some(message_id);
-                            tool.first_chunk = first_chunk;
+                    let published = {
+                        let Some(tool) = tools.get_mut(&tool_call_id) else {
+                            continue;
+                        };
+                        tool.call.is_error = is_error;
+                        tool.call.duration_ms = duration_ms;
+                        if let Some(message_id) = tool.message_ids.first().copied() {
+                            let text = progress::tool_message(
+                                &tool.call,
+                                tool.first_chunk.as_deref(),
+                                &tool.tail,
+                                verbosity,
+                            );
+                            log_edit(
+                                transport::edit_text(&bot_clone, chat_id, message_id, &text).await,
+                            )
+                        } else if progress::is_visible(verbosity, &tool.call) {
+                            // `errors-only` posts a failed call only now, with its output.
+                            let posted = send_tool(
+                                &bot_clone,
+                                chat_id,
+                                thread_id,
+                                &tool.call,
+                                &tool.tail,
+                                verbosity,
+                            )
+                            .await;
+                            if let Some((message_ids, first_chunk)) = posted {
+                                tool.message_ids = message_ids;
+                                tool.first_chunk = first_chunk;
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            true
                         }
-                    }
+                    };
+                    tool_state::finish(&mut tools, &tool_call_id, published);
                 }
-                PiEvent::ToolOutput { output, .. } => {
-                    if let Some(tool) = current.as_mut() {
-                        progress::push_tail(&mut tool.tail, &output);
-                    }
+                PiEvent::ToolOutput {
+                    tool_call_id,
+                    output,
+                    ..
+                } => {
+                    tool_state::output(&mut tools, &tool_call_id, &output);
                 }
                 PiEvent::Usage { .. } => {
                     // Could store this for /context command

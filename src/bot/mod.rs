@@ -12,6 +12,7 @@ pub mod tg;
 pub mod topic;
 pub mod transport;
 mod temp_file;
+mod tool_state;
 mod update_handler;
 
 use std::sync::Arc;
