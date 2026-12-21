@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -8,6 +9,8 @@ use std::time::{Duration, Instant};
 use log::{info, warn};
 use smol::channel as mpsc;
 use smol::prelude::*;
+
+mod recovery;
 
 pub const DEFAULT_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 const TASK_GRACE: Duration = Duration::from_secs(1);
@@ -192,7 +195,37 @@ impl<P: Send + 'static> Router<P> {
         F: Fn(ActorContext<P>, mpsc::Receiver<ActorUpdate<P>>) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = ()> + Send + 'static,
     {
-        let mut inner = RouterInner::new(factory, maintenance);
+        Self::from_inner(RouterInner::new(factory, maintenance))
+    }
+
+    pub fn spawn_with_recovery<F, Fut, S, SFut, R, RFut>(
+        factory: F,
+        maintenance: Duration,
+        watchdog: Duration,
+        stop: S,
+        report: R,
+    ) -> Self
+    where
+        F: Fn(ActorContext<P>, mpsc::Receiver<ActorUpdate<P>>) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = ()> + Send + 'static,
+        S: Fn(ActorContext<P>) -> SFut + Send + Sync + 'static,
+        SFut: Future<Output = ()> + Send + 'static,
+        R: Fn(ConversationKey, u64, String, Option<(u64, u64)>) -> RFut + Send + Sync + 'static,
+        RFut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        Self::from_inner(RouterInner::new_with_recovery(
+            factory,
+            maintenance,
+            watchdog,
+            stop,
+            report,
+        ))
+    }
+
+    fn from_inner<Fut>(mut inner: RouterInner<P, Fut>) -> Self
+    where
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         let handle = RouterHandle {
             control: inner.control.clone(),
         };
@@ -291,6 +324,8 @@ impl<P: Send + 'static> ActorContext<P> {
 
 struct ConversationHandle<P> {
     generation: u64,
+    context: ActorContext<P>,
+    failure: Option<String>,
     sender: mpsc::Sender<ActorUpdate<P>>,
     latest_sent: u64,
     latest_reported: u64,
@@ -308,9 +343,18 @@ struct RetiringTask {
 type ActorFactory<P, Fut> = Arc<
     dyn Fn(ActorContext<P>, mpsc::Receiver<ActorUpdate<P>>) -> Fut + Send + Sync + 'static,
 >;
+type StopFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
+type StopFactory<P> = Arc<dyn Fn(ActorContext<P>) -> StopFuture + Send + Sync>;
+type ReportFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'static>>;
+type ErrorReporter = Arc<
+    dyn Fn(ConversationKey, u64, String, Option<(u64, u64)>) -> ReportFuture + Send + Sync,
+>;
 
 struct RouterInner<P, Fut> {
     factory: ActorFactory<P, Fut>,
+    stop_factory: StopFactory<P>,
+    reporter: ErrorReporter,
+    watchdog: Duration,
     control: mpsc::Sender<RouterControl<P>>,
     control_rx: Option<mpsc::Receiver<RouterControl<P>>>,
     actors: HashMap<ConversationKey, ConversationHandle<P>>,
@@ -324,9 +368,62 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
     where
         F: Fn(ActorContext<P>, mpsc::Receiver<ActorUpdate<P>>) -> Fut + Send + Sync + 'static,
     {
+        let stop_factory: StopFactory<P> = Arc::new(|_| Box::pin(async {}));
+        let reporter: ErrorReporter = Arc::new(|_, _, _, _| {
+            Box::pin(async { Err("no recovery reporter configured".to_string()) })
+        });
+        Self::with_parts(
+            factory,
+            maintenance,
+            Duration::MAX,
+            stop_factory,
+            reporter,
+        )
+    }
+
+    fn new_with_recovery<F, S, SFut, R, RFut>(
+        factory: F,
+        maintenance: Duration,
+        watchdog: Duration,
+        stop: S,
+        report: R,
+    ) -> Self
+    where
+        F: Fn(ActorContext<P>, mpsc::Receiver<ActorUpdate<P>>) -> Fut + Send + Sync + 'static,
+        S: Fn(ActorContext<P>) -> SFut + Send + Sync + 'static,
+        SFut: Future<Output = ()> + Send + 'static,
+        R: Fn(ConversationKey, u64, String, Option<(u64, u64)>) -> RFut + Send + Sync + 'static,
+        RFut: Future<Output = Result<(), String>> + Send + 'static,
+    {
+        let stop_factory: StopFactory<P> = Arc::new(move |context| Box::pin(stop(context)));
+        let reporter: ErrorReporter = Arc::new(move |key, generation, reason, range| {
+            Box::pin(report(key, generation, reason, range))
+        });
+        Self::with_parts(
+            factory,
+            maintenance,
+            watchdog,
+            stop_factory,
+            reporter,
+        )
+    }
+
+    fn with_parts<F>(
+        factory: F,
+        maintenance: Duration,
+        watchdog: Duration,
+        stop_factory: StopFactory<P>,
+        reporter: ErrorReporter,
+    ) -> Self
+    where
+        F: Fn(ActorContext<P>, mpsc::Receiver<ActorUpdate<P>>) -> Fut + Send + Sync + 'static,
+    {
         let (control, control_rx) = mpsc::unbounded();
         Self {
             factory: Arc::new(factory),
+            stop_factory,
+            reporter,
+            watchdog,
             control,
             control_rx: Some(control_rx),
             actors: HashMap::new(),
@@ -425,11 +522,12 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
         let update = ActorUpdate { seq, payload };
         if let Err(error) = handle.sender.try_send(update) {
             handle.state = ActorLifecycle::SuspectedDead;
+            let reason = format!(
+                "Actor channel closed: key={key:?} generation={generation} seq={seq}"
+            );
+            handle.failure = Some(reason.clone());
             let update = error.into_inner();
-            return Err((
-                update.payload,
-                format!("Actor channel closed: key={key:?} generation={generation} seq={seq}"),
-            ));
+            return Err((update.payload, reason));
         }
         Ok(())
     }
@@ -448,6 +546,7 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
             exited: Arc::new(AtomicBool::new(false)),
         };
         let run = (self.factory)(context.clone(), receiver);
+        let handle_context = context.clone();
         let task = smol::spawn(async move {
             let result = AssertUnwindSafe(run).catch_unwind().await;
             match result {
@@ -470,6 +569,8 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
             key,
             ConversationHandle {
                 generation,
+                context: handle_context,
+                failure: None,
                 sender,
                 latest_sent: 0,
                 latest_reported: 0,
@@ -496,6 +597,7 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
         }
 
         let mut exited = false;
+        let mut failure_reason = None;
         {
             let handle = self.actors.get_mut(&key).expect("actor checked above");
             handle.last_status = Instant::now();
@@ -517,6 +619,8 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
                 ActorStatus::Failed { error, .. } => {
                     warn!("actor failed: key={key:?} generation={generation} seq={seq} error={error}");
                     handle.state = ActorLifecycle::SuspectedDead;
+                    handle.failure = Some(error.clone());
+                    failure_reason = Some(error);
                 }
                 ActorStatus::Exited { .. } => exited = true,
                 ActorStatus::Running { .. }
@@ -541,6 +645,9 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
             }
             self.reap_retired(&key, generation).await;
         }
+        if let Some(reason) = failure_reason {
+            self.recover(&key, reason).await;
+        }
     }
 
     async fn maintenance(&mut self, control_idle: bool) {
@@ -553,11 +660,18 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
             );
         }
         for handle in self.actors.values_mut() {
-            if control_idle
-                && handle.task.is_finished()
+            if handle.last_status.elapsed() > self.watchdog
                 && handle.state != ActorLifecycle::SuspectedDead
             {
                 handle.state = ActorLifecycle::SuspectedDead;
+                handle.failure = Some(format!(
+                    "watchdog timeout after {}s",
+                    self.watchdog.as_secs()
+                ));
+            }
+            if control_idle && handle.task.is_finished() && handle.failure.is_none() {
+                handle.state = ActorLifecycle::SuspectedDead;
+                handle.failure = Some("actor task completed unexpectedly".to_string());
             }
             // No await between the freshness checks and close.
             if handle.state == ActorLifecycle::Sleeping
@@ -577,6 +691,23 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
         for index in finished.into_iter().rev() {
             let retiring = self.retiring.remove(index);
             reap_task(retiring.task).await;
+        }
+        let suspects: Vec<(ConversationKey, String)> = self
+            .actors
+            .iter()
+            .filter(|(_, handle)| handle.state == ActorLifecycle::SuspectedDead)
+            .map(|(key, handle)| {
+                (
+                    key.clone(),
+                    handle
+                        .failure
+                        .clone()
+                        .unwrap_or_else(|| "actor suspected dead".to_string()),
+                )
+            })
+            .collect();
+        for (key, reason) in suspects {
+            self.recover(&key, reason).await;
         }
     }
 
@@ -639,148 +770,4 @@ async fn reap_task(mut task: smol::Task<()>) {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::time::Duration;
-
-    use super::*;
-
-    fn key() -> ConversationKey {
-        ConversationKey::Telegram {
-            chat_id: 10,
-            message_thread_id: Some(20),
-        }
-    }
-
-    #[test]
-    fn conversation_key_includes_chat_and_thread() {
-        let first = key();
-        let other_chat = ConversationKey::Telegram {
-            chat_id: 11,
-            message_thread_id: Some(20),
-        };
-        let other_thread = ConversationKey::Telegram {
-            chat_id: 10,
-            message_thread_id: Some(21),
-        };
-        assert_ne!(first, other_chat);
-        assert_ne!(first, other_thread);
-        assert_ne!(first, ConversationKey::PromptInbox);
-    }
-
-    #[test]
-    fn only_fresh_sleeping_retires_and_late_exit_preserves_replacement() {
-        smol::block_on(async {
-            let mut inner = RouterInner::new(
-                move |_ctx, rx| async move {
-                    while rx.recv().await.is_ok() {}
-                },
-                Duration::from_secs(60),
-            );
-            let key = key();
-            inner.route_update(key.clone(), "one").expect("first update");
-            let first_generation = inner.actors[&key].generation;
-            inner.maintenance(true).await;
-            assert_eq!(inner.actors[&key].state, ActorLifecycle::Running);
-
-            inner
-                .handle_status(ActorStatus::Sleeping {
-                    key: key.clone(),
-                    generation: first_generation,
-                    seq: 0,
-                })
-                .await;
-            inner.maintenance(true).await;
-            assert_eq!(inner.actors[&key].state, ActorLifecycle::Running);
-
-            inner
-                .handle_status(ActorStatus::Sleeping {
-                    key: key.clone(),
-                    generation: first_generation,
-                    seq: 1,
-                })
-                .await;
-            smol::Timer::after(Duration::from_millis(10)).await;
-            inner.maintenance(true).await;
-            assert_eq!(inner.actors[&key].state, ActorLifecycle::Draining);
-
-            inner.route_update(key.clone(), "two").expect("replacement");
-            let second_generation = inner.actors[&key].generation;
-            assert_ne!(first_generation, second_generation);
-            inner
-                .handle_status(ActorStatus::Exited {
-                    key: key.clone(),
-                    generation: first_generation,
-                    seq: 1,
-                })
-                .await;
-            assert_eq!(inner.actors[&key].generation, second_generation);
-            inner.actors.clear();
-            inner.retiring.clear();
-        });
-    }
-
-    #[test]
-    fn maintenance_retires_after_traffic_stops() {
-        smol::block_on(async {
-            let (exited_tx, exited_rx) = smol::channel::unbounded();
-            let router: Router<String> = Router::spawn(
-                move |ctx, rx| {
-                    let exited_tx = exited_tx.clone();
-                    async move {
-                        ctx.running(1).await;
-                        ctx.sleeping(1).await;
-                        while rx.recv().await.is_ok() {}
-                        ctx.exited(1).await;
-                        exited_tx.try_send(()).ok();
-                    }
-                },
-                Duration::from_millis(10),
-            );
-            router
-                .handle()
-                .update(key(), "start".to_string())
-                .await
-                .expect("initial update");
-            let exited = smol::future::or(
-                async { Some(exited_rx.recv().await) },
-                async {
-                    smol::Timer::after(Duration::from_millis(500)).await;
-                    None
-                },
-            )
-            .await;
-            assert!(exited.is_some(), "maintenance did not retire idle actor");
-            router.shutdown().await;
-        });
-    }
-
-    #[test]
-    fn routing_error_returns_payload_to_caller() {
-        smol::block_on(async {
-            let (dropped_tx, dropped_rx) = smol::channel::unbounded();
-            let router = Router::spawn(
-                move |_ctx, rx| {
-                    let dropped_tx = dropped_tx.clone();
-                    async move {
-                        drop(rx);
-                        dropped_tx.try_send(()).ok();
-                    }
-                },
-                Duration::from_secs(60),
-            );
-            router
-                .handle()
-                .update(key(), "first")
-                .await
-                .ok();
-            dropped_rx.recv().await.expect("receiver dropped");
-            let error = router
-                .handle()
-                .update(key(), "payload")
-                .await
-                .expect_err("closed actor channel");
-            assert_eq!(error.payload, Some("payload"));
-            router.shutdown().await;
-        });
-    }
-}
+mod tests;
