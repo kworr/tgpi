@@ -29,11 +29,21 @@ use crate::store::ChatState;
 ///
 /// Always has content: a session with no responses yet renders its counters as zeros.
 pub fn status_text(snapshot: &status::StatusSnapshot, session_path: &Path) -> String {
+    status_text_with_activity(snapshot, session_path, false)
+}
+
+/// Render the status line with overall run activity, not individual tool activity.
+pub fn status_text_with_activity(
+    snapshot: &status::StatusSnapshot,
+    session_path: &Path,
+    active: bool,
+) -> String {
+    let activity = if active { "🌀 " } else { "💤 " };
     let tag = format!("📊 <code>{}</code>", session_tag(session_path));
     let line = status::render_html(snapshot);
     match model_label(snapshot) {
-        Some(model) => format!("{line}\n<code>{model}</code> {tag}"),
-        None => format!("{line}\n{tag}"),
+        Some(model) => format!("{activity}{line}\n<code>{model}</code> {tag}"),
+        None => format!("{activity}{line}\n{tag}"),
     }
 }
 
@@ -110,7 +120,7 @@ pub async fn ensure(
     if !state.config.status_enabled {
         return None;
     }
-    let text = status_text(&snapshot, session_path);
+    let text = status_text_with_activity(&snapshot, session_path, true);
 
     match stored.as_ref().and_then(|chat| chat.status_message_id) {
         Some(message_id) => match transport::edit_text(bot, chat, message_id, &text).await {
@@ -258,16 +268,29 @@ pub async fn sync_topic(
     .await;
 }
 
+pub struct StatusRefreshArgs<'a> {
+    pub key: &'a ChatKey,
+    pub chat: ChatId,
+    pub thread: Option<ThreadId>,
+    pub message_id: MessageId,
+    pub session_path: &'a Path,
+    pub active: bool,
+}
+
 /// Refresh the stored status message after the session moved on.
 pub async fn refresh(
     bot: &Client,
     state: &HandlerState,
-    key: &ChatKey,
-    chat: ChatId,
-    thread: Option<ThreadId>,
-    message_id: MessageId,
-    session_path: &Path,
+    args: StatusRefreshArgs<'_>,
 ) {
+    let StatusRefreshArgs {
+        key,
+        chat,
+        thread,
+        message_id,
+        session_path,
+        active,
+    } = args;
     let snapshot = snapshot_of(state, session_path).await;
     topic::sync(
         bot,
@@ -281,7 +304,7 @@ pub async fn refresh(
     if !state.config.status_enabled {
         return;
     }
-    let text = status_text(&snapshot, session_path);
+    let text = status_text_with_activity(&snapshot, session_path, active);
     if let Err(e) = transport::edit_text(bot, chat, message_id, &text).await {
         warn!("status update failed: key={} error={}", key, e);
     }
@@ -327,7 +350,7 @@ mod tests {
             Path::new("/data/tgpi/sessions/01a260cc-fc4a-7408-8e6c-bd8d187fb875/session.jsonl");
         assert_eq!(
             status_text(&snapshot, path),
-            "↑<code>34k</code> ↓<code>20k</code> $<code>0.042</code> ~<code>5.1%/1.0M</code> (auto)\n\
+            "💤 ↑<code>34k</code> ↓<code>20k</code> $<code>0.042</code> ~<code>5.1%/1.0M</code> (auto)\n\
              <code>mistral/mistral-large</code> 📊 <code>01a260cc</code>"
         );
     }
@@ -338,8 +361,16 @@ mod tests {
         let path = Path::new("/data/tgpi/sessions/01a260cc/session.jsonl");
         assert_eq!(
             status_text(&snapshot, path),
-            "↑<code>0</code> ↓<code>0</code> $<code>0.000</code> ?/?\n📊 <code>01a260cc</code>"
+            "💤 ↑<code>0</code> ↓<code>0</code> $<code>0.000</code> ?/?\n📊 <code>01a260cc</code>"
         );
+    }
+
+    #[test]
+    fn test_status_text_marks_active_run() {
+        let snapshot = status::StatusSnapshot::default();
+        let path = Path::new("/data/tgpi/sessions/01a260cc/session.jsonl");
+        assert!(status_text_with_activity(&snapshot, path, true).starts_with("🌀 "));
+        assert!(status_text_with_activity(&snapshot, path, false).starts_with("💤 "));
     }
 
     #[test]

@@ -428,11 +428,14 @@ pub async fn photo_handler(
         status::refresh(
             bot,
             state,
-            &key,
-            tg::chat_id(msg),
-            tg::thread_id(msg),
-            message_id,
-            &info.session_path,
+            status::StatusRefreshArgs {
+                key: &key,
+                chat: tg::chat_id(msg),
+                thread: tg::thread_id(msg),
+                message_id,
+                session_path: &info.session_path,
+                active: false,
+            },
         )
         .await;
     } else {
@@ -605,6 +608,11 @@ async fn flush_text(
     }
 }
 
+/// Whether an event marks LLM activity and refreshes counters mid-run.
+fn status_activity_event(event: &PiEvent) -> bool {
+    matches!(event, PiEvent::TurnStart | PiEvent::Usage { .. })
+}
+
 /// Apply an answer lifecycle event, or return an unrelated event to the caller.
 fn apply_turn_event(
     pending: &mut TurnBuffer,
@@ -675,7 +683,6 @@ async fn process_prompt(
     let bot_clone = bot.clone();
     let status_state = state.clone();
     let status_path = info.session_path.clone();
-    let status_every = state.config.status_update_every;
     let verbosity = state.config.tool_verbosity;
     let chat_key = key.clone();
     let posted = Arc::new(AtomicBool::new(false));
@@ -686,9 +693,25 @@ async fn process_prompt(
         let mut pending = TurnBuffer::default();
         let mut thinking = String::new();
         let mut current: Option<ActiveTool> = None;
-        let mut tool_steps: u64 = 0; // counts calls, not the two events one call sends
 
         while let Ok(event) = rx.recv().await {
+            if status_activity_event(&event)
+                && let Some(message_id) = status_id
+            {
+                status::refresh(
+                    &bot_clone,
+                    &status_state,
+                    status::StatusRefreshArgs {
+                        key: &chat_key,
+                        chat: chat_id,
+                        thread: thread_id,
+                        message_id,
+                        session_path: &status_path,
+                        active: true,
+                    },
+                )
+                .await;
+            }
             if matches!(&event, PiEvent::TextDelta { .. }) {
                 // Text closes a reasoning block that came without an end event.
                 flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
@@ -730,30 +753,11 @@ async fn process_prompt(
                             .and_then(|tool| tool.call.summary.clone())
                     });
                     if !repeated {
-                        tool_steps += 1;
                         current =
                             Some(ActiveTool::new(ToolCall::new(tool_call_id, tool_name, summary)));
                     } else if let Some(tool) = current.as_mut() {
                         // The execution start carries the full arguments.
                         tool.call.summary = summary;
-                    }
-
-                    // Every `status_every` tool steps the pinned status line follows.
-                    if !repeated
-                        && let Some(message_id) = status_id
-                        && status_every > 0
-                        && tool_steps.is_multiple_of(status_every)
-                    {
-                        status::refresh(
-                            &bot_clone,
-                            &status_state,
-                            &chat_key,
-                            chat_id,
-                            thread_id,
-                            message_id,
-                            &status_path,
-                        )
-                        .await;
                     }
 
                     // Post the call once, on the event that carries its arguments.
@@ -874,11 +878,14 @@ async fn process_prompt(
         status::refresh(
             bot,
             state,
-            key,
-            chat_id,
-            thread_id,
-            message_id,
-            &info.session_path,
+            status::StatusRefreshArgs {
+                key,
+                chat: chat_id,
+                thread: thread_id,
+                message_id,
+                session_path: &info.session_path,
+                active: false,
+            },
         )
         .await;
     } else {
@@ -1009,6 +1016,25 @@ mod tests {
                 .expect("Telegram file URL"),
             "https://api.telegram.org/file/bottest-token/dir/file.ogg"
         );
+    }
+
+    #[test]
+    fn status_activity_refreshes_only_on_llm_events() {
+        assert!(status_activity_event(&PiEvent::TurnStart));
+        assert!(status_activity_event(&PiEvent::Usage {
+            tokens_in: 1,
+            tokens_out: 1,
+            cost: 0.0,
+            model: String::new(),
+        }));
+        assert!(!status_activity_event(&PiEvent::ToolStart {
+            tool_name: "bash".to_string(),
+            tool_call_id: "call".to_string(),
+            summary: None,
+        }));
+        assert!(!status_activity_event(&PiEvent::TurnEnd {
+            text: String::new(),
+        }));
     }
 
     #[test]
