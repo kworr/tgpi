@@ -278,19 +278,38 @@ pub async fn delete_message(
     Ok(())
 }
 
+fn reaction_request(
+    chat: ChatId,
+    message_id: MessageId,
+    emoji: Option<&str>,
+) -> SetMessageReaction {
+    let request = SetMessageReaction::new(chat, message_id);
+    match emoji {
+        Some(emoji) => request.with_reaction([ReactionType::emoji(emoji)]),
+        None => request.with_reaction(Vec::<ReactionType>::new()),
+    }
+}
+
 /// Replace the bot's reaction on a message with `emoji`.
-///
-/// Telegram keeps one reaction per bot and message, so the answer replaces the
-/// acknowledgement instead of adding another reaction.
 pub async fn react(
     bot: &Client,
     chat: ChatId,
     message_id: MessageId,
     emoji: &str,
 ) -> Result<(), ExecuteError> {
-    let request = SetMessageReaction::new(chat, message_id)
-        .with_reaction([ReactionType::emoji(emoji)]);
-    bot.execute(request).await?;
+    bot.execute(reaction_request(chat, message_id, Some(emoji)))
+        .await?;
+    Ok(())
+}
+
+/// Remove the bot's reaction with an explicitly empty reaction list.
+pub async fn clear_reaction(
+    bot: &Client,
+    chat: ChatId,
+    message_id: MessageId,
+) -> Result<(), ExecuteError> {
+    bot.execute(reaction_request(chat, message_id, None))
+        .await?;
     Ok(())
 }
 
@@ -347,6 +366,13 @@ fn split_text(text: &str, limit: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clear_reaction_serializes_an_explicit_empty_list() {
+        let request = reaction_request(10, 20, None);
+        let value = serde_json::to_value(request).expect("serialize reaction request");
+        assert_eq!(value["reaction"], serde_json::json!([]));
+    }
 
     #[test]
     fn test_split_short_text() {

@@ -471,7 +471,7 @@ pub async fn photo_handler(
         }
     }
 
-    react(bot, tg::chat_id(msg), msg.id, ANSWERED).await;
+    clear_reaction(bot, tg::chat_id(msg), msg.id).await;
     Ok(())
 }
 
@@ -484,13 +484,17 @@ fn log_edit(result: Result<(), tgbot::api::ExecuteError>) {
 
 /// Reaction on a prompt while its turn runs.
 const SEEN: &str = "👀";
-/// Reaction on a prompt whose turn is finished.
-const ANSWERED: &str = "👌";
-
 /// React to a prompt, replacing an earlier reaction; a failure is not fatal.
 async fn react(bot: &Client, chat_id: i64, message_id: transport::MessageId, emoji: &str) {
     if let Err(e) = transport::react(bot, chat_id, message_id, emoji).await {
         warn!("failed to react to the prompt: emoji={} error={}", emoji, e);
+    }
+}
+
+/// Remove the prompt reaction when the overall run settles.
+async fn clear_reaction(bot: &Client, chat_id: i64, message_id: transport::MessageId) {
+    if let Err(e) = transport::clear_reaction(bot, chat_id, message_id).await {
+        warn!("failed to clear the prompt reaction: error={}", e);
     }
 }
 
@@ -881,7 +885,7 @@ async fn process_prompt(
         status::sync_topic(bot, state, key, chat_id, thread_id, &info.session_path).await;
     }
 
-    react(bot, chat_id, msg.id, ANSWERED).await;
+    clear_reaction(bot, chat_id, msg.id).await;
     result?;
 
     Ok(())
