@@ -44,6 +44,8 @@ pub struct StoreFile {
 pub struct ChatStore {
     path: PathBuf,
     inner: Mutex<StoreFile>,
+    // Lock order: save_lock, then inner. Keep save_lock through the file write.
+    save_lock: Mutex<()>,
 }
 
 impl ChatStore {
@@ -88,6 +90,7 @@ impl ChatStore {
         Self {
             path,
             inner: Mutex::new(inner),
+            save_lock: Mutex::new(()),
         }
     }
 
@@ -118,6 +121,7 @@ impl ChatStore {
         key: &str,
         change: impl FnOnce(&mut ChatState),
     ) -> Result<ChatState> {
+        let _save_guard = self.save_lock.lock().await;
         let mut inner = self.inner.lock().await;
         let index = match inner.chats.iter().position(|chat| chat.key == key) {
             Some(index) => index,
@@ -139,6 +143,7 @@ impl ChatStore {
 
     /// Forget one chat: `/new` on a fresh workspace, or a deleted session.
     pub async fn remove(&self, key: &str) {
+        let _save_guard = self.save_lock.lock().await;
         let mut inner = self.inner.lock().await;
         inner.chats.retain(|chat| chat.key != key);
         let snapshot = inner.clone();
@@ -222,6 +227,39 @@ mod tests {
             let chat = store.get("c").await.expect("chat");
             assert_eq!(chat.status_message_id, Some(7));
             assert_eq!(chat.session_path, Some(PathBuf::from("/s")));
+        });
+    }
+
+    #[test]
+    fn test_concurrent_updates_keep_every_chat() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        smol::block_on(async {
+            let store = std::sync::Arc::new(store_in_dir(&dir));
+            let mut tasks = Vec::new();
+            for index in 0..32_i64 {
+                let store = store.clone();
+                tasks.push(smol::spawn(async move {
+                    let key = format!("chat-{index}");
+                    store
+                        .update(&key, |chat| {
+                            chat.status_message_id = Some(index);
+                        })
+                        .await
+                }));
+            }
+            for task in tasks {
+                task.await.expect("concurrent chat update");
+            }
+
+            let reloaded = ChatStore::load(dir.path().join("state.toml"));
+            for index in 0..32_i64 {
+                let key = format!("chat-{index}");
+                let chat = reloaded
+                    .get(&key)
+                    .await
+                    .unwrap_or_else(|| panic!("missing {key}"));
+                assert_eq!(chat.status_message_id, Some(index));
+            }
         });
     }
 
