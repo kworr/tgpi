@@ -25,8 +25,9 @@ fn kill_existing_processes() {
         }
     }
 
-    // Also kill any orphan pi CLI children
+    // Also kill orphan pi CLI children from both protocol generations.
     let _ = Command::new("pkill").arg("-f").arg("pi --mode json").status();
+    let _ = Command::new("pkill").arg("-f").arg("pi --mode rpc").status();
 
     // Wait for processes to die
     std::thread::sleep(std::time::Duration::from_secs(1));
