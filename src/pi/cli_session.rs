@@ -414,6 +414,7 @@ impl CliSession {
             // The last assistant message's own text: providers that do not stream
             // deltas put the answer only here, and the answer must not be lost.
             let mut final_text: Option<String> = None;
+            let mut turn = TurnBuffer::default();
             let mut stream_error: Option<String> = None;
             let mut tokens_in: u64 = 0;
             let mut tokens_out: u64 = 0;
@@ -446,6 +447,7 @@ impl CliSession {
                                 }
                                 AssistantMessageEvent::TextDelta { delta, .. } => {
                                     accumulated_text.push_str(&delta);
+                                    turn.push_delta(&delta);
                                     tx.send(PiEvent::TextDelta { delta }).await.ok();
                                 }
                                 AssistantMessageEvent::ToolStart { tool_name, tool_call_id, .. } => {
@@ -486,6 +488,7 @@ impl CliSession {
                                 // A new assistant message replaces the previous one: an
                                 // aborted empty message clears the fallback again.
                                 final_text = message_text(&message);
+                                turn.set_final_text(final_text.clone());
                             }
                         }
                         JsonEvent::TurnEnd { message } => {
@@ -498,11 +501,16 @@ impl CliSession {
                                 }
                                 if msg.role.as_deref() == Some("assistant") {
                                     stream_error = message_error(msg);
-                                    if let Some(text) = message_text(msg) {
-                                        final_text = Some(text);
-                                    }
+                                    final_text = message_text(msg);
+                                    turn.set_final_text(final_text.clone());
                                 }
                             }
+                            let text = turn.finish();
+                            tx.send(PiEvent::TurnEnd { text }).await.ok();
+                        }
+                        JsonEvent::TurnStart => {
+                            turn.start();
+                            tx.send(PiEvent::TurnStart).await.ok();
                         }
                         JsonEvent::ToolExecutionStart { tool_call_id, tool_name, args } => {
                             let name = tool_name.unwrap_or_else(|| "unknown".into());
@@ -539,8 +547,7 @@ impl CliSession {
                         JsonEvent::Session { .. }
                         | JsonEvent::AgentStart
                         | JsonEvent::AgentEnd
-                        | JsonEvent::MessageStart { .. }
-                        | JsonEvent::TurnStart => {
+                        | JsonEvent::MessageStart { .. } => {
                             // Lifecycle events — ignore for now
                         }
                         JsonEvent::Unknown => {
@@ -608,10 +615,11 @@ impl CliSession {
             .filter(|text| !text.is_empty())
             .unwrap_or(accumulated_text);
 
-        // Send turn end event
-        tx.send(PiEvent::TurnEnd {
-            text: answer_text.clone(),
-        }).await.ok();
+        // Preserve the old fallback for a process that ends mid-turn. A real
+        // turn_end has already cleared the active buffer, so it cannot duplicate.
+        if let Some(text) = turn.finish_active() {
+            tx.send(PiEvent::TurnEnd { text }).await.ok();
+        }
 
         info!("streaming complete: text_len={} tokens_in={} tokens_out={}", answer_text.len(), tokens_in, tokens_out);
 

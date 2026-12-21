@@ -53,6 +53,50 @@ pub struct SessionStats {
     pub cost: f64,
 }
 
+/// Answer text belonging to one Pi turn.
+#[derive(Debug, Default)]
+pub(crate) struct TurnBuffer {
+    deltas: String,
+    final_text: Option<String>,
+    active: bool,
+}
+
+impl TurnBuffer {
+    pub(crate) fn start(&mut self) {
+        *self = Self {
+            active: true,
+            ..Self::default()
+        };
+    }
+
+    pub(crate) fn push_delta(&mut self, delta: &str) {
+        self.deltas.push_str(delta);
+    }
+
+    pub(crate) fn set_final_text(&mut self, text: Option<String>) {
+        self.final_text = text;
+    }
+
+    pub(crate) fn finish(&mut self) -> String {
+        self.active = false;
+        let deltas = std::mem::take(&mut self.deltas);
+        self.final_text
+            .take()
+            .filter(|text| !text.trim().is_empty())
+            .unwrap_or(deltas)
+    }
+
+    pub(crate) fn finish_active(&mut self) -> Option<String> {
+        self.active.then(|| self.finish())
+    }
+
+    pub(crate) fn take_partial(&mut self) -> String {
+        self.active = false;
+        self.final_text = None;
+        std::mem::take(&mut self.deltas)
+    }
+}
+
 /// Events emitted during streaming prompt execution.
 #[derive(Debug, Clone)]
 pub enum PiEvent {
@@ -60,6 +104,8 @@ pub enum PiEvent {
     ThinkingDelta { delta: String },
     /// The current reasoning block ended; post what was accumulated.
     ThinkingEnd,
+    /// A new assistant turn started; answer text from earlier turns is complete.
+    TurnStart,
     /// Text content (streaming delta).
     TextDelta { delta: String },
     /// A tool call started; `summary` is its full main argument, when known.
@@ -132,4 +178,36 @@ pub trait PiSession: Send + Sync {
 
     /// Dispose of the session and clean up resources.
     async fn dispose(&self) -> crate::error::Result<()>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_buffer_separates_turns_around_tool_calls() {
+        let mut buffer = TurnBuffer::default();
+        buffer.start();
+        buffer.push_delta("first ");
+        buffer.push_delta("answer");
+        assert_eq!(buffer.finish(), "first answer");
+
+        // Tool events are handled independently and never append answer text.
+        buffer.start();
+        buffer.push_delta("second ");
+        buffer.push_delta("answer");
+        buffer.set_final_text(Some("final second answer".to_string()));
+        assert_eq!(buffer.finish(), "final second answer");
+        assert_eq!(buffer.finish_active(), None);
+    }
+
+    #[test]
+    fn turn_buffer_falls_back_to_deltas_and_clears_final_text() {
+        let mut buffer = TurnBuffer::default();
+        buffer.start();
+        buffer.push_delta("streamed answer");
+        buffer.set_final_text(Some("  ".to_string()));
+        assert_eq!(buffer.finish(), "streamed answer");
+        assert_eq!(buffer.finish_active(), None);
+    }
 }

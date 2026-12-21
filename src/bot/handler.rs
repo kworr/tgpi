@@ -18,7 +18,7 @@ use crate::config::TgpiConfig;
 use crate::error::to_friendly_error;
 use crate::format::escape_html;
 use crate::pi::registry::SessionRegistry;
-use crate::pi::session::{PiEvent, PiSession};
+use crate::pi::session::{PiEvent, PiSession, TurnBuffer};
 use crate::store::ChatStore;
 
 /// Shared state passed to all handlers.
@@ -616,16 +616,38 @@ async fn flush_text(
     bot: &Client,
     chat_id: i64,
     thread_id: Option<i64>,
-    pending: &mut String,
+    pending: &mut TurnBuffer,
     posted: &AtomicBool,
 ) {
+    let pending = pending.take_partial();
     if pending.trim().is_empty() {
-        pending.clear();
         return;
     }
-    let text = progress::answer_body(&std::mem::take(pending));
+    let text = progress::answer_body(&pending);
     if !text.is_empty() && post_answer(bot, chat_id, thread_id, &text).await {
         posted.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Apply an answer lifecycle event, or return an unrelated event to the caller.
+fn apply_turn_event(
+    pending: &mut TurnBuffer,
+    event: PiEvent,
+) -> Result<Option<String>, PiEvent> {
+    match event {
+        PiEvent::TurnStart => {
+            pending.start();
+            Ok(None)
+        }
+        PiEvent::TextDelta { delta } => {
+            pending.push_delta(&delta);
+            Ok(None)
+        }
+        PiEvent::TurnEnd { text } => {
+            pending.set_final_text(Some(text));
+            Ok(Some(pending.finish()))
+        }
+        event => Err(event),
     }
 }
 
@@ -686,16 +708,31 @@ async fn process_prompt(
     // Compat provides on a smol worker thread.
     let edit_task = smol::spawn(Compat::new(async move {
         let posted = posted_flag;
-        // Text that arrived but was not posted yet: it is posted at the next
-        // paragraph break, after a pause, and at the end of the turn.
-        let mut pending = String::new();
+        // Each Pi turn owns one answer buffer, posted complete at turn_end.
+        let mut pending = TurnBuffer::default();
         let mut thinking = String::new();
-        let mut saw_delta = false;
-        let mut last_post = std::time::Instant::now();
         let mut current: Option<ActiveTool> = None;
         let mut tool_steps: u64 = 0; // counts calls, not the two events one call sends
 
         while let Ok(event) = rx.recv().await {
+            if matches!(&event, PiEvent::TextDelta { .. }) {
+                // Text closes a reasoning block that came without an end event.
+                flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
+            }
+            let event = match apply_turn_event(&mut pending, event) {
+                Ok(None) => continue,
+                Ok(Some(text)) => {
+                    flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
+                    if !text.trim().is_empty() {
+                        let formatted = progress::answer_body(&text);
+                        if post_answer(&bot_clone, chat_id, thread_id, &formatted).await {
+                            posted.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    continue;
+                }
+                Err(event) => event,
+            };
             match event {
                 PiEvent::ThinkingDelta { delta } => {
                     // Posted as a folded blockquote when the block ends.
@@ -703,30 +740,6 @@ async fn process_prompt(
                 }
                 PiEvent::ThinkingEnd => {
                     flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
-                }
-                PiEvent::TextDelta { delta } => {
-                    // Text closes a reasoning block that came without an end event.
-                    flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
-                    saw_delta = true;
-                    pending.push_str(&delta);
-
-                    // A finished paragraph goes out at once; a pause flushes a
-                    // smaller piece. Nothing is ever edited afterwards.
-                    let now = std::time::Instant::now();
-                    let idle = last_post.elapsed() >= std::time::Duration::from_secs(4);
-                    let piece = progress::take_text_chunk(&mut pending).or_else(|| {
-                        (idle && pending.len() >= progress::TEXT_CHUNK_MIN)
-                            .then(|| std::mem::take(&mut pending))
-                    });
-                    if let Some(piece) = piece {
-                        let formatted = progress::answer_body(&piece);
-                        if !formatted.is_empty()
-                            && post_answer(&bot_clone, chat_id, thread_id, &formatted).await
-                        {
-                            posted.store(true, Ordering::Relaxed);
-                        }
-                        last_post = now;
-                    }
                 }
                 PiEvent::ToolStart { tool_name, tool_call_id, summary } => {
                     flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
@@ -840,22 +853,12 @@ async fn process_prompt(
                 PiEvent::Usage { .. } => {
                     // Could store this for /context command
                 }
-                PiEvent::TurnEnd { text } => {
-                    flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
-                    // Streamed text is already posted piece by piece: only the
-                    // unposted tail is left. A provider that streams no deltas
-                    // leaves the whole answer here instead.
-                    flush_text(&bot_clone, chat_id, thread_id, &mut pending, &posted).await;
-                    if !saw_delta && !text.trim().is_empty() {
-                        let formatted = progress::answer_body(&text);
-                        if post_answer(&bot_clone, chat_id, thread_id, &formatted).await {
-                            posted.store(true, Ordering::Relaxed);
-                        }
-                    }
+                PiEvent::TurnStart | PiEvent::TextDelta { .. } | PiEvent::TurnEnd { .. } => {
+                    unreachable!("answer events are handled before tool dispatch");
                 }
                 PiEvent::Error { message } => {
                     flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
-                    // Posted pieces stay as they are; the failure is its own line.
+                    // Keep the existing error-path behavior for partial text.
                     flush_text(&bot_clone, chat_id, thread_id, &mut pending, &posted).await;
                     let err_text = format!("❌ <i>{}</i>", escape_html(&message));
                     if post_answer(&bot_clone, chat_id, thread_id, &err_text).await {
@@ -1044,5 +1047,64 @@ mod tests {
                 .expect("Telegram file URL"),
             "https://api.telegram.org/file/bottest-token/dir/file.ogg"
         );
+    }
+
+    #[test]
+    fn answer_events_separate_turns_around_tool_calls() {
+        let mut pending = TurnBuffer::default();
+        let events = vec![
+            PiEvent::TurnStart,
+            PiEvent::TextDelta {
+                delta: "first ".to_string(),
+            },
+            PiEvent::TextDelta {
+                delta: "answer".to_string(),
+            },
+            PiEvent::ToolStart {
+                tool_name: "bash".to_string(),
+                tool_call_id: "call-1".to_string(),
+                summary: Some("cargo test".to_string()),
+            },
+            PiEvent::ToolOutput {
+                tool_call_id: "call-1".to_string(),
+                output: "ok".to_string(),
+                is_error: false,
+            },
+            PiEvent::ToolEnd {
+                tool_call_id: "call-1".to_string(),
+                is_error: Some(false),
+                duration_ms: Some(10),
+            },
+            PiEvent::TurnEnd {
+                text: String::new(),
+            },
+            PiEvent::TurnStart,
+            PiEvent::TextDelta {
+                delta: "second answer".to_string(),
+            },
+            PiEvent::TurnEnd {
+                text: "final second answer".to_string(),
+            },
+        ];
+
+        let mut answers = Vec::new();
+        for event in events {
+            match apply_turn_event(&mut pending, event) {
+                Ok(Some(text)) => answers.push(text),
+                Ok(None) => {}
+                Err(event) => assert!(matches!(
+                    event,
+                    PiEvent::ToolStart { .. }
+                        | PiEvent::ToolOutput { .. }
+                        | PiEvent::ToolEnd { .. }
+                )),
+            }
+        }
+
+        assert_eq!(
+            answers,
+            vec!["first answer".to_string(), "final second answer".to_string()]
+        );
+        assert_eq!(pending.take_partial(), "");
     }
 }
