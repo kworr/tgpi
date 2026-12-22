@@ -297,7 +297,12 @@ async fn edit_text_and_markup(
         Err(e) if is_not_modified(&e) => Ok(()),
         Err(e) if is_parse_error(&e) => {
             warn!("HTML rejected, retrying edit as plain text: error={}", e);
-            let plain = InputText::from(crate::format::strip_html_tags(first));
+            let plain = crate::telegram_html::visible_text(text);
+            let plain_chunks = split_text(&plain, TELEGRAM_MESSAGE_LIMIT);
+            let Some(first) = plain_chunks.first() else {
+                return Ok(());
+            };
+            let plain = InputText::from(first.clone());
             match bot.execute(request(plain)).await {
                 Ok(_) => Ok(()),
                 Err(e) if is_not_modified(&e) => Ok(()),
@@ -406,6 +411,7 @@ fn split_text(text: &str, limit: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smol::io::{AsyncReadExt, AsyncWriteExt};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -426,11 +432,83 @@ mod tests {
         ExecuteError::Response(response.into_result().expect_err("Telegram error"))
     }
 
+    async fn read_json_request(stream: &mut smol::net::TcpStream) -> serde_json::Value {
+        let mut request = Vec::new();
+        let mut buffer = [0; 1024];
+        let header_end = loop {
+            let read = stream.read(&mut buffer).await.expect("read request");
+            assert!(read > 0, "connection closed before request headers");
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&request[..header_end]);
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().expect("content length"))
+            })
+            .expect("request content length");
+        while request.len() < header_end + content_length {
+            let read = stream.read(&mut buffer).await.expect("read request body");
+            assert!(read > 0, "connection closed before request body");
+            request.extend_from_slice(&buffer[..read]);
+        }
+        serde_json::from_slice(&request[header_end..header_end + content_length])
+            .expect("request JSON")
+    }
+
+    async fn write_json_response(stream: &mut smol::net::TcpStream, body: &str) {
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream
+            .write_all(response.as_bytes())
+            .await
+            .expect("write response");
+    }
+
+    async fn spawn_edit_server() -> (std::net::SocketAddr, smol::Task<Vec<serde_json::Value>>) {
+        let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("edit listener");
+        let address = listener.local_addr().expect("edit address");
+        let server = smol::spawn(async move {
+            let mut requests = Vec::new();
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("edit connection");
+                requests.push(read_json_request(&mut stream).await);
+                let body = if index == 0 {
+                    r#"{"ok":false,"description":"can't parse entities"}"#
+                } else {
+                    r#"{"ok":true,"result":true}"#
+                };
+                write_json_response(&mut stream, body).await;
+            }
+            requests
+        });
+        (address, server)
+    }
+
+    fn edit_client(address: std::net::SocketAddr) -> Client {
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(1))
+            .build()
+            .expect("HTTP client");
+        client(http, "token")
+            .with_host(format!("http://{address}"))
+            .with_max_retries(0)
+    }
+
     #[test]
     fn telegram_client_uses_supplied_http_client() {
         smol::block_on(async_compat::Compat::new(async {
-            use smol::io::{AsyncReadExt, AsyncWriteExt};
-
             let listener = smol::net::TcpListener::bind("127.0.0.1:0")
                 .await
                 .expect("proxy listener");
@@ -465,6 +543,46 @@ mod tests {
             let request = proxy.await;
             assert!(cleared);
             assert!(request.contains("telegram.invalid"), "{request}");
+        }));
+    }
+
+    #[test]
+    fn edit_parse_error_decodes_entities_once() {
+        smol::block_on(async_compat::Compat::new(async {
+            let (address, server) = spawn_edit_server().await;
+            let bot = edit_client(address);
+
+            edit_text(
+                &bot,
+                1,
+                10,
+                "<b>&lt;&gt;&amp;&#x1F600;&amp;lt;</b>",
+            )
+            .await
+            .expect("edit fallback");
+
+            let requests = server.await;
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1]["text"], "<>&😀&lt;");
+            assert!(requests[1].get("parse_mode").is_none());
+        }));
+    }
+
+    #[test]
+    fn edit_parse_error_converts_complete_html_before_splitting() {
+        smol::block_on(async_compat::Compat::new(async {
+            let (address, server) = spawn_edit_server().await;
+            let bot = edit_client(address);
+            let prefix = "a".repeat(TELEGRAM_MESSAGE_LIMIT - 2);
+            let text = format!("{prefix}<b>&lt;</b>");
+
+            edit_text(&bot, 1, 10, &text)
+                .await
+                .expect("edit fallback");
+
+            let requests = server.await;
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[1]["text"], format!("{prefix}<"));
         }));
     }
 

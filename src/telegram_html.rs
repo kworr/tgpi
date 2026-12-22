@@ -334,6 +334,12 @@ fn validate(html: &str) -> Validation {
     tokenizer.sink.state.into_inner()
 }
 
+/// Extract visible text for plain-text fallback.
+/// Markup is removed and character references are decoded exactly once.
+pub(crate) fn visible_text(html: &str) -> String {
+    validate(html).visible
+}
+
 /// Validate and prepare all chunks before any Telegram request is sent.
 ///
 /// `limit` counts decoded UTF-16 code units. A limit of at least two is
