@@ -2,9 +2,9 @@ use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::{
     BufferQueue, Tag, Token, TokenSink, TokenSinkResult, Tokenizer, TokenizerOpts,
 };
-use std::cell::RefCell;
+use std::{cell::RefCell, ops::Range};
 
-use super::{PlaceholderNamespace, RestoreNode, TagRestoration};
+use super::{RestoreNode, TagRestoration};
 
 #[derive(Debug, Default)]
 struct SingleTag {
@@ -92,40 +92,41 @@ fn parse_source_tag(source: &str) -> Option<Tag> {
 
 #[derive(Debug)]
 pub(super) struct LiteralCodeRegion {
+    pub(super) range: Range<usize>,
     pub(super) restored: String,
-    pub(super) escaped: String,
 }
 
 impl TagRestoration {
-    fn render_escaped_node(&self, node: &RestoreNode) -> String {
+    fn source_len(&self, node: &RestoreNode) -> usize {
         match node {
-            RestoreNode::Start(id) => self.elements[*id].escaped_start.clone(),
-            RestoreNode::End(_, source) | RestoreNode::Text(source) => source.clone(),
+            RestoreNode::Start(id) => self.elements[*id].escaped_start.len(),
+            RestoreNode::End(_, source) | RestoreNode::Text(source) => source.len(),
         }
     }
 
-    fn literal_code_region(
-        &self,
-        start: usize,
-        end: usize,
-        id: usize,
-    ) -> LiteralCodeRegion {
+    fn source_offsets(&self) -> Vec<usize> {
+        let mut offsets = Vec::with_capacity(self.nodes.len() + 1);
+        offsets.push(0);
+        for node in &self.nodes {
+            let next = offsets.last().expect("initial source offset") + self.source_len(node);
+            offsets.push(next);
+        }
+        offsets
+    }
+
+    fn literal_code_region(&self, start: usize, end: usize, id: usize) -> String {
         let element = &self.elements[id];
         let mut restored = element
             .restored_start
             .clone()
             .unwrap_or_else(|| element.escaped_start.clone());
-        let mut escaped = element.escaped_start.clone();
         for node in &self.nodes[start + 1..end] {
             match node {
                 RestoreNode::Start(inner) => {
-                    let source = &self.elements[*inner].escaped_start;
-                    restored.push_str(source);
-                    escaped.push_str(source);
+                    restored.push_str(&self.elements[*inner].escaped_start);
                 }
                 RestoreNode::End(_, source) | RestoreNode::Text(source) => {
                     restored.push_str(source);
-                    escaped.push_str(source);
                 }
             }
         }
@@ -137,46 +138,53 @@ impl TagRestoration {
         } else {
             restored.push_str(source);
         }
-        escaped.push_str(source);
-        LiteralCodeRegion { restored, escaped }
+        restored
     }
 
-    fn render_with_literal_code_placeholders(
-        &self,
-        placeholders: &PlaceholderNamespace,
-    ) -> (String, Vec<LiteralCodeRegion>) {
-        let mut output = String::new();
+    fn matching_end_nodes(&self) -> Vec<Option<usize>> {
+        let mut starts = vec![None; self.elements.len()];
+        for (index, node) in self.nodes.iter().enumerate() {
+            if let RestoreNode::Start(id) = node {
+                starts[*id] = Some(index);
+            }
+        }
+
+        let mut ends = vec![None; self.nodes.len()];
+        for (index, node) in self.nodes.iter().enumerate() {
+            if let RestoreNode::End(id, _) = node
+                && let Some(start) = starts[*id]
+            {
+                ends[start] = Some(index);
+            }
+        }
+        ends
+    }
+
+    fn literal_code_regions(&self) -> Vec<LiteralCodeRegion> {
+        let offsets = self.source_offsets();
+        let matching_ends = self.matching_end_nodes();
         let mut regions = Vec::new();
         let mut index = 0;
         while index < self.nodes.len() {
             let opaque = match &self.nodes[index] {
-                RestoreNode::Start(id) => {
-                    let element = &self.elements[*id];
-                    if matches!(element.name.as_str(), "pre" | "code") {
-                        self.nodes[index + 1..]
-                            .iter()
-                            .position(|node| match node {
-                                RestoreNode::End(end_id, _) => end_id == id,
-                                _ => false,
-                            })
-                            .map(|offset| (index + 1 + offset, *id))
-                    } else {
-                        None
-                    }
+                RestoreNode::Start(id)
+                    if matches!(self.elements[*id].name.as_str(), "pre" | "code") =>
+                {
+                    matching_ends[index].map(|end| (end, *id))
                 }
                 _ => None,
             };
             if let Some((end, id)) = opaque {
-                let placeholder = placeholders.marker("LC", regions.len());
-                regions.push(self.literal_code_region(index, end, id));
-                output.push_str(&placeholder);
+                regions.push(LiteralCodeRegion {
+                    range: offsets[index]..offsets[end + 1],
+                    restored: self.literal_code_region(index, end, id),
+                });
                 index = end + 1;
             } else {
-                output.push_str(&self.render_escaped_node(&self.nodes[index]));
                 index += 1;
             }
         }
-        (output, regions)
+        regions
     }
 }
 
@@ -184,7 +192,7 @@ impl TagRestoration {
 /// Only complete tag candidates are decoded for html5ever. Other input and all
 /// non-restored tags retain their exact escaped source spelling. A malformed
 /// candidate stays literal without suppressing unrelated valid pairs.
-fn parse_tag_restoration(text: &str) -> TagRestoration {
+fn parse_tag_restoration(text: &str, include_code_tags: bool) -> TagRestoration {
     let mut restoration = TagRestoration::default();
     if !text.contains("&lt;") {
         restoration
@@ -206,6 +214,10 @@ fn parse_tag_restoration(text: &str) -> TagRestoration {
             search_from = start + "&lt;".len();
             continue;
         };
+        if !include_code_tags && matches!(tag.name.as_str(), "pre" | "code") {
+            search_from = end;
+            continue;
+        }
 
         restoration
             .nodes
@@ -221,25 +233,10 @@ fn parse_tag_restoration(text: &str) -> TagRestoration {
     restoration
 }
 
+pub(super) fn literal_code_regions(text: &str) -> Vec<LiteralCodeRegion> {
+    parse_tag_restoration(text, true).literal_code_regions()
+}
+
 pub(super) fn restore_telegram_html_tags(text: &str) -> String {
-    parse_tag_restoration(text).render()
-}
-
-pub(super) fn protect_literal_code_regions(
-    text: &str,
-    placeholders: &PlaceholderNamespace,
-) -> (String, Vec<LiteralCodeRegion>) {
-    parse_tag_restoration(text).render_with_literal_code_placeholders(placeholders)
-}
-
-pub(super) fn restore_escaped_literal_code_regions(
-    text: &str,
-    regions: &[LiteralCodeRegion],
-    placeholders: &PlaceholderNamespace,
-) -> String {
-    let mut text = text.to_string();
-    for (index, region) in regions.iter().enumerate() {
-        text = text.replace(&placeholders.marker("LC", index), &region.escaped);
-    }
-    text
+    parse_tag_restoration(text, false).render()
 }

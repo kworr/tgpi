@@ -5,9 +5,10 @@ use std::{borrow::Cow, collections::HashSet, sync::LazyLock};
 use crate::error::TgpiError;
 
 mod restoration;
-use restoration::{
-    protect_literal_code_regions, restore_escaped_literal_code_regions, restore_telegram_html_tags,
-};
+mod scanner;
+
+use restoration::restore_telegram_html_tags;
+use scanner::scan_code_regions;
 
 /// Escape HTML special characters for Telegram messages.
 pub fn escape_html(text: &str) -> String {
@@ -290,62 +291,17 @@ pub fn markdown_to_telegram_html(markdown: &str) -> String {
     let mut text = escape_html(markdown);
     let placeholders = PlaceholderNamespace::new(&text);
 
-    // Step 2: Keep literal code/pre regions opaque before any code conversion.
-    // Telegram owns highlighting; their contents and inner tags stay literal.
-    let (protected, literal_code_regions) = protect_literal_code_regions(&text, &placeholders);
-    text = protected;
+    // Step 2: Assign every code region to one owner before using placeholders.
+    let scanned = scan_code_regions(&text, &placeholders);
+    text = scanned.text;
+    let inline_codes = scanned.inline_codes;
+    let code_blocks = scanned.code_blocks;
+    let literal_code_regions = scanned.literal_code_regions;
 
-    // Step 3: Extract and protect code blocks (```...```)
-    let mut code_blocks: Vec<String> = Vec::new();
-    static CODE_BLOCK_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?s)```(\w*)\n?(.*?)```").unwrap());
-
-    text = CODE_BLOCK_RE
-        .replace_all(&text, |caps: &regex::Captures| {
-            let lang = &caps[1];
-            let code = restore_escaped_literal_code_regions(
-                &caps[2],
-                &literal_code_regions,
-                &placeholders,
-            );
-            let code = code.trim();
-            let idx = code_blocks.len();
-            let placeholder = placeholders.marker("CB", idx);
-            if lang.is_empty() {
-                code_blocks.push(format!("<pre>{}</pre>", code.trim()));
-            } else {
-                code_blocks.push(format!(
-                    "<pre><code class=\"language-{lang}\">{}</code></pre>",
-                    code.trim()
-                ));
-            }
-            placeholder
-        })
-        .into_owned();
-
-    // Step 4: Extract and protect inline code (`...`)
-    let mut inline_codes: Vec<String> = Vec::new();
-    static INLINE_CODE_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"`([^`\n]+)`").unwrap());
-
-    text = INLINE_CODE_RE
-        .replace_all(&text, |caps: &regex::Captures| {
-            let idx = inline_codes.len();
-            let placeholder = placeholders.marker("IC", idx);
-            let code = restore_escaped_literal_code_regions(
-                &caps[1],
-                &literal_code_regions,
-                &placeholders,
-            );
-            inline_codes.push(format!("<code>{}</code>", code));
-            placeholder
-        })
-        .into_owned();
-
-    // Step 5: Restore balanced Telegram HTML tags the agent wrote literally
+    // Step 3: Restore balanced non-code Telegram HTML tags
     text = restore_telegram_html_tags(&text);
 
-    // Step 6: Headings (# text) — Telegram has no heading entity, use bold
+    // Step 4: Headings (# text) — Telegram has no heading entity, use bold
     static HEADING_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?m)^#{1,6}[ \t]+(.+?)[ \t]*$").unwrap());
     text = HEADING_RE
@@ -354,19 +310,19 @@ pub fn markdown_to_telegram_html(markdown: &str) -> String {
         })
         .into_owned();
 
-    // Step 7: Horizontal rules (---, ***, ___) — no entity, use a rule of dashes
+    // Step 5: Horizontal rules (---, ***, ___) — no entity, use a rule of dashes
     static RULE_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?m)^[ \t]*(?:-{3,}|\*{3,}|_{3,})[ \t]*$").unwrap());
     text = RULE_RE.replace_all(&text, "────────").into_owned();
 
-    // Step 8: Bullet list items (-, *, +) become a real bullet character
+    // Step 6: Bullet list items (-, *, +) become a real bullet character
     static BULLET_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?m)^([ \t]*)[-*+][ \t]+").unwrap());
     text = BULLET_RE
         .replace_all(&text, |caps: &regex::Captures| format!("{}• ", &caps[1]))
         .into_owned();
 
-    // Step 9: Bold (**text** or __text__)
+    // Step 7: Bold (**text** or __text__)
     static BOLD_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\*\*(.+?)\*\*|__(.+?)__").unwrap());
     text = BOLD_RE
@@ -376,7 +332,7 @@ pub fn markdown_to_telegram_html(markdown: &str) -> String {
         })
         .into_owned();
 
-    // Step 10: Strikethrough (~~text~~)
+    // Step 8: Strikethrough (~~text~~)
     static STRIKE_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"~~(.+?)~~").unwrap());
     text = STRIKE_RE
@@ -385,7 +341,7 @@ pub fn markdown_to_telegram_html(markdown: &str) -> String {
         })
         .into_owned();
 
-    // Step 11: Italic (*text*) — content must touch both asterisks, so "2 * 3 * 4"
+    // Step 9: Italic (*text*) — content must touch both asterisks, so "2 * 3 * 4"
     // and a lone asterisk stay literal.
     static ITALIC_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\*(\S(?:[^*\n]*?\S)?)\*").unwrap());
@@ -395,7 +351,7 @@ pub fn markdown_to_telegram_html(markdown: &str) -> String {
         })
         .into_owned();
 
-    // Step 12: Italic (_text_) — only when the underscore starts a word and ends
+    // Step 10: Italic (_text_) — only when the underscore starts a word and ends
     // one, so snake_case identifiers are left alone.
     // The closing delimiter is captured and re-emitted, so the pattern cannot use
     // look-ahead (unsupported here); that makes adjacent pairs share a separator,
@@ -410,7 +366,7 @@ pub fn markdown_to_telegram_html(markdown: &str) -> String {
             .into_owned();
     }
 
-    // Step 13: Links [text](url)
+    // Step 11: Links [text](url)
     static LINK_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"\[([^\]]+)\]\(([^)]+)\)").unwrap());
     text = LINK_RE
@@ -421,7 +377,7 @@ pub fn markdown_to_telegram_html(markdown: &str) -> String {
         })
         .into_owned();
 
-    // Step 14: Blockquotes (> text)
+    // Step 12: Blockquotes (> text)
     static BLOCKQUOTE_RE: LazyLock<Regex> =
         LazyLock::new(|| Regex::new(r"(?m)^&gt;[ \t]?(.*)$").unwrap());
     text = BLOCKQUOTE_RE
@@ -430,19 +386,19 @@ pub fn markdown_to_telegram_html(markdown: &str) -> String {
         })
         .into_owned();
 
-    // Step 15: Restore inline code placeholders
+    // Step 13: Restore inline code placeholders
     for (idx, code) in inline_codes.iter().enumerate() {
         text = text.replace(&placeholders.marker("IC", idx), code);
     }
 
-    // Step 16: Restore code block placeholders
+    // Step 14: Restore code block placeholders
     for (idx, block) in code_blocks.iter().enumerate() {
         text = text.replace(&placeholders.marker("CB", idx), block);
     }
 
-    // Step 17: Restore literal code/pre regions after every other conversion.
-    for (index, region) in literal_code_regions.iter().enumerate() {
-        text = text.replace(&placeholders.marker("LC", index), &region.restored);
+    // Step 15: Restore literal code/pre regions after every other conversion.
+    for (index, code) in literal_code_regions.iter().enumerate() {
+        text = text.replace(&placeholders.marker("LC", index), code);
     }
 
     text
@@ -805,6 +761,63 @@ mod tests {
         assert!(result.contains("- not a bullet"));
     }
 
+    #[test]
+    fn test_code_region_scanner_preserves_source_boundaries() {
+        for (input, expected) in [
+            (
+                "`<code>` and `</code>`",
+                "<code>&lt;code&gt;</code> and <code>&lt;/code&gt;</code>",
+            ),
+            (
+                "`<pre>` and `</pre>`",
+                "<code>&lt;pre&gt;</code> and <code>&lt;/pre&gt;</code>",
+            ),
+            (
+                "```\n<code>\n```\nand\n```\n</code>\n```",
+                "<pre>&lt;code&gt;</pre>\nand\n<pre>&lt;/code&gt;</pre>",
+            ),
+            (
+                "<code>foo`</code> `**y**`",
+                "<code>foo`</code> <code>**y**</code>",
+            ),
+            (
+                "`<code>**x**</code>```\ny```",
+                "`<code>**x**</code><pre>y</pre>",
+            ),
+            (
+                "`<code>\n`\n</code>`<code>`x`</code>",
+                "`<code>\n`\n</code><code>&lt;code&gt;</code>x`&lt;/code&gt;",
+            ),
+        ] {
+            assert_eq!(
+                markdown_to_telegram_html(input),
+                expected,
+                "input: {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_code_region_scanner_keeps_unrelated_regions_independent() {
+        for (input, expected) in [
+            ("`a` ```\ny```", "<code>a</code> <pre>y</pre>"),
+            (
+                "`a` <code>b</code> ```\ny```",
+                "<code>a</code> <code>b</code> <pre>y</pre>",
+            ),
+            (
+                "<code>```\n**x**\n```</code>",
+                "<code>```\n**x**\n```</code>",
+            ),
+        ] {
+            assert_eq!(
+                markdown_to_telegram_html(input),
+                expected,
+                "input: {input:?}"
+            );
+        }
+    }
+
     fn literal_marker(index: usize) -> String {
         format!("\u{E000}LC{index}\u{E000}")
     }
@@ -843,7 +856,7 @@ mod tests {
     }
 
     #[test]
-    fn test_source_literal_markers_survive_early_code_restoration() {
+    fn test_source_literal_markers_survive_code_extraction() {
         let marker = literal_marker(0);
         let escaped = "&lt;code&gt;**x**&lt;/code&gt;";
         for (input, expected) in [
@@ -856,6 +869,15 @@ mod tests {
                 format!("<pre>{marker}{escaped}</pre>"),
             ),
         ] {
+            assert_eq!(markdown_to_telegram_html(&input), expected);
+        }
+    }
+
+    #[test]
+    fn test_many_unmatched_literal_tags_stay_escaped() {
+        for tag in ["<code>", "<pre>"] {
+            let input = tag.repeat(2_000);
+            let expected = tag.replace('<', "&lt;").replace('>', "&gt;").repeat(2_000);
             assert_eq!(markdown_to_telegram_html(&input), expected);
         }
     }
