@@ -22,6 +22,7 @@ use tgbot::handler::{LongPoll, LongPollOptions};
 use tgbot::types::{DeleteWebhook, GetBot};
 
 use crate::config::TgpiConfig;
+use crate::conversation::{GENERAL_THREAD_ID, ThreadId};
 use crate::pi::registry::SessionRegistry;
 use crate::store::ChatStore;
 
@@ -33,9 +34,11 @@ const MAX_POLL_RETRIES: u32 = 5;
 /// Delay between polling retries.
 const POLL_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
 
-fn recovery_target(key: &router::ConversationKey) -> (i64, Option<i64>) {
+fn recovery_target(key: &router::ConversationKey) -> (i64, ThreadId) {
     match key {
-        router::ConversationKey::Telegram { chat_id, .. } => (*chat_id, None),
+        router::ConversationKey::Telegram { chat_id, .. } => {
+            (*chat_id, GENERAL_THREAD_ID)
+        }
     }
 }
 
@@ -45,7 +48,7 @@ async fn report_recovery_with<F, Fut>(
     send: F,
 ) -> Result<(), String>
 where
-    F: FnOnce(i64, Option<i64>, String) -> Fut,
+    F: FnOnce(i64, ThreadId, String) -> Fut,
     Fut: Future<Output = Result<(), String>>,
 {
     let (chat_id, thread_id) = recovery_target(&key);
@@ -67,7 +70,12 @@ async fn report_recovery(
     report_recovery_with(key, reason, move |chat_id, thread_id, reason| {
         let bot = bot.clone();
         async move {
-            transport::send_error(&bot, chat_id, thread_id, &reason)
+            transport::send_error(
+                &bot,
+                chat_id,
+                transport::thread_field(thread_id),
+                &reason,
+            )
                 .await
                 .map(|_| ())
                 .map_err(|error| error.to_string())
@@ -185,12 +193,9 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
             async move {
                 ctx.stop();
                 let key = actor::chat_key(ctx.key());
-                if let Some(key) = &key {
-                    handler::clear_tracked_reaction(&bot, &chat_state, key).await;
-                }
-                if let Some(session_ctx) = actor::session_context(ctx.key()) {
-                    sessions.remove(&session_ctx).await;
-                }
+                handler::clear_tracked_reaction(&bot, &chat_state, &key).await;
+                let session_ctx = actor::session_context(ctx.key());
+                sessions.remove(&session_ctx).await;
             }
         },
         move |key, _generation, reason, _range| {
@@ -261,11 +266,11 @@ mod tests {
         smol::block_on(async {
             let key = router::ConversationKey::Telegram {
                 chat_id: 10,
-                message_thread_id: Some(20),
+                message_thread_id: 20,
             };
             let result = report_recovery_with(key, "boom".to_string(), |chat, thread, _| async move {
                 assert_eq!(chat, 10);
-                assert_eq!(thread, None);
+                assert_eq!(thread, GENERAL_THREAD_ID);
                 Err("Telegram unavailable".to_string())
             })
             .await;

@@ -11,6 +11,9 @@ use tgbot::types::{
     SendMessage, SetMessageReaction,
 };
 
+use crate::conversation::GENERAL_THREAD_ID;
+pub use crate::conversation::ThreadId;
+
 /// Telegram message length limit.
 pub const TELEGRAM_MESSAGE_LIMIT: usize = 4096;
 
@@ -18,8 +21,11 @@ pub const TELEGRAM_MESSAGE_LIMIT: usize = 4096;
 pub type ChatId = i64;
 /// Telegram message identifier.
 pub type MessageId = Integer;
-/// Forum topic identifier.
-pub type ThreadId = Integer;
+/// Map a canonical internal thread ID to Telegram's optional wire field.
+/// General keeps the existing omitted-field behavior until live verification.
+pub fn thread_field(thread_id: ThreadId) -> Option<ThreadId> {
+    (thread_id != GENERAL_THREAD_ID).then_some(thread_id)
+}
 
 fn is_not_modified(err: &ExecuteError) -> bool {
     err.to_string().contains("message is not modified")
@@ -401,6 +407,12 @@ fn split_text(text: &str, limit: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_threads_map_to_the_telegram_boundary() {
+        assert_eq!(thread_field(GENERAL_THREAD_ID), None);
+        assert_eq!(thread_field(20), Some(20));
+    }
     use smol::io::{AsyncReadExt, AsyncWriteExt};
 
     async fn read_json_request(stream: &mut smol::net::TcpStream) -> serde_json::Value {

@@ -264,7 +264,7 @@ mod tests {
         );
         let ctx = SessionContext {
             chat_id: 1,
-            message_thread_id: None,
+            message_thread_id: crate::pi::session::GENERAL_THREAD_ID,
         };
 
         smol::block_on(async {
@@ -321,7 +321,7 @@ mod tests {
                 first_registry
                     .get_or_create(&SessionContext {
                         chat_id: 1,
-                        message_thread_id: None,
+                        message_thread_id: crate::pi::session::GENERAL_THREAD_ID,
                     })
                     .await
             });
@@ -333,7 +333,7 @@ mod tests {
                         registry
                             .get_or_create(&SessionContext {
                                 chat_id: 2,
-                                message_thread_id: None,
+                                message_thread_id: crate::pi::session::GENERAL_THREAD_ID,
                             })
                             .await,
                     )

@@ -302,9 +302,9 @@ fn actor_loop_processes_a_routed_update() {
     let state = handler_state(dir.path());
     let key = ConversationKey::Telegram {
         chat_id: 10,
-        message_thread_id: Some(20),
+        message_thread_id: 20,
     };
-    let chat_key = chat_key(&key).expect("chat key");
+    let chat_key = chat_key(&key);
     let bot = tgbot::api::Client::new("test").expect("Telegram client");
     let actor_state = state.clone();
     let actor_bot = bot.clone();
@@ -348,9 +348,9 @@ fn abort_keeps_previous_cleanup_before_next_work() {
         let state = handler_state(dir.path());
         let key = ConversationKey::Telegram {
             chat_id: 10,
-            message_thread_id: Some(20),
+            message_thread_id: 20,
         };
-        let chat_key = chat_key(&key).expect("chat key");
+        let chat_key = chat_key(&key);
         state.chat_state.track_reaction(&chat_key, 10, 2).await;
 
         let listener = smol::net::TcpListener::bind("127.0.0.1:0")
@@ -480,9 +480,9 @@ fn abort_before_session_creation_cancels_prompt_after_cleanup() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let key = ConversationKey::Telegram {
             chat_id: 10,
-            message_thread_id: Some(20),
+            message_thread_id: 20,
         };
-        let ctx = session_context(&key).expect("session context");
+        let ctx = session_context(&key);
         let (prompt_tx, prompt_rx) = mpsc::bounded(10);
         let (factory_entered_tx, factory_entered_rx) = mpsc::bounded(1);
         let (release_factory_tx, release_factory_rx) = mpsc::bounded(1);
@@ -629,9 +629,9 @@ fn abort_with_idle_session_cancels_before_prompt_submission() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let key = ConversationKey::Telegram {
             chat_id: 10,
-            message_thread_id: Some(20),
+            message_thread_id: 20,
         };
-        let ctx = session_context(&key).expect("session context");
+        let ctx = session_context(&key);
         let (prompt_tx, prompt_rx) = mpsc::bounded(10);
         let session_path = dir.path().join("session.jsonl");
         let factory_prompts = prompt_tx.clone();
@@ -823,7 +823,7 @@ fn unsupported_media_is_actor_serialized_for_search_cancellation() {
 fn dropped_work_report_includes_generation_and_sequence_range() {
     let key = ConversationKey::Telegram {
         chat_id: 10,
-        message_thread_id: Some(20),
+        message_thread_id: 20,
     };
     let pending = VecDeque::from([
         ActorUpdate {
@@ -848,16 +848,16 @@ fn dropped_work_report_includes_generation_and_sequence_range() {
 fn telegram_session_context_preserves_the_full_key() {
     let key = ConversationKey::Telegram {
         chat_id: 10,
-        message_thread_id: Some(20),
+        message_thread_id: 20,
     };
     assert_eq!(
         session_context(&key),
-        Some(SessionContext {
+        SessionContext {
             chat_id: 10,
-            message_thread_id: Some(20),
-        })
+            message_thread_id: 20,
+        }
     );
-    assert_eq!(chat_key(&key).as_deref(), Some("10::20"));
+    assert_eq!(chat_key(&key), "10::20");
 }
 
 #[test]

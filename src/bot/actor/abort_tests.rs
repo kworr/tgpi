@@ -162,7 +162,7 @@ async fn run_active_abort_case(fail_state_query: bool, idle_after_submit: bool) 
     let dir = tempfile::TempDir::new().expect("temp dir");
     let key = ConversationKey::Telegram {
         chat_id: 10,
-        message_thread_id: Some(20),
+        message_thread_id: 20,
     };
     let (prompt_tx, prompt_rx) = mpsc::bounded(10);
     let (prompt_started_tx, prompt_started_rx) = mpsc::bounded(1);

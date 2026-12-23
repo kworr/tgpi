@@ -7,7 +7,7 @@ use super::*;
 fn key() -> ConversationKey {
     ConversationKey::Telegram {
         chat_id: 10,
-        message_thread_id: Some(20),
+        message_thread_id: 20,
     }
 }
 
@@ -28,11 +28,11 @@ fn conversation_key_includes_chat_and_thread() {
     let first = key();
     let other_chat = ConversationKey::Telegram {
         chat_id: 11,
-        message_thread_id: Some(20),
+        message_thread_id: 20,
     };
     let other_thread = ConversationKey::Telegram {
         chat_id: 10,
-        message_thread_id: Some(21),
+        message_thread_id: 21,
     };
     assert_ne!(first, other_chat);
     assert_ne!(first, other_thread);
@@ -391,7 +391,7 @@ fn public_outgoing_channel_is_independent_per_key() {
         let first_key = key();
         let second_key = ConversationKey::Telegram {
             chat_id: 11,
-            message_thread_id: Some(20),
+            message_thread_id: 20,
         };
         router
             .handle()

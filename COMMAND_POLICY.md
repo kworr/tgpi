@@ -2,7 +2,7 @@
 
 This table records the policies approved for the Stage 4 actor migration. Authorization happens in the update handler before an actor is created. Actors receive authorized data only. LongPoll and the handler do not wait for Pi or Telegram I/O; outbound requests go through Router or an outbound worker.
 
-Conversation identity is the full `(chat_id, message_thread_id)` key. General-topic and no-thread mappings stay unchanged.
+Conversation identity is the full `(chat_id, thread_id)` key with a concrete internal `ThreadId`. General has canonical ID `1`. Private chats are ignored; non-forum groups are rejected before actor creation. Telegram adapters may still use an optional wire field for General.
 
 | Input | Idle actor | Running actor | Execution and ordering |
 |---|---|---|---|
@@ -27,7 +27,7 @@ Conversation identity is the full `(chat_id, message_thread_id)` key. General-to
 - Post partial answer text once before an error, then clear the turn buffer.
 - Timeouts clean up only resources owned by the timed-out operation. RPC response timeout removes only its pending waiter and ignores late responses; queued writes are skipped. Signal an RPC child's own process group only when its in-flight or partial write makes continued use unsafe, never the caller or sibling groups. CLI EOF, turn, abort, and dispose paths use bounded waits, then kill and reap only their own process tree.
 - On detected RPC process failure, report that the current update and RPC-queued steering will not be replayed, then attempt session removal and recreation at most three times. Actor-local pending updates remain queued. A successful restart restores the durable session path and continues without replaying partial work. New session paths are persisted even when status messages are disabled.
-- After the third failed restart attempt, the actor reports `Failed`. Router reports the failure to the same chat's General topic (`message_thread_id=None`). If Telegram delivery fails, stderr is the fallback visible report and recovery proceeds.
+- After the third failed restart attempt, the actor reports `Failed`. Router reports the failure to the same chat's General topic (canonical thread ID `1`). If Telegram delivery fails, stderr is the fallback visible report and recovery proceeds.
 - The first eligible conversation consumes the configured bootstrap `pi_session_path`; later conversations use their stored paths.
 - Do not use a Router-held receiver clone in the initial actor implementation. Abnormal update loss requires a visible error first.
 - Reactions are cleared at the end of the overall agent run, not between steering turns. Reaction IDs are shared across normal completion, `/abort`, actor stop, and Router recovery; concurrent cleanup sends at most one clear request.

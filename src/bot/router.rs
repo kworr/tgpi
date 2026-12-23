@@ -11,6 +11,8 @@ use log::{info, warn};
 use smol::channel as mpsc;
 use smol::prelude::*;
 
+use crate::conversation::ThreadId;
+
 mod context;
 mod recovery;
 mod outbound;
@@ -25,7 +27,7 @@ const TASK_GRACE: Duration = Duration::from_secs(1);
 pub enum ConversationKey {
     Telegram {
         chat_id: i64,
-        message_thread_id: Option<i32>,
+        message_thread_id: ThreadId,
     },
 }
 

@@ -80,27 +80,24 @@ pub async fn run(
     Actor { ctx, bot, state }.event_loop(rx).await;
 }
 
-pub(crate) fn session_context(key: &ConversationKey) -> Option<SessionContext> {
+pub(crate) fn session_context(key: &ConversationKey) -> SessionContext {
     match key {
         ConversationKey::Telegram {
             chat_id,
             message_thread_id,
-        } => Some(SessionContext {
+        } => SessionContext {
             chat_id: *chat_id,
             message_thread_id: *message_thread_id,
-        }),
+        },
     }
 }
 
-pub(crate) fn chat_key(key: &ConversationKey) -> Option<state::ChatKey> {
+pub(crate) fn chat_key(key: &ConversationKey) -> state::ChatKey {
     match key {
         ConversationKey::Telegram {
             chat_id,
             message_thread_id,
-        } => Some(state::chat_key(
-            *chat_id,
-            message_thread_id.map(i64::from),
-        )),
+        } => state::chat_key(*chat_id, *message_thread_id),
     }
 }
 
@@ -202,9 +199,8 @@ impl Actor {
             &pending,
         );
         drop(running);
-        if let Some(key) = chat_key(self.ctx.key()) {
-            handler::clear_tracked_reaction(&self.bot, &self.state.chat_state, &key).await;
-        }
+        let key = chat_key(self.ctx.key());
+        handler::clear_tracked_reaction(&self.bot, &self.state.chat_state, &key).await;
         self.report_dropped(dropped).await;
         self.ctx.exited(latest_seq).await;
     }
@@ -255,9 +251,8 @@ impl Actor {
         let dispatch_gate = prompt_gate.clone();
         let future = async move {
             let result = dispatch_work(&bot, &state, update.payload, dispatch_gate).await;
-            if let Some(chat_key) = chat_key(&key) {
-                handler::clear_tracked_reaction(&bot, &state.chat_state, &chat_key).await;
-            }
+            let chat_key = chat_key(&key);
+            handler::clear_tracked_reaction(&bot, &state.chat_state, &chat_key).await;
             if context.is_stopped() {
                 return;
             }
@@ -272,7 +267,6 @@ impl Actor {
                 }
             };
             if rpc_error.is_none()
-                && let Some(session_ctx) = session_ctx.clone()
                 && let Some(session) = state.sessions.get(&session_ctx).await
             {
                 match session.is_running().await {
@@ -297,7 +291,7 @@ impl Actor {
             if let Err(report_error) = transport::send_error(
                 &bot,
                 *chat_id,
-                message_thread_id.map(i64::from),
+                transport::thread_field(*message_thread_id),
                 &report,
             )
             .await
@@ -311,10 +305,6 @@ impl Actor {
                 return;
             }
 
-            let Some(session_ctx) = session_ctx else {
-                context.failed(seq, error.to_string()).await;
-                return;
-            };
             match recovery::restart(&state, &session_ctx).await {
                 Ok(()) => {
                     info!("RPC restarted: key={key:?} generation={generation}; current update and RPC-queued steering were not replayed");
@@ -463,7 +453,7 @@ impl Actor {
         transport::send_error(
             &self.bot,
             *chat_id,
-            message_thread_id.map(i64::from),
+            transport::thread_field(*message_thread_id),
             &format!("❌ {reason}"),
         )
         .await
@@ -471,7 +461,7 @@ impl Actor {
     }
 
     async fn session(&self) -> Option<Arc<dyn PiSession>> {
-        let ctx = session_context(self.ctx.key())?;
+        let ctx = session_context(self.ctx.key());
         self.state.sessions.get(&ctx).await
     }
 
@@ -505,18 +495,14 @@ impl Actor {
         if update_message(update).is_none() {
             return false;
         }
-        let Some(key) = chat_key(self.ctx.key()) else {
-            return false;
-        };
+        let key = chat_key(self.ctx.key());
         self.state.chat_state.has_search_reply(&key).await
     }
 
     async fn abort(&self, message: &Message, prompt_gate: &PromptGate) {
         let submitted = prompt_gate.cancel();
         let key = chat_key(self.ctx.key());
-        if let Some(key) = &key {
-            self.state.chat_state.cancel_search_reply(key).await;
-        }
+        self.state.chat_state.cancel_search_reply(&key).await;
         let session = self.abort_session().await;
         let result = match &session {
             AbortSession::Active(session) | AbortSession::Unknown(session) => {
@@ -567,9 +553,8 @@ impl Actor {
     }
 
     async fn busy(&self, message: &Message, command: Command) {
-        if let Some(key) = chat_key(self.ctx.key()) {
-            self.state.chat_state.cancel_search_reply(&key).await;
-        }
+        let key = chat_key(self.ctx.key());
+        self.state.chat_state.cancel_search_reply(&key).await;
         if self.ctx.is_stopped() {
             return;
         }

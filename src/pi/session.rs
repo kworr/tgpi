@@ -6,19 +6,18 @@ use std::sync::{
 
 use smol::channel as mpsc;
 
-/// Identifies a Telegram chat context that owns a Pi session.
+pub use crate::conversation::{GENERAL_THREAD_ID, ThreadId};
+
+/// Identifies a Telegram forum topic that owns a Pi session.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct SessionContext {
     pub chat_id: i64,
-    pub message_thread_id: Option<i32>,
+    pub message_thread_id: ThreadId,
 }
 
 impl std::fmt::Display for SessionContext {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.message_thread_id {
-            Some(tid) => write!(f, "{}::{}", self.chat_id, tid),
-            None => write!(f, "{}", self.chat_id),
-        }
+        write!(f, "{}::{}", self.chat_id, self.message_thread_id)
     }
 }
 
@@ -293,6 +292,22 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+
+    #[test]
+    fn session_context_always_displays_a_canonical_thread() {
+        let general = SessionContext {
+            chat_id: 10,
+            message_thread_id: GENERAL_THREAD_ID,
+        };
+        let topic = SessionContext {
+            chat_id: 10,
+            message_thread_id: 20,
+        };
+
+        assert_eq!(GENERAL_THREAD_ID, 1);
+        assert_eq!(general.to_string(), "10::1");
+        assert_eq!(topic.to_string(), "10::20");
+    }
 
     #[test]
     fn prompt_gate_cancel_reports_whether_submission_won() {

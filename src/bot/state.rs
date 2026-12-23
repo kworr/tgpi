@@ -3,6 +3,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::conversation::{GENERAL_THREAD_ID, ThreadId};
 use crate::pi::session::SessionContext;
 
 /// Key identifying a unique Telegram conversation context.
@@ -12,26 +13,24 @@ pub type ChatKey = String;
 /// How long a search prompt waits for one user text message.
 const SEARCH_REPLY_TTL: Duration = Duration::from_secs(60 * 60);
 
-/// Build a chat key from chat ID and optional message thread ID.
-pub fn chat_key(chat_id: i64, message_thread_id: Option<i64>) -> ChatKey {
-    match message_thread_id {
-        Some(tid) => format!("{chat_id}::{tid}"),
-        None => chat_id.to_string(),
-    }
+/// Build a canonical chat key. Telegram adapters may still supply `None` for
+/// General; internal session contexts always contain a concrete thread ID.
+pub fn chat_key(
+    chat_id: i64,
+    message_thread_id: impl Into<Option<ThreadId>>,
+) -> ChatKey {
+    let thread_id = message_thread_id.into().unwrap_or(GENERAL_THREAD_ID);
+    format!("{chat_id}::{thread_id}")
 }
 
-/// Convert a chat key to a session context.
+/// Convert an internal or legacy chat key to a session context.
 pub fn chat_key_to_context(key: &ChatKey) -> SessionContext {
-    if let Some((chat_str, thread_str)) = key.split_once("::") {
-        SessionContext {
-            chat_id: chat_str.parse().unwrap_or(0),
-            message_thread_id: thread_str.parse().ok(),
-        }
-    } else {
-        SessionContext {
-            chat_id: key.parse().unwrap_or(0),
-            message_thread_id: None,
-        }
+    let (chat_str, thread_str) = key.split_once("::").unwrap_or((key.as_str(), "1"));
+    SessionContext {
+        chat_id: chat_str.parse().expect("valid chat ID in internal chat key"),
+        message_thread_id: thread_str
+            .parse()
+            .expect("valid thread ID in internal chat key"),
     }
 }
 
@@ -175,6 +174,20 @@ mod tests {
             assert!(!state.has_search_reply(&first).await);
             assert!(!state.take_search_reply(&first).await);
         });
+    }
+
+    #[test]
+    fn chat_key_always_contains_a_canonical_thread() {
+        assert_eq!(chat_key(10, 20), "10::20");
+        assert_eq!(chat_key(10, None), "10::1");
+        assert_eq!(chat_key(10, Some(20)), "10::20");
+
+        let general = chat_key_to_context(&chat_key(10, None));
+        assert_eq!(general.chat_id, 10);
+        assert_eq!(general.message_thread_id, GENERAL_THREAD_ID);
+
+        let legacy_general = chat_key_to_context(&"10".to_string());
+        assert_eq!(legacy_general.message_thread_id, GENERAL_THREAD_ID);
     }
 
     #[test]

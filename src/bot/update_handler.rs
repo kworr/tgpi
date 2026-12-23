@@ -6,13 +6,24 @@ use serde_json::Value;
 use tgbot::api::Client;
 use tgbot::handler::UpdateHandler;
 use tgbot::types::{
-    CallbackQuery, MaybeInaccessibleMessage, Message, Update, UpdateType,
+    CallbackQuery, Chat, MaybeInaccessibleMessage, Message, Update, UpdateType,
 };
+
+use crate::conversation::GENERAL_THREAD_ID;
 
 use super::actor::BotUpdate;
 use super::handler::HandlerState;
 use super::router::{ConversationKey, OutgoingAction, RouterHandle, UpdateError};
 use super::{commands, status, tg, transport};
+
+#[derive(Debug, PartialEq, Eq)]
+enum ChatRejection {
+    Private,
+    Unsupported(&'static str),
+}
+
+const FORUM_REQUIRED: &str =
+    "❌ tgpi requires a forum supergroup. Enable Topics in group settings and grant the bot can_manage_topics.";
 
 #[derive(Clone)]
 pub(crate) struct BotHandler {
@@ -50,25 +61,25 @@ impl BotHandler {
             return;
         }
 
+        let key = match conversation_key(&message.chat, tg::thread_id(&message)) {
+            Ok(key) => key,
+            Err(ChatRejection::Private) => return,
+            Err(ChatRejection::Unsupported(reason)) => {
+                self.send_message_error(&message, None, reason).await;
+                return;
+            }
+        };
+
         if let Some(pinned) = tg::pinned_message_id(&message) {
-            let key = conversation_key(tg::chat_id(&message), tg::thread_id(&message)).ok();
             let bot = self.tg.clone();
             let state = self.state.clone();
-            self.outgoing(key, async move {
+            self.outgoing(Some(key), async move {
                 status::drop_pin_notice(&bot, &state, &message, pinned).await;
                 Ok(Value::Null)
             })
             .await;
             return;
         }
-
-        let key = match conversation_key(tg::chat_id(&message), tg::thread_id(&message)) {
-            Ok(key) => key,
-            Err(reason) => {
-                self.send_message_error(&message, None, &reason).await;
-                return;
-            }
-        };
         let update = if tg::topic_name(&message).is_some() {
             BotUpdate::TopicName(message)
         } else if let Some(command) =
@@ -107,20 +118,26 @@ impl BotHandler {
                 })
                 .await;
             }
-            Err(reason) => self.reject_callback(query, None, &reason).await,
+            Err(ChatRejection::Private) => {
+                self.reject_callback(query, None, "❌ Private chats are not supported.")
+                    .await;
+            }
+            Err(ChatRejection::Unsupported(reason)) => {
+                self.reject_callback(query, None, reason).await;
+            }
         }
     }
 
     async fn callback_key(
         &self,
         query: &CallbackQuery,
-    ) -> Result<Option<ConversationKey>, String> {
+    ) -> Result<Option<ConversationKey>, ChatRejection> {
         let Some(message) = query.message.as_ref() else {
             return Ok(None);
         };
         match message {
             MaybeInaccessibleMessage::Message(message) => {
-                conversation_key(tg::chat_id(message), tg::thread_id(message)).map(Some)
+                conversation_key(&message.chat, tg::thread_id(message)).map(Some)
             }
             MaybeInaccessibleMessage::InaccessibleMessage(message) => {
                 let chat_id = i64::from(message.chat.get_id());
@@ -130,7 +147,7 @@ impl BotHandler {
                     .get(chat_id, message.message_id)
                     .await;
                 let thread_id = cached.as_ref().and_then(|picker| picker.thread_id);
-                conversation_key(chat_id, thread_id).map(Some)
+                conversation_key(&message.chat, thread_id).map(Some)
             }
         }
     }
@@ -167,7 +184,7 @@ impl BotHandler {
         } = &key;
         let bot = self.tg.clone();
         let chat_id = *chat_id;
-        let thread_id = message_thread_id.map(i64::from);
+        let thread_id = transport::thread_field(*message_thread_id);
         self.outgoing(Some(key), async move {
             transport::send_error(&bot, chat_id, thread_id, &reason)
                 .await
@@ -178,7 +195,7 @@ impl BotHandler {
     }
 
     async fn reject_message(&self, message: &Message) {
-        let key = conversation_key(tg::chat_id(message), tg::thread_id(message)).ok();
+        let key = conversation_key(&message.chat, tg::thread_id(message)).ok();
         let bot = self.tg.clone();
         let chat_id = tg::chat_id(message);
         let thread_id = tg::thread_id(message);
@@ -248,34 +265,97 @@ impl UpdateHandler for BotHandler {
 }
 
 fn conversation_key(
-    chat_id: i64,
+    chat: &Chat,
     thread_id: Option<i64>,
-) -> Result<ConversationKey, String> {
-    let message_thread_id = thread_id
-        .map(|thread| {
-            i32::try_from(thread)
-                .map_err(|_| format!("Telegram thread ID is out of range: {thread}"))
-        })
-        .transpose()?;
-    Ok(ConversationKey::Telegram {
-        chat_id,
-        message_thread_id,
-    })
+) -> Result<ConversationKey, ChatRejection> {
+    let chat_id = i64::from(chat.get_id());
+    match chat {
+        Chat::Private(_) => Err(ChatRejection::Private),
+        Chat::Supergroup(group) if group.is_forum == Some(true) => {
+            let message_thread_id = thread_id.unwrap_or(GENERAL_THREAD_ID);
+            if message_thread_id <= 0 {
+                return Err(ChatRejection::Unsupported("❌ Invalid Telegram thread ID."));
+            }
+            Ok(ConversationKey::Telegram {
+                chat_id,
+                message_thread_id,
+            })
+        }
+        Chat::Channel(_) | Chat::Group(_) | Chat::Supergroup(_) => {
+            Err(ChatRejection::Unsupported(FORUM_REQUIRED))
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
+    fn message(chat: serde_json::Value, thread_id: Option<i64>) -> Message {
+        let mut value = json!({
+            "message_id": 1,
+            "date": 1_700_000_000,
+            "chat": chat,
+            "from": {"id": 5, "is_bot": false, "first_name": "A"},
+            "text": "hello"
+        });
+        if let Some(thread_id) = thread_id {
+            value["message_thread_id"] = json!(thread_id);
+        }
+        serde_json::from_value(value).expect("valid message")
+    }
+
+    fn supergroup(is_forum: bool) -> serde_json::Value {
+        json!({"id": -1001, "type": "supergroup", "title": "T", "is_forum": is_forum})
+    }
+
     #[test]
-    fn conversation_key_preserves_chat_and_thread() {
+    fn forum_general_and_topics_use_canonical_thread_ids() {
+        let general = message(supergroup(true), None);
         assert_eq!(
-            conversation_key(10, Some(20)).expect("conversation key"),
-            ConversationKey::Telegram {
-                chat_id: 10,
-                message_thread_id: Some(20),
-            }
+            conversation_key(&general.chat, tg::thread_id(&general)),
+            Ok(ConversationKey::Telegram {
+                chat_id: -1001,
+                message_thread_id: GENERAL_THREAD_ID,
+            })
         );
-        assert!(conversation_key(10, Some(i64::from(i32::MAX) + 1)).is_err());
+
+        let topic = message(supergroup(true), Some(20));
+        assert_eq!(
+            conversation_key(&topic.chat, tg::thread_id(&topic)),
+            Ok(ConversationKey::Telegram {
+                chat_id: -1001,
+                message_thread_id: 20,
+            })
+        );
+    }
+
+    #[test]
+    fn private_and_non_forum_chats_never_create_conversation_keys() {
+        let private = message(
+            json!({"id": 10, "type": "private", "first_name": "A"}),
+            None,
+        );
+        assert_eq!(
+            conversation_key(&private.chat, tg::thread_id(&private)),
+            Err(ChatRejection::Private)
+        );
+
+        let non_forum = message(supergroup(false), None);
+        assert!(matches!(
+            conversation_key(&non_forum.chat, tg::thread_id(&non_forum)),
+            Err(ChatRejection::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn invalid_forum_thread_ids_are_rejected() {
+        let invalid = message(supergroup(true), Some(0));
+        assert!(matches!(
+            conversation_key(&invalid.chat, tg::thread_id(&invalid)),
+            Err(ChatRejection::Unsupported(_))
+        ));
     }
 }
