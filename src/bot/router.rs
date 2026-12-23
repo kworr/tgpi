@@ -11,7 +11,7 @@ use log::{info, warn};
 use smol::channel as mpsc;
 use smol::prelude::*;
 
-use crate::conversation::ThreadId;
+use crate::conversation::{GENERAL_THREAD_ID, ThreadId};
 
 mod context;
 mod recovery;
@@ -29,6 +29,20 @@ pub enum ConversationKey {
         chat_id: i64,
         message_thread_id: ThreadId,
     },
+}
+
+impl ConversationKey {
+    pub fn thread_id(&self) -> ThreadId {
+        match self {
+            Self::Telegram {
+                message_thread_id, ..
+            } => *message_thread_id,
+        }
+    }
+
+    pub fn is_general(&self) -> bool {
+        self.thread_id() == GENERAL_THREAD_ID
+    }
 }
 
 #[derive(Debug)]

@@ -5,7 +5,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use crate::config::TgpiConfig;
-use crate::error::Result;
+use crate::conversation::GENERAL_THREAD_ID;
+use crate::error::{Result, TgpiError};
 use crate::pi::rpc_session::RpcSession;
 use crate::pi::session::{PiSession, SessionContext, SessionInfo};
 use crate::store::ChatStore;
@@ -19,9 +20,13 @@ pub(crate) type SessionFactory = dyn Fn(
     + Send
     + Sync;
 
+fn general_session_error() -> TgpiError {
+    TgpiError::PiSession("General topic cannot own a session".to_string())
+}
+
 /// Manages per-chat Pi sessions.
 ///
-/// Each Telegram chat (identified by `SessionContext`) gets its own
+/// Each Telegram forum topic (identified by `SessionContext`) gets its own
 /// `PiSession` wrapping a Pi agent instance.
 #[derive(Clone)]
 pub struct SessionRegistry {
@@ -84,6 +89,9 @@ impl SessionRegistry {
 
     /// Get an existing session or create a new one for the given context.
     pub async fn get_or_create(&self, ctx: &SessionContext) -> Result<Arc<dyn PiSession>> {
+        if ctx.message_thread_id == GENERAL_THREAD_ID {
+            return Err(general_session_error());
+        }
         if let Some(session) = self.get(ctx).await {
             return Ok(session);
         }
@@ -124,6 +132,9 @@ impl SessionRegistry {
 
     /// Get an existing session without creating one.
     pub async fn get(&self, ctx: &SessionContext) -> Option<Arc<dyn PiSession>> {
+        if ctx.message_thread_id == GENERAL_THREAD_ID {
+            return None;
+        }
         self.inner.read().await.sessions.get(ctx).cloned()
     }
 
@@ -141,6 +152,9 @@ impl SessionRegistry {
     /// restoring the chat's previous stored session. The per-chat initialization
     /// lock prevents a concurrent lookup from reinserting the old session.
     pub async fn create_new(&self, ctx: &SessionContext) -> Result<Arc<dyn PiSession>> {
+        if ctx.message_thread_id == GENERAL_THREAD_ID {
+            return Err(general_session_error());
+        }
         let initializing = self.initialization_lock(ctx).await;
         let _initializing = initializing.lock().await;
         let session = (self.factory)(self.config.clone(), ctx.clone(), None).await?;
@@ -165,6 +179,9 @@ impl SessionRegistry {
 
     /// Remove a session for the given context.
     pub async fn remove(&self, ctx: &SessionContext) {
+        if ctx.message_thread_id == GENERAL_THREAD_ID {
+            return;
+        }
         let initializing = self.initialization_lock(ctx).await;
         let _initializing = initializing.lock().await;
         let session = self.inner.write().await.sessions.remove(ctx);
@@ -236,6 +253,60 @@ mod tests {
     }
 
     #[test]
+    fn general_never_creates_or_restores_a_session() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let session_path = dir.path().join("session.jsonl");
+        std::fs::write(&session_path, "").expect("write session");
+        let store = Arc::new(ChatStore::load(dir.path().join("state.toml")));
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let factory_calls = calls.clone();
+        let factory: Arc<SessionFactory> = Arc::new(move |_, _, _| {
+            let calls = factory_calls.clone();
+            Box::pin(async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Err(crate::error::TgpiError::PiProcess(
+                    "unexpected factory call".to_string(),
+                ))
+            })
+        });
+        let registry =
+            SessionRegistry::with_factory(test_config(dir.path()), store.clone(), factory);
+        let general = SessionContext {
+            chat_id: 1,
+            message_thread_id: crate::conversation::GENERAL_THREAD_ID,
+        };
+
+        smol::block_on(async {
+            for key in ["1", "1::1"] {
+                store
+                    .update(key, |chat| {
+                        chat.session_path = Some(session_path.clone());
+                    })
+                    .await
+                    .expect("seed General binding");
+            }
+
+            let get_error = registry
+                .get_or_create(&general)
+                .await
+                .err()
+                .expect("General get_or_create must fail");
+            let create_error = registry
+                .create_new(&general)
+                .await
+                .err()
+                .expect("General create_new must fail");
+
+            assert!(get_error.to_string().contains("General"), "{get_error}");
+            assert!(
+                create_error.to_string().contains("General"),
+                "{create_error}"
+            );
+            assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+        });
+    }
+
+    #[test]
     fn session_creation_persists_path_for_restart() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let session_path = dir.path().join("session.jsonl");
@@ -264,7 +335,7 @@ mod tests {
         );
         let ctx = SessionContext {
             chat_id: 1,
-            message_thread_id: crate::pi::session::GENERAL_THREAD_ID,
+            message_thread_id: 20,
         };
 
         smol::block_on(async {
@@ -321,7 +392,7 @@ mod tests {
                 first_registry
                     .get_or_create(&SessionContext {
                         chat_id: 1,
-                        message_thread_id: crate::pi::session::GENERAL_THREAD_ID,
+                        message_thread_id: 20,
                     })
                     .await
             });
@@ -333,7 +404,7 @@ mod tests {
                         registry
                             .get_or_create(&SessionContext {
                                 chat_id: 2,
-                                message_thread_id: crate::pi::session::GENERAL_THREAD_ID,
+                                message_thread_id: 20,
                             })
                             .await,
                     )

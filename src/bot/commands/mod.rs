@@ -6,7 +6,10 @@ pub mod tree;
 use std::sync::Arc;
 
 use tgbot::api::Client;
-use tgbot::types::{BotCommand, Message, SetBotCommands, TextEntity};
+use tgbot::types::{
+    BotCommand, KeyboardButton, Message, ReplyKeyboardMarkup, ReplyMarkup, SetBotCommands,
+    TextEntity,
+};
 
 use crate::bot::handler::HandlerState;
 use crate::bot::tg;
@@ -16,7 +19,7 @@ use crate::pi::session::PromptGate;
 /// All tgpi bot commands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Command {
-    /// Welcome & session info
+    /// General command keyboard
     Start,
     Help,
     New,
@@ -33,7 +36,7 @@ impl Command {
     /// Every command with the description shown in Telegram's command menu.
     pub fn all() -> &'static [(Command, &'static str, &'static str)] {
         &[
-            (Command::Start, "start", "Welcome & session info"),
+            (Command::Start, "start", "Show command keyboard"),
             (Command::Help, "help", "Show usage guide"),
             (Command::New, "new", "Create a new session"),
             (Command::Sessions, "sessions", "List and switch sessions"),
@@ -105,7 +108,8 @@ pub async fn dispatch(
     prompt_gate: Arc<PromptGate>,
 ) -> crate::error::Result<()> {
     match cmd {
-        Command::Start | Command::Help => send_welcome(bot, msg, state).await?,
+        Command::Start => {}
+        Command::Help => send_help(bot, msg).await?,
         Command::New => sessions::cmd_new(bot, msg, state).await?,
         Command::Sessions => sessions::cmd_sessions(bot, msg, state).await?,
         Command::Handback => sessions::cmd_handback(bot, msg, state).await?,
@@ -122,45 +126,61 @@ pub async fn dispatch(
     Ok(())
 }
 
-/// Send the welcome / help message with current session info.
-async fn send_welcome(
-    bot: &Client,
-    msg: &Message,
-    state: &HandlerState,
-) -> crate::error::Result<()> {
-    let mut text = String::from(
-        "👋 <b>Welcome to tgpi</b>\n\n\
-         Telegram bridge for the Pi coding agent.\n\n",
-    );
-
-    // Show current session info if exists
-    let ctx = crate::bot::state::chat_key_to_context(&crate::bot::state::chat_key(
+/// Show the General control keyboard without creating a session.
+pub async fn send_general_start(bot: &Client, msg: &Message) -> crate::error::Result<()> {
+    transport::send_in_with_markup(
+        bot,
         tg::chat_id(msg),
         tg::thread_id(msg),
-    ));
-    if let Ok(session) = state.sessions.get_or_create(&ctx).await {
-        let info = session.info();
-        text.push_str(&format!(
-            "📌 <b>Current session:</b> <code>{}</code>\n\n",
-            info.session_id
-        ));
-    }
-
-    text.push_str(
-        "<b>Commands:</b>\n\
-         /new — Create a new session\n\
-         /sessions — List and switch sessions\n\
-         /handback — Resume session in terminal\n\
-         /model — Switch AI model\n\
-         /tree — View conversation tree\n\
-         /context — Show context window usage\n\
-         /retry — Re-send last prompt\n\
-         /abort — Cancel running operation\n\
-         /help — Show this message\n\n\
-         Send me a text message, voice note, or photo to interact with Pi.",
-    );
-
-    transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), text).await?;
-
+        "👋 <b>Welcome to tgpi</b>\n\nChoose a command:",
+        general_keyboard(),
+    )
+    .await?;
     Ok(())
+}
+
+/// Render the same static help in General and forum topics.
+pub async fn send_help(bot: &Client, msg: &Message) -> crate::error::Result<()> {
+    transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), help_text()).await?;
+    Ok(())
+}
+
+fn general_keyboard() -> ReplyMarkup {
+    ReplyKeyboardMarkup::from(vec![vec![KeyboardButton::new("/help")]])
+        .with_resize_keyboard(true)
+        .with_is_persistent(true)
+        .into()
+}
+
+fn help_text() -> &'static str {
+    "<b>General:</b>\n\
+     /help — Show this help\n\n\
+     <b>Forum topics:</b>\n\
+     /new — Create a fresh session\n\
+     /model — Switch this session's model\n\
+     /retry — Re-send the last prompt\n\
+     /abort — Cancel the running operation\n\
+     /context — Show context window usage\n\
+     /tree — View the conversation tree\n\
+     /handback — Resume this session in the terminal\n\n\
+     Send text, voice, or photo only in a forum topic."
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn general_keyboard_is_persistent_and_help_has_no_session_lookup() {
+        let markup = serde_json::to_value(general_keyboard()).expect("serialize keyboard");
+        assert_eq!(markup["is_persistent"], true);
+        assert_eq!(markup["resize_keyboard"], true);
+        assert_eq!(markup["keyboard"][0][0]["text"], "/help");
+        assert!(markup["keyboard"][1].is_null());
+
+        let help = help_text();
+        assert!(!help.contains("Current session"));
+        assert!(help.contains("/new"));
+        assert!(help.contains("General"));
+    }
 }

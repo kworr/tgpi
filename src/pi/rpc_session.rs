@@ -559,7 +559,7 @@ mod tests {
             };
             let ctx = SessionContext {
                 chat_id: 1,
-                message_thread_id: crate::pi::session::GENERAL_THREAD_ID,
+                message_thread_id: 20,
             };
             let session = RpcSession::with_client(
                 options,
@@ -653,7 +653,7 @@ mod tests {
                     options,
                     SessionContext {
                         chat_id: 1,
-                        message_thread_id: crate::pi::session::GENERAL_THREAD_ID,
+                        message_thread_id: 20,
                     },
                     dir.path().to_path_buf(),
                     Duration::from_secs(1),
@@ -722,7 +722,7 @@ mod tests {
                 options,
                 SessionContext {
                     chat_id: 1,
-                    message_thread_id: crate::pi::session::GENERAL_THREAD_ID,
+                    message_thread_id: 20,
                 },
                 dir.path().to_path_buf(),
                 Duration::from_millis(20),
@@ -766,7 +766,7 @@ mod tests {
                 },
                 SessionContext {
                     chat_id: 1,
-                    message_thread_id: crate::pi::session::GENERAL_THREAD_ID,
+                    message_thread_id: 20,
                 },
                 dir.path().to_path_buf(),
                 Duration::from_secs(1),
@@ -803,7 +803,7 @@ mod tests {
                     },
                     SessionContext {
                         chat_id: 1,
-                        message_thread_id: crate::pi::session::GENERAL_THREAD_ID,
+                        message_thread_id: 20,
                     },
                     dir.path().to_path_buf(),
                     Duration::from_secs(1),

@@ -31,7 +31,7 @@ fn test_session(dir: &Path) -> CliSession {
         }),
         ctx: SessionContext {
             chat_id: 1,
-            message_thread_id: crate::pi::session::GENERAL_THREAD_ID,
+            message_thread_id: 20,
         },
         session_path: dir.join("session.jsonl"),
         workspace: dir.to_path_buf(),

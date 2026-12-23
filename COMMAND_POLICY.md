@@ -4,6 +4,8 @@ This table records the policies approved for the Stage 4 actor migration. Author
 
 Conversation identity is the full `(chat_id, thread_id)` key with a concrete internal `ThreadId`. General has canonical ID `1`. Private chats are ignored; non-forum groups are rejected before actor creation. Telegram adapters may still use an optional wire field for General.
 
+General is control-only and cannot own a session. At this stage `/start` shows a persistent keyboard and `/help` renders static help. Other General commands are rejected, ordinary inputs are ignored, and callbacks are answered with a rejection. Topic `/start` is ignored before actor creation.
+
 | Input | Idle actor | Running actor | Execution and ordering |
 |---|---|---|---|
 | Ordinary text | Start with RPC `prompt` | RPC `steer` | Actor reads inbox during the run. Pi delivers steering after the current tool batch, default `one-at-a-time`. |
@@ -12,7 +14,8 @@ Conversation identity is the full `(chat_id, thread_id)` key with a concrete int
 | `/abort` | Report nothing to abort, or follow current idle behavior | Immediate control | Send `clear_queue`, then `abort`; do not wait for the current turn. Old steering must not run afterward. |
 | `/new` | Create a fresh session with RPC `new_session` | Reject immediately with an explicit agent-busy response | Never queue a fresh-session request behind a running turn. Persist the new durable path and reset actor-owned outgoing state. |
 | `/retry` | Re-send the last prompt with RPC `prompt` | Reject immediately with an explicit agent-busy response | Never queue a retry behind a running turn. |
-| `/start`, `/help` | Render welcome/session information | Queue in the actor inbox | Execute at the next idle boundary in sequence order. No generic `Still processing` reply. |
+| `/start` | General: show persistent keyboard. Topic: ignore before actor creation | Ignore | No session lookup. |
+| `/help` | Render the same static help in General and topics | Queue in the actor inbox | Execute at the next idle boundary. No session lookup. |
 | `/sessions`, `/handback` | List/switch sessions using RPC session commands where equivalent | Queue in the actor inbox | Execute at the next idle boundary. Persist selected session path and refresh session/status state. |
 | `/model` | Open picker; catalog refresh remains a serialized one-shot operation | Queue in the actor inbox | Execute at the next idle boundary. Picker generations, refresh state, and retired tombstones remain shared across idle actor replacement. |
 | `/tree`, `/context` | Use RPC `get_tree`, `get_session_stats`, `get_state`, or file-based equivalents | Queue in the actor inbox | Execute at the next idle boundary. Do not read a running session file when RPC provides the same data. |

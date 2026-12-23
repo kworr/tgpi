@@ -22,6 +22,15 @@ enum ChatRejection {
     Unsupported(&'static str),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlAction {
+    Route,
+    Ignore,
+    GeneralStart,
+    GeneralHelp,
+    GeneralReject,
+}
+
 const FORUM_REQUIRED: &str =
     "❌ tgpi requires a forum supergroup. Enable Topics in group settings and grant the bot can_manage_topics.";
 
@@ -80,11 +89,19 @@ impl BotHandler {
             .await;
             return;
         }
+        let command = commands::Command::parse(&message, self.state.bot_username.as_deref());
+        match control_action(&key, command) {
+            ControlAction::Route => {}
+            ControlAction::Ignore => return,
+            action => {
+                self.dispatch_general(message, action).await;
+                return;
+            }
+        }
+
         let update = if tg::topic_name(&message).is_some() {
             BotUpdate::TopicName(message)
-        } else if let Some(command) =
-            commands::Command::parse(&message, self.state.bot_username.as_deref())
-        {
+        } else if let Some(command) = command {
             BotUpdate::Command { message, command }
         } else if tg::is_voice(&message) {
             BotUpdate::Voice(message)
@@ -98,6 +115,42 @@ impl BotHandler {
         self.route(key, update).await;
     }
 
+    async fn dispatch_general(&self, message: Message, action: ControlAction) {
+        match action {
+            ControlAction::GeneralStart => {
+                let bot = self.tg.clone();
+                self.outgoing(None, async move {
+                    commands::send_general_start(&bot, &message)
+                        .await
+                        .map(|_| Value::Null)
+                        .map_err(|error| error.to_string())
+                })
+                .await;
+            }
+            ControlAction::GeneralHelp => {
+                let bot = self.tg.clone();
+                self.outgoing(None, async move {
+                    commands::send_help(&bot, &message)
+                        .await
+                        .map(|_| Value::Null)
+                        .map_err(|error| error.to_string())
+                })
+                .await;
+            }
+            ControlAction::GeneralReject => {
+                self.send_message_error(
+                    &message,
+                    None,
+                    "❌ This command is not available in General.",
+                )
+                .await;
+            }
+            ControlAction::Route | ControlAction::Ignore => {
+                unreachable!("non-General control action")
+            }
+        }
+    }
+
     async fn dispatch_callback(&self, query: CallbackQuery) {
         if !tg::callback_sender_allowed(&query, &self.state.config.telegram_allowed_user_ids) {
             self.reject_callback(query, None, "⛔ You are not authorized.")
@@ -106,6 +159,14 @@ impl BotHandler {
         }
         let key = self.callback_key(&query).await;
         match key {
+            Ok(Some(key)) if key.is_general() => {
+                self.reject_callback(
+                    query,
+                    None,
+                    "❌ General callbacks are not supported yet.",
+                )
+                .await;
+            }
             Ok(Some(key)) => self.route(key, BotUpdate::Callback(query)).await,
             Ok(None) => {
                 let bot = self.tg.clone();
@@ -264,6 +325,21 @@ impl UpdateHandler for BotHandler {
     }
 }
 
+fn control_action(key: &ConversationKey, command: Option<commands::Command>) -> ControlAction {
+    if key.is_general() {
+        return match command {
+            Some(commands::Command::Start) => ControlAction::GeneralStart,
+            Some(commands::Command::Help) => ControlAction::GeneralHelp,
+            Some(_) => ControlAction::GeneralReject,
+            None => ControlAction::Ignore,
+        };
+    }
+    if command == Some(commands::Command::Start) {
+        return ControlAction::Ignore;
+    }
+    ControlAction::Route
+}
+
 fn conversation_key(
     chat: &Chat,
     thread_id: Option<i64>,
@@ -348,6 +424,37 @@ mod tests {
             conversation_key(&non_forum.chat, tg::thread_id(&non_forum)),
             Err(ChatRejection::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn general_control_actions_never_route_to_an_actor() {
+        let general = ConversationKey::Telegram {
+            chat_id: 10,
+            message_thread_id: GENERAL_THREAD_ID,
+        };
+        let topic = ConversationKey::Telegram {
+            chat_id: 10,
+            message_thread_id: 20,
+        };
+
+        assert_eq!(
+            control_action(&general, Some(commands::Command::Start)),
+            ControlAction::GeneralStart
+        );
+        assert_eq!(
+            control_action(&general, Some(commands::Command::Help)),
+            ControlAction::GeneralHelp
+        );
+        assert_eq!(
+            control_action(&general, Some(commands::Command::New)),
+            ControlAction::GeneralReject
+        );
+        assert_eq!(control_action(&general, None), ControlAction::Ignore);
+        assert_eq!(
+            control_action(&topic, Some(commands::Command::Start)),
+            ControlAction::Ignore
+        );
+        assert_eq!(control_action(&topic, None), ControlAction::Route);
     }
 
     #[test]
