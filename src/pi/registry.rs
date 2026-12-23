@@ -10,8 +10,8 @@ use crate::pi::rpc_session::RpcSession;
 use crate::pi::session::{PiSession, SessionContext, SessionInfo};
 use crate::store::ChatStore;
 
-type SessionFuture = Pin<Box<dyn Future<Output = Result<Arc<dyn PiSession>>> + Send>>;
-type SessionFactory = dyn Fn(
+pub(crate) type SessionFuture = Pin<Box<dyn Future<Output = Result<Arc<dyn PiSession>>> + Send>>;
+pub(crate) type SessionFactory = dyn Fn(
         Arc<TgpiConfig>,
         SessionContext,
         Option<std::path::PathBuf>,
@@ -64,7 +64,7 @@ impl SessionRegistry {
         Self::with_factory(config, store, factory)
     }
 
-    fn with_factory(
+    pub(crate) fn with_factory(
         config: Arc<TgpiConfig>,
         store: Arc<ChatStore>,
         factory: Arc<SessionFactory>,

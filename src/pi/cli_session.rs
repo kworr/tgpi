@@ -1,11 +1,11 @@
-use std::path::PathBuf;
-use std::process::Stdio;
+use std::path::{Path, PathBuf};
+use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 use smol::io::{AsyncBufReadExt, BufReader};
-use smol::process::{Child, Command};
+use smol::process::Child;
 use smol::channel as mpsc;
 use smol::lock::Mutex;
 use smol::stream::StreamExt;
@@ -13,7 +13,10 @@ use log::{error, info, warn};
 
 use crate::config::TgpiConfig;
 use crate::error::{Result, TgpiError};
+use crate::pi::process as process_utils;
 use crate::pi::session::*;
+
+const CHILD_STOP_GRACE: Duration = Duration::from_secs(1);
 
 /// Pi session backed by the `pi` CLI subprocess.
 ///
@@ -335,7 +338,7 @@ impl CliSession {
     /// Run a pi CLI command and report process failures consistently.
     async fn run_pi(args: &[&str]) -> Result<std::process::Output> {
         let command = format!("pi {}", args.join(" "));
-        let output = smol::process::Command::new("pi")
+        let output = process_utils::command(Path::new("pi"))
             .args(args.iter().copied())
             .output()
             .await
@@ -369,14 +372,23 @@ impl CliSession {
     ) -> Result<PromptResponse> {
         let pi_bin = which::which("pi")
             .map_err(|_| TgpiError::PiProcess("`pi` CLI not found on PATH".into()))?;
+        self.execute_streaming_with_program(&pi_bin, args, tx).await
+    }
 
+    async fn execute_streaming_with_program(
+        &self,
+        pi_bin: &Path,
+        args: Vec<String>,
+        tx: &mpsc::Sender<PiEvent>,
+    ) -> Result<PromptResponse> {
         info!("spawning pi CLI in streaming mode: session_id={} args={:?}", self.session_id, args);
 
-        let mut cmd = Command::new(&pi_bin);
+        let mut cmd = process_utils::command(pi_bin);
         cmd.args(&args)
             .current_dir(&self.workspace)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .env("PI_SESSION_PATH", &self.session_path);
 
         let model_guard = self.model.lock().await.clone();
@@ -404,7 +416,13 @@ impl CliSession {
             running.as_mut().and_then(|c| c.stderr.take())
         };
 
-        let stdout = stdout.ok_or_else(|| TgpiError::PiProcess("no stdout from pi".into()))?;
+        let Some(stdout) = stdout else {
+            let error = TgpiError::PiProcess("no stdout from pi".to_string());
+            if let Err(cleanup_error) = self.abort().await {
+                warn!("failed to clean up pi after stdout error: {cleanup_error}");
+            }
+            return Err(error);
+        };
 
         // One turn may take long when it builds or tests; the limit is configurable.
         let timeout_secs = self.config.pi_timeout_secs;
@@ -568,23 +586,13 @@ impl CliSession {
             }
         }
 
-        // Wait for child to exit
-        let exit_status = {
-            let mut running = self.running_child.lock().await;
-            if let Some(ref mut child) = *running {
-                child.status().await.map_err(|e| {
-                    TgpiError::PiProcess(format!("pi process error: {e}"))
-                })?
-            } else {
-                return Err(TgpiError::PiProcess("child process disappeared".into()));
-            }
-        };
-
-        // Clear the running child
+        // Wait for child to exit, then clear the slot on every result.
+        let exit_status = wait_for_child(&self.running_child).await;
         {
             let mut running = self.running_child.lock().await;
             *running = None;
         }
+        let exit_status = exit_status?;
 
         // Pi can exit successfully after a provider failure. Return its actual
         // error so the caller posts it instead of an empty successful answer.
@@ -629,26 +637,84 @@ impl CliSession {
             })
         };
 
-        // `or` polls the work future first and only then waits on the timer, and
-        // dropping the loser cancels it, so a hung pi process cannot outlive the turn.
+        // The timeout branch drops the work future, then kills and reaps only
+        // the child owned by this session. Other errors clean up below.
         let timeout = async {
             smol::Timer::after(Duration::from_secs(timeout_secs)).await;
             None
         };
-        match smol::future::or(async { Some(work.await) }, timeout).await {
+        let result = match smol::future::or(async { Some(work.await) }, timeout).await {
             Some(result) => result,
             None => {
                 warn!("pi process timed out, killing: session_id={} timeout_secs={}", self.session_id, timeout_secs);
                 let mut running = self.running_child.lock().await;
-                if let Some(ref mut child) = *running {
-                    child.kill().ok();
-                }
+                let cleanup = match running.as_mut() {
+                    Some(child) => kill_and_reap(child).await.map(drop),
+                    None => Ok(()),
+                };
                 *running = None;
-                Err(TgpiError::PiProcess(format!(
-                    "pi process timed out after {timeout_secs}s"
-                )))
+                match cleanup {
+                    Ok(()) => Err(TgpiError::PiProcess(format!(
+                        "pi process timed out after {timeout_secs}s"
+                    ))),
+                    Err(error) => Err(TgpiError::PiProcess(format!(
+                        "pi process timed out after {timeout_secs}s; cleanup failed: {error}"
+                    ))),
+                }
             }
+        };
+        if result.is_err()
+            && self.running_child.lock().await.is_some()
+            && let Err(error) = self.abort().await
+        {
+            warn!("failed to clean up pi after turn error: {error}");
         }
+        result
+    }
+}
+
+async fn wait_for_child(running: &Mutex<Option<Child>>) -> Result<ExitStatus> {
+    let mut running = running.lock().await;
+    let Some(ref mut child) = *running else {
+        return Err(TgpiError::PiProcess(
+            "child process disappeared".to_string(),
+        ));
+    };
+    let waited = smol::future::or(
+        async { Some(child.status().await) },
+        async {
+            smol::Timer::after(CHILD_STOP_GRACE).await;
+            None
+        },
+    )
+    .await;
+    match waited {
+        Some(status) => status
+            .map_err(|error| TgpiError::PiProcess(format!("pi process error: {error}"))),
+        None => {
+            warn!("pi did not exit after stdout EOF; killing its own child");
+            kill_and_reap(child).await
+        }
+    }
+}
+
+async fn kill_and_reap(child: &mut Child) -> Result<ExitStatus> {
+    process_utils::kill(child)
+        .map_err(|error| TgpiError::PiProcess(format!("failed to kill pi process tree: {error}")))?;
+    let waited = smol::future::or(
+        async { Some(child.status().await) },
+        async {
+            smol::Timer::after(CHILD_STOP_GRACE).await;
+            None
+        },
+    )
+    .await;
+    match waited {
+        Some(status) => status
+            .map_err(|error| TgpiError::PiProcess(format!("pi process error: {error}"))),
+        None => Err(TgpiError::PiProcess(
+            "pi did not exit after kill".to_string(),
+        )),
     }
 }
 
@@ -696,10 +762,22 @@ impl PiSession for CliSession {
         self.execute_streaming(args, &tx).await
     }
 
+    async fn prompt_gated(
+        &self,
+        _text: &str,
+        _gate: &PromptGate,
+    ) -> Result<PromptResponse> {
+        Err(TgpiError::PiSession(
+            "gated prompts require a persistent RPC session".to_string(),
+        ))
+    }
+
     async fn prompt_with_images(&self, text: &str, images: &[PathBuf]) -> Result<PromptResponse> {
         if images.is_empty() {
             return self.prompt(text).await;
         }
+
+        // Image arguments are prepared before the submission gate below.
 
         let (tx, _rx) = mpsc::bounded(256);
 
@@ -718,6 +796,17 @@ impl PiSession for CliSession {
         self.execute_streaming(args, &tx).await
     }
 
+    async fn prompt_with_images_gated(
+        &self,
+        _text: &str,
+        _images: &[PathBuf],
+        _gate: &PromptGate,
+    ) -> Result<PromptResponse> {
+        Err(TgpiError::PiSession(
+            "gated prompts require a persistent RPC session".to_string(),
+        ))
+    }
+
     async fn prompt_streaming(
         &self,
         text: &str,
@@ -731,6 +820,17 @@ impl PiSession for CliSession {
             text.to_string(),
         ];
         self.execute_streaming(args, &tx).await
+    }
+
+    async fn prompt_streaming_gated(
+        &self,
+        _text: &str,
+        _tx: mpsc::Sender<PiEvent>,
+        _gate: &PromptGate,
+    ) -> Result<PromptResponse> {
+        Err(TgpiError::PiSession(
+            "gated prompts require a persistent RPC session".to_string(),
+        ))
     }
 
     async fn steer(&self, _text: &str, _images: &[PathBuf]) -> Result<()> {
@@ -750,10 +850,9 @@ impl PiSession for CliSession {
             return Ok(());
         };
         let pid = child.id();
-        info!("sending SIGTERM to pi process: pid={}", pid);
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(pid as i32, libc::SIGTERM);
+        info!("stopping pi process tree: pid={}", pid);
+        if let Err(error) = process_utils::terminate(child) {
+            warn!("failed to signal pi process tree: {error}");
         }
         // Wait for pi to go: it writes the aborted turn to the session file before
         // it exits, and the caller appends the note the next turn reads.
@@ -765,22 +864,30 @@ impl PiSession for CliSession {
             },
         )
         .await;
-        match waited {
-            Some(status) => {
-                let status = status.map_err(|e| {
-                    TgpiError::PiProcess(format!("pi process error: {e}"))
-                })?;
-                info!("pi process exited after abort: status={status}");
-                *running = None;
-                Ok(())
-            }
+        let result = match waited {
+            Some(status) => match status {
+                Ok(status) => {
+                    info!("pi process exited after abort: status={status}");
+                    Ok(())
+                }
+                Err(error) => Err(TgpiError::PiProcess(format!(
+                    "pi process error: {error}"
+                ))),
+            },
             None => {
-                warn!("pi did not exit within 10s after SIGTERM");
-                Err(TgpiError::PiProcess(
-                    "pi did not exit within 10s after SIGTERM".to_string(),
-                ))
+                warn!("pi did not exit within 10s after SIGTERM; killing its own child");
+                match kill_and_reap(child).await {
+                    Ok(_) => Err(TgpiError::PiProcess(
+                        "pi did not exit within 10s after SIGTERM".to_string(),
+                    )),
+                    Err(error) => Err(TgpiError::PiProcess(format!(
+                        "pi did not exit within 10s after SIGTERM; cleanup failed: {error}"
+                    ))),
+                }
             }
-        }
+        };
+        *running = None;
+        result
     }
 
     async fn set_model(&self, model: &str) -> Result<()> {
@@ -792,10 +899,12 @@ impl PiSession for CliSession {
 
     async fn dispose(&self) -> Result<()> {
         info!("disposing session: session_id={}", self.session_id);
-        Ok(())
+        self.abort().await
     }
 }
 
+#[cfg(test)]
+mod process_tests;
 #[cfg(test)]
 mod tests {
     use super::*;

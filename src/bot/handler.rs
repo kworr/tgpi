@@ -19,7 +19,7 @@ use crate::config::TgpiConfig;
 use crate::error::to_friendly_error;
 use crate::format::escape_html;
 use crate::pi::registry::SessionRegistry;
-use crate::pi::session::{PiEvent, PiSession, TurnBuffer};
+use crate::pi::session::{PiEvent, PiSession, PromptGate, TurnBuffer};
 use crate::store::ChatStore;
 
 /// Shared state passed to all handlers.
@@ -46,6 +46,7 @@ pub async fn text_handler(
     bot: &Client,
     msg: &Message,
     state: &HandlerState,
+    prompt_gate: Arc<PromptGate>,
 ) -> crate::error::Result<()> {
     let Some(text) = tg::text(msg) else {
         return Ok(());
@@ -64,7 +65,7 @@ pub async fn text_handler(
         .await
         .ok();
 
-    let result = process_prompt(bot, msg, state, &key, &prompt_text).await;
+    let result = process_prompt(bot, msg, state, &key, &prompt_text, prompt_gate).await;
 
     if let Err(e) = result {
         error!("failed to process prompt: error={}", e);
@@ -141,6 +142,7 @@ pub async fn voice_handler(
     bot: &Client,
     msg: &Message,
     state: &HandlerState,
+    prompt_gate: Arc<PromptGate>,
 ) -> crate::error::Result<()> {
     let key = state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
 
@@ -229,7 +231,8 @@ pub async fn voice_handler(
                 .await
                 .ok();
 
-            let result = process_prompt(bot, msg, state, &key, &transcript.text).await;
+            let result =
+                process_prompt(bot, msg, state, &key, &transcript.text, prompt_gate).await;
 
             if let Err(e) = result {
                 error!("failed to process voice prompt: error={}", e);
@@ -267,6 +270,7 @@ pub async fn photo_handler(
     bot: &Client,
     msg: &Message,
     state: &HandlerState,
+    prompt_gate: Arc<PromptGate>,
 ) -> crate::error::Result<()> {
     let key = state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
 
@@ -370,7 +374,11 @@ pub async fn photo_handler(
     .await;
 
     let result = session
-        .prompt_with_images(&caption, std::slice::from_ref(&img_path))
+        .prompt_with_images_gated(
+            &caption,
+            std::slice::from_ref(&img_path),
+            &prompt_gate,
+        )
         .await;
 
     // Cleanup temp file
@@ -644,6 +652,7 @@ async fn process_prompt(
     state: &HandlerState,
     key: &ChatKey,
     prompt: &str,
+    prompt_gate: Arc<PromptGate>,
 ) -> crate::error::Result<()> {
     let ctx = state::chat_key_to_context(key);
     react(bot, msg, state, key, SEEN).await;
@@ -845,7 +854,7 @@ async fn process_prompt(
     // this future during recovery therefore drops both sides and cannot leave a
     // detached sender behind.
     let (result, ()) = smol::future::zip(
-        session.prompt_streaming(prompt, tx),
+        session.prompt_streaming_gated(prompt, tx, &prompt_gate),
         edit_task,
     )
     .await;
@@ -939,6 +948,7 @@ pub async fn retry_handler(
     bot: &Client,
     msg: &Message,
     state: &HandlerState,
+    prompt_gate: Arc<PromptGate>,
 ) -> crate::error::Result<()> {
     let key = state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
 
@@ -955,7 +965,7 @@ pub async fn retry_handler(
 
     info!("retrying last prompt: chat_key={}", key);
 
-    let result = process_prompt(bot, msg, state, &key, &last).await;
+    let result = process_prompt(bot, msg, state, &key, &last, prompt_gate).await;
 
     if let Err(e) = result {
         error!("retry failed: error={}", e);

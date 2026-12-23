@@ -3,12 +3,15 @@ pub mod model;
 pub mod sessions;
 pub mod tree;
 
+use std::sync::Arc;
+
 use tgbot::api::Client;
 use tgbot::types::{BotCommand, Message, SetBotCommands, TextEntity};
 
 use crate::bot::handler::HandlerState;
 use crate::bot::tg;
 use crate::bot::transport;
+use crate::pi::session::PromptGate;
 
 /// All tgpi bot commands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -99,6 +102,7 @@ pub async fn dispatch(
     msg: &Message,
     cmd: Command,
     state: &HandlerState,
+    prompt_gate: Arc<PromptGate>,
 ) -> crate::error::Result<()> {
     match cmd {
         Command::Start | Command::Help => send_welcome(bot, msg, state).await?,
@@ -109,7 +113,7 @@ pub async fn dispatch(
             crate::bot::handler::abort_handler(bot, msg).await?;
         }
         Command::Retry => {
-            crate::bot::handler::retry_handler(bot, msg, state).await?;
+            crate::bot::handler::retry_handler(bot, msg, state, prompt_gate).await?;
         }
         Command::Model => model::cmd_model(bot, msg, state).await?,
         Command::Tree => tree::cmd_tree(bot, msg, state).await?,

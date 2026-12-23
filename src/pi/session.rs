@@ -1,4 +1,9 @@
 use std::path::PathBuf;
+use std::sync::{
+    Mutex, MutexGuard,
+    atomic::{AtomicU8, Ordering},
+};
+
 use smol::channel as mpsc;
 
 /// Identifies a Telegram chat context that owns a Pi session.
@@ -32,6 +37,76 @@ pub struct SessionInfo {
 pub struct PromptResponse {
     pub text: String,
     pub tool_calls: Vec<ToolCallRecord>,
+}
+
+impl PromptResponse {
+    pub fn empty() -> Self {
+        Self {
+            text: String::new(),
+            tool_calls: Vec::new(),
+        }
+    }
+}
+
+/// Atomic submission gate for one prompt. Cancellation only prevents a future
+/// submission; once submission wins, answer and status cleanup always drains.
+pub struct PromptGate {
+    state: AtomicU8,
+    submission_lock: Mutex<()>,
+}
+
+impl PromptGate {
+    const OPEN: u8 = 0;
+    const SUBMITTED: u8 = 1;
+    const CANCELLED: u8 = 2;
+    const SUBMITTED_CANCELLED: u8 = 3;
+
+    pub fn new() -> Self {
+        Self {
+            state: AtomicU8::new(Self::OPEN),
+            submission_lock: Mutex::new(()),
+        }
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, ()> {
+        self.submission_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    /// Close submission and report whether a prompt had already won the gate.
+    pub fn cancel(&self) -> bool {
+        let _guard = self.lock();
+        match self.state.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+            match state {
+                Self::OPEN => Some(Self::CANCELLED),
+                Self::SUBMITTED => Some(Self::SUBMITTED_CANCELLED),
+                _ => None,
+            }
+        }) {
+            Ok(Self::OPEN) => false,
+            Ok(Self::SUBMITTED) => true,
+            Ok(_) => unreachable!("invalid prompt gate transition"),
+            Err(state) => state == Self::SUBMITTED_CANCELLED,
+        }
+    }
+
+    pub fn try_submit(&self) -> bool {
+        self.state
+            .compare_exchange(
+                Self::OPEN,
+                Self::SUBMITTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+}
+
+impl Default for PromptGate {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// Record of a tool call during prompt execution.
@@ -153,11 +228,28 @@ pub trait PiSession: Send + Sync {
     /// Send a text prompt and get a response (wait for completion).
     async fn prompt(&self, text: &str) -> crate::error::Result<PromptResponse>;
 
+    /// Submit a text prompt only when the gate is still open.
+    /// Implementations must hold `gate.lock()` across the synchronous submission.
+    async fn prompt_gated(
+        &self,
+        text: &str,
+        gate: &PromptGate,
+    ) -> crate::error::Result<PromptResponse>;
+
     /// Send a prompt with images.
     async fn prompt_with_images(
         &self,
         text: &str,
         images: &[PathBuf],
+    ) -> crate::error::Result<PromptResponse>;
+
+    /// Submit an image prompt only when the gate is still open.
+    /// Implementations must hold `gate.lock()` across the synchronous submission.
+    async fn prompt_with_images_gated(
+        &self,
+        text: &str,
+        images: &[PathBuf],
+        gate: &PromptGate,
     ) -> crate::error::Result<PromptResponse>;
 
     /// Send a prompt and stream events via channel.
@@ -168,6 +260,15 @@ pub trait PiSession: Send + Sync {
         &self,
         text: &str,
         tx: mpsc::Sender<PiEvent>,
+    ) -> crate::error::Result<PromptResponse>;
+
+    /// Submit a streaming prompt only when the gate is still open.
+    /// Implementations must hold `gate.lock()` across the synchronous submission.
+    async fn prompt_streaming_gated(
+        &self,
+        text: &str,
+        tx: mpsc::Sender<PiEvent>,
+        gate: &PromptGate,
     ) -> crate::error::Result<PromptResponse>;
 
     /// Queue user input for the active run without waiting for that run to finish.
@@ -188,7 +289,44 @@ pub trait PiSession: Send + Sync {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
     use super::*;
+
+    #[test]
+    fn prompt_gate_cancel_reports_whether_submission_won() {
+        let before = PromptGate::new();
+        assert!(!before.cancel());
+        assert!(!before.try_submit());
+
+        let after = PromptGate::new();
+        assert!(after.try_submit());
+        assert!(after.cancel());
+        assert!(!after.try_submit());
+    }
+
+    // The guard is intentionally held while asserting that cancellation waits.
+    #[allow(clippy::await_holding_lock)]
+    #[test]
+    fn prompt_gate_cancel_waits_for_submission_lock() {
+        smol::block_on(async {
+            let gate = Arc::new(PromptGate::new());
+            let guard = gate.lock();
+            let other = gate.clone();
+            let (done_tx, done_rx) = mpsc::bounded(1);
+            let task = smol::spawn(async move {
+                let submitted = other.cancel();
+                done_tx.send(submitted).await.ok();
+            });
+
+            smol::Timer::after(Duration::from_millis(20)).await;
+            assert!(done_rx.try_recv().is_err());
+            drop(guard);
+            assert!(!done_rx.recv().await.expect("cancel result"));
+            task.await;
+        });
+    }
 
     #[test]
     fn turn_buffer_separates_turns_around_tool_calls() {

@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use smol::channel as mpsc;
 
 use crate::error::{Result, TgpiError};
+use crate::pi::session::PromptGate;
 
 use super::client::RpcClient;
 use super::types::{
@@ -63,6 +64,19 @@ impl RpcClient {
             .request(images_command("prompt", message, images))
             .await?;
         PromptDisposition::from_data(&data)
+    }
+
+    pub async fn prompt_gated(
+        &self,
+        message: &str,
+        images: Vec<RpcImage>,
+        gate: &PromptGate,
+    ) -> Result<Option<PromptDisposition>> {
+        let data = self
+            .request_gated(images_command("prompt", message, images), gate)
+            .await?;
+        data.map(|data| PromptDisposition::from_data(&data))
+            .transpose()
     }
 
     pub async fn steer(&self, message: &str, images: Vec<RpcImage>) -> Result<PromptDisposition> {

@@ -1,5 +1,6 @@
 pub mod cli_session;
 pub mod note;
+pub mod process;
 pub mod registry;
 pub mod rpc;
 pub mod rpc_session;

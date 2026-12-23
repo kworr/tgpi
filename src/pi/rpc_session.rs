@@ -13,7 +13,7 @@ use crate::pi::rpc::{
     PromptDisposition, QueueMode, RpcClient, RpcClientOptions, RpcImage, collect_until_settled,
 };
 use crate::pi::session::{
-    PiEvent, PiSession, PromptResponse, SessionContext, SessionInfo, SessionStats,
+    PiEvent, PiSession, PromptGate, PromptResponse, SessionContext, SessionInfo, SessionStats,
 };
 
 mod mapper;
@@ -156,9 +156,18 @@ impl RpcSession {
         text: &str,
         images: Vec<RpcImage>,
         tx: &mpsc::Sender<PiEvent>,
+        gate: Option<&PromptGate>,
     ) -> Result<PromptResponse> {
         let records = self.client.subscribe();
-        let disposition = self.client.prompt(text, images).await?;
+        let disposition = match gate {
+            Some(gate) => {
+                let Some(disposition) = self.client.prompt_gated(text, images, gate).await? else {
+                    return Ok(PromptResponse::empty());
+                };
+                disposition
+            }
+            None => self.client.prompt(text, images).await?,
+        };
         let mut mapper = EventMapper::default();
         if disposition == PromptDisposition::Handled {
             while let Ok(record) = records.try_recv() {
@@ -219,12 +228,13 @@ impl RpcSession {
         &self,
         text: &str,
         images: Vec<RpcImage>,
+        gate: Option<&PromptGate>,
     ) -> Result<PromptResponse> {
         let (tx, rx) = mpsc::unbounded();
         let drain = smol::spawn(async move {
             while rx.recv().await.is_ok() {}
         });
-        let result = self.run(text, images, &tx).await;
+        let result = self.run(text, images, &tx, gate).await;
         drop(tx);
         drain.await;
         result
@@ -357,7 +367,15 @@ impl PiSession for RpcSession {
     }
 
     async fn prompt(&self, text: &str) -> Result<PromptResponse> {
-        self.prompt_internal(text, Vec::new()).await
+        self.prompt_internal(text, Vec::new(), None).await
+    }
+
+    async fn prompt_gated(
+        &self,
+        text: &str,
+        gate: &PromptGate,
+    ) -> Result<PromptResponse> {
+        self.prompt_internal(text, Vec::new(), Some(gate)).await
     }
 
     async fn prompt_with_images(
@@ -366,7 +384,17 @@ impl PiSession for RpcSession {
         images: &[PathBuf],
     ) -> Result<PromptResponse> {
         let images = load_images(images).await?;
-        self.prompt_internal(text, images).await
+        self.prompt_internal(text, images, None).await
+    }
+
+    async fn prompt_with_images_gated(
+        &self,
+        text: &str,
+        images: &[PathBuf],
+        gate: &PromptGate,
+    ) -> Result<PromptResponse> {
+        let images = load_images(images).await?;
+        self.prompt_internal(text, images, Some(gate)).await
     }
 
     async fn prompt_streaming(
@@ -374,7 +402,16 @@ impl PiSession for RpcSession {
         text: &str,
         tx: mpsc::Sender<PiEvent>,
     ) -> Result<PromptResponse> {
-        self.run(text, Vec::new(), &tx).await
+        self.run(text, Vec::new(), &tx, None).await
+    }
+
+    async fn prompt_streaming_gated(
+        &self,
+        text: &str,
+        tx: mpsc::Sender<PiEvent>,
+        gate: &PromptGate,
+    ) -> Result<PromptResponse> {
+        self.run(text, Vec::new(), &tx, Some(gate)).await
     }
 
     async fn steer(&self, text: &str, images: &[PathBuf]) -> Result<()> {

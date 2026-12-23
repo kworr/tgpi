@@ -13,7 +13,7 @@ use super::handler::HandlerState;
 use super::router::{ActorContext, ActorUpdate, ConversationKey};
 use super::{commands, handler, state, tg, topic, transport};
 use crate::error::{Result, TgpiError};
-use crate::pi::session::{PiSession, SessionContext};
+use crate::pi::session::{PiSession, PromptGate, SessionContext};
 
 pub(crate) mod recovery;
 mod steering;
@@ -44,12 +44,19 @@ enum RunningAction {
     BusyRetry,
 }
 
+enum AbortSession {
+    Active(Arc<dyn PiSession>),
+    Idle(Option<Arc<dyn PiSession>>),
+    Unknown(Arc<dyn PiSession>),
+}
+
 type WorkFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 
 struct RunningWork {
     future: WorkFuture,
     kind: WorkKind,
     seq: u64,
+    prompt_gate: Arc<PromptGate>,
 }
 
 struct Actor {
@@ -103,6 +110,16 @@ fn work_kind(update: &BotUpdate) -> WorkKind {
         BotUpdate::Command { command, .. } if *command == Command::Retry => WorkKind::Prompt,
         _ => WorkKind::Command,
     }
+}
+
+fn is_abort(update: &BotUpdate) -> bool {
+    matches!(
+        update,
+        BotUpdate::Command {
+            command: Command::Abort,
+            ..
+        }
+    )
 }
 
 fn running_action(
@@ -234,8 +251,10 @@ impl Actor {
         let state = self.state.clone();
         let context = self.ctx.clone();
         let session_ctx = session_context(self.ctx.key());
+        let prompt_gate = Arc::new(PromptGate::new());
+        let dispatch_gate = prompt_gate.clone();
         let future = async move {
-            let result = dispatch_work(&bot, &state, update.payload).await;
+            let result = dispatch_work(&bot, &state, update.payload, dispatch_gate).await;
             if let Some(chat_key) = chat_key(&key) {
                 handler::clear_tracked_reaction(&bot, &state.chat_state, &chat_key).await;
             }
@@ -311,6 +330,7 @@ impl Actor {
             future: Box::pin(future),
             kind,
             seq,
+            prompt_gate,
         }
     }
 
@@ -324,7 +344,11 @@ impl Actor {
         {
             return;
         }
-        let session = self.running_session().await;
+        let session = if is_abort(&pending.front().expect("pending update").payload) {
+            None
+        } else {
+            self.running_session().await
+        };
         let search_waiting = self
             .search_waiting(&pending.front().expect("pending update").payload)
             .await;
@@ -339,7 +363,14 @@ impl Actor {
             return;
         }
         let update = pending.pop_front().expect("pending update");
-        self.perform_action(action, update, session, pending).await;
+        self.perform_action(
+            action,
+            update,
+            session,
+            pending,
+            running.as_mut().expect("pending driver has running work"),
+        )
+        .await;
     }
 
     async fn handle_running(
@@ -352,7 +383,7 @@ impl Actor {
             .as_ref()
             .map(|running| running.kind)
             .unwrap_or(WorkKind::Command);
-        let session = if work == WorkKind::Prompt {
+        let session = if work == WorkKind::Prompt && !is_abort(&update.payload) {
             self.running_session().await
         } else {
             None
@@ -365,7 +396,14 @@ impl Actor {
             search_waiting,
             session.is_some(),
         );
-        self.perform_action(action, update, session, pending).await;
+        self.perform_action(
+            action,
+            update,
+            session,
+            pending,
+            running.as_mut().expect("running update has running work"),
+        )
+        .await;
     }
 
     async fn perform_action(
@@ -374,6 +412,7 @@ impl Actor {
         update: ActorUpdate<BotUpdate>,
         session: Option<Arc<dyn PiSession>>,
         pending: &mut VecDeque<ActorUpdate<BotUpdate>>,
+        running: &mut RunningWork,
     ) {
         match action {
             RunningAction::Queue => pending.push_back(update),
@@ -400,7 +439,8 @@ impl Actor {
             }
             RunningAction::Abort => {
                 if let BotUpdate::Command { message, .. } = update.payload {
-                    self.abort(&message).await;
+                    let prompt_gate = running.prompt_gate.clone();
+                    self.abort(&message, &prompt_gate).await;
                 }
             }
             RunningAction::BusyNew | RunningAction::BusyRetry => {
@@ -443,6 +483,24 @@ impl Actor {
         }
     }
 
+    async fn abort_session(&self) -> AbortSession {
+        let Some(session) = self.session().await else {
+            return AbortSession::Idle(None);
+        };
+        match session.is_running().await {
+            Ok(true) => AbortSession::Active(session),
+            Ok(false) => AbortSession::Idle(Some(session)),
+            Err(error) => {
+                warn!(
+                    "actor RPC state failed before abort: key={:?} generation={} error={error}",
+                    self.ctx.key(),
+                    self.ctx.generation()
+                );
+                AbortSession::Unknown(session)
+            }
+        }
+    }
+
     async fn search_waiting(&self, update: &BotUpdate) -> bool {
         if update_message(update).is_none() {
             return false;
@@ -453,25 +511,33 @@ impl Actor {
         self.state.chat_state.has_search_reply(&key).await
     }
 
-    async fn abort(&self, message: &Message) {
+    async fn abort(&self, message: &Message, prompt_gate: &PromptGate) {
+        let submitted = prompt_gate.cancel();
         let key = chat_key(self.ctx.key());
         if let Some(key) = &key {
             self.state.chat_state.cancel_search_reply(key).await;
         }
-        let session = self.session().await;
+        let session = self.abort_session().await;
         let result = match &session {
-            Some(session) => session.abort().await,
-            None => Ok(()),
+            AbortSession::Active(session) | AbortSession::Unknown(session) => {
+                session.abort().await
+            }
+            AbortSession::Idle(Some(session)) if submitted => session.abort().await,
+            AbortSession::Idle(_) => Ok(()),
         };
-        // The owner future releases running only after it finishes cleanup.
+        // The submission lock orders prompt enqueue before abort requests.
+        // Owner cleanup remains serialized after this inline abort path.
         let confirmed = result.is_ok();
-        if confirmed
-            && let Some(session) = session
-        {
-            handler::mark_aborted_turn(&session).await;
-        }
-        if let Some(key) = &key {
-            handler::clear_tracked_reaction(&self.bot, &self.state.chat_state, key).await;
+        if confirmed {
+            match &session {
+                AbortSession::Active(session) | AbortSession::Unknown(session) => {
+                    handler::mark_aborted_turn(session).await;
+                }
+                AbortSession::Idle(Some(session)) if submitted => {
+                    handler::mark_aborted_turn(session).await;
+                }
+                AbortSession::Idle(_) => {}
+            }
         }
         if self.ctx.is_stopped() {
             return;
@@ -554,31 +620,36 @@ fn update_message(update: &BotUpdate) -> Option<&Message> {
     }
 }
 
-async fn dispatch_work(bot: &Client, state: &HandlerState, update: BotUpdate) -> Result<()> {
+async fn dispatch_work(
+    bot: &Client,
+    state: &HandlerState,
+    update: BotUpdate,
+    prompt_gate: Arc<PromptGate>,
+) -> Result<()> {
     match update {
         BotUpdate::Command { message, command } => {
             if commands::model::consume_filter_reply(bot, &message, state).await {
                 return Ok(());
             }
-            commands::dispatch(bot, &message, command, state).await
+            commands::dispatch(bot, &message, command, state, prompt_gate).await
         }
         BotUpdate::Text(message) => {
             if commands::model::consume_filter_reply(bot, &message, state).await {
                 return Ok(());
             }
-            handler::text_handler(bot, &message, state).await
+            handler::text_handler(bot, &message, state, prompt_gate).await
         }
         BotUpdate::Voice(message) => {
             if commands::model::consume_filter_reply(bot, &message, state).await {
                 return Ok(());
             }
-            handler::voice_handler(bot, &message, state).await
+            handler::voice_handler(bot, &message, state, prompt_gate).await
         }
         BotUpdate::Photo(message) => {
             if commands::model::consume_filter_reply(bot, &message, state).await {
                 return Ok(());
             }
-            handler::photo_handler(bot, &message, state).await
+            handler::photo_handler(bot, &message, state, prompt_gate).await
         }
         BotUpdate::Other(message) => {
             if commands::model::consume_filter_reply(bot, &message, state).await {
@@ -599,5 +670,7 @@ async fn dispatch_work(bot: &Client, state: &HandlerState, update: BotUpdate) ->
     }
 }
 
+#[cfg(test)]
+mod abort_tests;
 #[cfg(test)]
 mod tests;

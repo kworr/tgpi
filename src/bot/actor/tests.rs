@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::AtomicUsize};
 use std::time::{Duration, Instant};
 
 use tgbot::types::Message;
@@ -10,13 +10,14 @@ use crate::bot::router::Router;
 use crate::bot::state::BotChatState;
 use crate::bot::tool_state::ToolStateStore;
 use crate::config::TgpiConfig;
-use crate::pi::registry::SessionRegistry;
+use crate::pi::registry::{SessionFactory, SessionRegistry};
+use crate::pi::session::{PromptResponse, SessionInfo, SessionStats};
 use crate::store::ChatStore;
 
 use super::*;
 use smol::io::{AsyncReadExt, AsyncWriteExt};
 
-async fn read_json_request(stream: &mut smol::net::TcpStream) -> serde_json::Value {
+pub(super) async fn read_json_request(stream: &mut smol::net::TcpStream) -> serde_json::Value {
     let mut request = Vec::new();
     let mut buffer = [0; 1024];
     let header_end = loop {
@@ -45,7 +46,7 @@ async fn read_json_request(stream: &mut smol::net::TcpStream) -> serde_json::Val
         .expect("request JSON")
 }
 
-async fn write_json_response(
+pub(super) async fn write_json_response(
     stream: &mut smol::net::TcpStream,
     body: &str,
 ) -> std::io::Result<()> {
@@ -57,7 +58,7 @@ async fn write_json_response(
     stream.write_all(response.as_bytes()).await
 }
 
-async fn signaled(rx: &mpsc::Receiver<()>, wait: Duration) -> bool {
+pub(super) async fn signaled(rx: &mpsc::Receiver<()>, wait: Duration) -> bool {
     smol::future::or(
         async { rx.recv().await.is_ok() },
         async {
@@ -68,7 +69,7 @@ async fn signaled(rx: &mpsc::Receiver<()>, wait: Duration) -> bool {
     .await
 }
 
-fn loopback_client(address: std::net::SocketAddr) -> tgbot::api::Client {
+pub(super) fn loopback_client(address: std::net::SocketAddr) -> tgbot::api::Client {
     let http = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
@@ -80,9 +81,22 @@ fn loopback_client(address: std::net::SocketAddr) -> tgbot::api::Client {
 }
 
 fn message() -> Message {
-    serde_json::from_str(
-        r#"{"message_id":1,"date":1700000000,"chat":{"id":10,"type":"supergroup","title":"T"},"message_thread_id":20,"from":{"id":5,"is_bot":false,"first_name":"A"},"text":"hello"}"#,
-    )
+    text_message("hello")
+}
+
+fn text_message(text: &str) -> Message {
+    text_message_with_id(1, text)
+}
+
+pub(super) fn text_message_with_id(message_id: i64, text: &str) -> Message {
+    serde_json::from_value(serde_json::json!({
+        "message_id": message_id,
+        "date": 1700000000,
+        "chat": {"id": 10, "type": "supergroup", "title": "T"},
+        "message_thread_id": 20,
+        "from": {"id": 5, "is_bot": false, "first_name": "A"},
+        "text": text,
+    }))
     .expect("valid message")
 }
 
@@ -93,14 +107,14 @@ fn other_message() -> Message {
     .expect("valid location message")
 }
 
-fn command(command: Command) -> BotUpdate {
+pub(super) fn command(command: Command) -> BotUpdate {
     BotUpdate::Command {
         message: message(),
         command,
     }
 }
 
-fn handler_state(dir: &std::path::Path) -> HandlerState {
+pub(super) fn handler_state(dir: &std::path::Path) -> HandlerState {
     let config = Arc::new(TgpiConfig {
         telegram_bot_token: "test".to_string(),
         telegram_allowed_user_ids: vec![5],
@@ -129,6 +143,130 @@ fn handler_state(dir: &std::path::Path) -> HandlerState {
         store,
         bot_username: None,
         config,
+    }
+}
+
+pub(super) struct FakeSession {
+    info: SessionInfo,
+    prompts: mpsc::Sender<String>,
+}
+
+impl FakeSession {
+    pub(super) fn new(info: SessionInfo, prompts: mpsc::Sender<String>) -> Self {
+        Self { info, prompts }
+    }
+
+    pub(super) fn record(&self, text: &str) {
+        self.prompts.try_send(text.to_string()).ok();
+    }
+
+    pub(super) fn empty_response() -> PromptResponse {
+        PromptResponse {
+            text: String::new(),
+            tool_calls: Vec::new(),
+        }
+    }
+
+    fn submit_gated(&self, text: &str, gate: &PromptGate) -> bool {
+        let _guard = gate.lock();
+        if !gate.try_submit() {
+            return false;
+        }
+        self.record(text);
+        true
+    }
+}
+
+#[async_trait::async_trait]
+impl PiSession for FakeSession {
+    fn info(&self) -> SessionInfo {
+        self.info.clone()
+    }
+
+    async fn selected_model(&self) -> Option<String> {
+        None
+    }
+
+    async fn stats(&self) -> SessionStats {
+        SessionStats {
+            session_id: self.info.session_id.clone(),
+            total_messages: 0,
+            tokens_in: 0,
+            tokens_out: 0,
+            cost: 0.0,
+        }
+    }
+
+    async fn prompt(&self, text: &str) -> Result<PromptResponse> {
+        self.record(text);
+        Ok(Self::empty_response())
+    }
+
+    async fn prompt_with_images(
+        &self,
+        text: &str,
+        _images: &[std::path::PathBuf],
+    ) -> Result<PromptResponse> {
+        self.record(text);
+        Ok(Self::empty_response())
+    }
+
+    async fn prompt_streaming(
+        &self,
+        text: &str,
+        _tx: mpsc::Sender<crate::pi::session::PiEvent>,
+    ) -> Result<PromptResponse> {
+        self.record(text);
+        Ok(Self::empty_response())
+    }
+
+    async fn prompt_gated(
+        &self,
+        text: &str,
+        gate: &PromptGate,
+    ) -> Result<PromptResponse> {
+        self.submit_gated(text, gate);
+        Ok(Self::empty_response())
+    }
+
+    async fn prompt_with_images_gated(
+        &self,
+        text: &str,
+        _images: &[std::path::PathBuf],
+        gate: &PromptGate,
+    ) -> Result<PromptResponse> {
+        self.submit_gated(text, gate);
+        Ok(Self::empty_response())
+    }
+
+    async fn prompt_streaming_gated(
+        &self,
+        text: &str,
+        _tx: mpsc::Sender<crate::pi::session::PiEvent>,
+        gate: &PromptGate,
+    ) -> Result<PromptResponse> {
+        self.submit_gated(text, gate);
+        Ok(Self::empty_response())
+    }
+
+    async fn steer(&self, _text: &str, _images: &[std::path::PathBuf]) -> Result<()> {
+        Ok(())
+    }
+
+    async fn is_running(&self) -> Result<bool> {
+        Ok(false)
+    }
+
+    async fn abort(&self) -> Result<()> {
+        Ok(())
+    }
+
+    async fn set_model(&self, _model: &str) -> Result<()> {
+        Ok(())
+    }
+
+    async fn dispose(&self) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -333,6 +471,322 @@ fn abort_keeps_previous_cleanup_before_next_work() {
         );
         assert!(typing_after_cleanup, "next work did not start after cleanup");
         assert!(server_finished, "loopback server did not finish");
+    }));
+}
+
+#[test]
+fn abort_before_session_creation_cancels_prompt_after_cleanup() {
+    smol::block_on(async_compat::Compat::new(async {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let key = ConversationKey::Telegram {
+            chat_id: 10,
+            message_thread_id: Some(20),
+        };
+        let ctx = session_context(&key).expect("session context");
+        let (prompt_tx, prompt_rx) = mpsc::bounded(10);
+        let (factory_entered_tx, factory_entered_rx) = mpsc::bounded(1);
+        let (release_factory_tx, release_factory_rx) = mpsc::bounded(1);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory_calls = calls.clone();
+        let factory_prompts = prompt_tx.clone();
+        let session_path = dir.path().join("session.jsonl");
+        let factory: Arc<SessionFactory> = Arc::new(move |config, ctx, _bootstrap| {
+            let calls = factory_calls.clone();
+            let entered = factory_entered_tx.clone();
+            let release = release_factory_rx.clone();
+            let prompts = factory_prompts.clone();
+            let session_path = session_path.clone();
+            Box::pin(async move {
+                if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    entered.send(()).await.ok();
+                    release.recv().await.ok();
+                }
+                let session = FakeSession {
+                    info: SessionInfo {
+                        session_id: ctx.to_string(),
+                        session_path,
+                        workspace: config.workspace.clone(),
+                        model: None,
+                        session_name: None,
+                    },
+                    prompts,
+                };
+                Ok(Arc::new(session) as Arc<dyn PiSession>)
+            })
+        });
+        let mut state = handler_state(dir.path());
+        state.sessions =
+            SessionRegistry::with_factory(state.config.clone(), state.store.clone(), factory);
+
+        let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let address = listener.local_addr().expect("loopback address");
+        let bot = loopback_client(address);
+        let (abort_seen_tx, abort_seen_rx) = mpsc::bounded(1);
+        let (cleanup_seen_tx, cleanup_seen_rx) = mpsc::bounded(2);
+        let server = smol::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept request");
+                let request = read_json_request(&mut stream).await;
+                if request["text"] == "🛑 Aborted." {
+                    let _ = write_json_response(
+                        &mut stream,
+                        r#"{"ok":true,"result":{"message_id":99,"date":0,"chat":{"id":10,"type":"supergroup","title":"T"}}}"#,
+                    )
+                    .await;
+                    abort_seen_tx.send(()).await.ok();
+                } else if request.get("reaction").is_some() {
+                    if request["reaction"] == serde_json::json!([]) {
+                        cleanup_seen_tx.send(()).await.ok();
+                    }
+                    let _ = write_json_response(&mut stream, r#"{"ok":true,"result":true}"#).await;
+                } else if request.get("action").is_some() {
+                    let _ = write_json_response(&mut stream, r#"{"ok":true,"result":true}"#).await;
+                } else if request.get("text").is_some() {
+                    let _ = write_json_response(
+                        &mut stream,
+                        r#"{"ok":true,"result":{"message_id":99,"date":0,"chat":{"id":10,"type":"supergroup","title":"T"}}}"#,
+                    )
+                    .await;
+                } else {
+                    panic!("unexpected Telegram request: {request}");
+                }
+            }
+        });
+
+        let actor_state = state.clone();
+        let actor_bot = bot.clone();
+        let router: Router<BotUpdate> = Router::spawn(
+            move |ctx, rx| {
+                let state = actor_state.clone();
+                let bot = actor_bot.clone();
+                async move { run(ctx, rx, bot, state).await }
+            },
+            Duration::from_millis(5),
+        );
+        let handle = router.handle();
+        handle
+            .update(key.clone(), BotUpdate::Text(text_message("cancel me")))
+            .await
+            .expect("route first prompt");
+        assert!(
+            signaled(&factory_entered_rx, Duration::from_secs(1)).await,
+            "session creation did not start"
+        );
+        assert!(state.sessions.get(&ctx).await.is_none());
+
+        handle
+            .update(key.clone(), command(Command::Abort))
+            .await
+            .expect("route abort");
+        assert!(
+            signaled(&abort_seen_rx, Duration::from_secs(1)).await,
+            "abort was not acknowledged"
+        );
+        release_factory_tx.send(()).await.ok();
+        let canceled_prompt = smol::future::or(
+            async { prompt_rx.recv().await.ok() },
+            async {
+                smol::Timer::after(Duration::from_millis(200)).await;
+                None
+            },
+        )
+        .await;
+
+        handle
+            .update(key.clone(), BotUpdate::Text(text_message("next")))
+            .await
+            .expect("route next prompt");
+        let next_prompt = smol::future::or(
+            async { prompt_rx.recv().await.ok() },
+            async {
+                smol::Timer::after(Duration::from_secs(1)).await;
+                None
+            },
+        )
+        .await;
+        for _ in 0..2 {
+            assert!(
+                signaled(&cleanup_seen_rx, Duration::from_secs(1)).await,
+                "work cleanup did not finish"
+            );
+        }
+        router.shutdown().await;
+        server.cancel().await;
+
+        assert!(
+            canceled_prompt.is_none(),
+            "cancelled prompt was submitted: {canceled_prompt:?}"
+        );
+        assert_eq!(next_prompt.as_deref(), Some("next"));
+    }));
+}
+
+#[test]
+fn abort_with_idle_session_cancels_before_prompt_submission() {
+    smol::block_on(async_compat::Compat::new(async {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let key = ConversationKey::Telegram {
+            chat_id: 10,
+            message_thread_id: Some(20),
+        };
+        let ctx = session_context(&key).expect("session context");
+        let (prompt_tx, prompt_rx) = mpsc::bounded(10);
+        let session_path = dir.path().join("session.jsonl");
+        let factory_prompts = prompt_tx.clone();
+        let factory_path = session_path.clone();
+        let factory: Arc<SessionFactory> = Arc::new(move |config, ctx, _bootstrap| {
+            let prompts = factory_prompts.clone();
+            let session_path = factory_path.clone();
+            Box::pin(async move {
+                let session = FakeSession {
+                    info: SessionInfo {
+                        session_id: ctx.to_string(),
+                        session_path,
+                        workspace: config.workspace.clone(),
+                        model: None,
+                        session_name: None,
+                    },
+                    prompts,
+                };
+                Ok(Arc::new(session) as Arc<dyn PiSession>)
+            })
+        });
+        let mut state = handler_state(dir.path());
+        state.sessions =
+            SessionRegistry::with_factory(state.config.clone(), state.store.clone(), factory);
+        state
+            .sessions
+            .get_or_create(&ctx)
+            .await
+            .expect("seed idle session");
+
+        let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let address = listener.local_addr().expect("loopback address");
+        let bot = loopback_client(address);
+        let (typing_started_tx, typing_started_rx) = mpsc::bounded(1);
+        let (release_typing_tx, release_typing_rx) = mpsc::bounded(1);
+        let (abort_seen_tx, abort_seen_rx) = mpsc::bounded(1);
+        let (cleanup_seen_tx, cleanup_seen_rx) = mpsc::bounded(1);
+        let typing_calls = Arc::new(AtomicUsize::new(0));
+        let server = smol::spawn(async move {
+            let mut handlers = Vec::new();
+            loop {
+                let (mut stream, _) = listener.accept().await.expect("accept request");
+                let typing_started = typing_started_tx.clone();
+                let release_typing = release_typing_rx.clone();
+                let abort_seen = abort_seen_tx.clone();
+                let cleanup_seen = cleanup_seen_tx.clone();
+                let typing_calls = typing_calls.clone();
+                handlers.push(smol::spawn(async move {
+                    let request = read_json_request(&mut stream).await;
+                    if request["text"] == "🛑 Aborted." {
+                        let _ = write_json_response(
+                            &mut stream,
+                            r#"{"ok":true,"result":{"message_id":99,"date":0,"chat":{"id":10,"type":"supergroup","title":"T"}}}"#,
+                        )
+                        .await;
+                        abort_seen.send(()).await.ok();
+                    } else if request.get("action").is_some() {
+                        if typing_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                            typing_started.send(()).await.ok();
+                            release_typing.recv().await.ok();
+                        }
+                        let _ =
+                            write_json_response(&mut stream, r#"{"ok":true,"result":true}"#).await;
+                    } else if request.get("reaction").is_some() {
+                        if request["reaction"] == serde_json::json!([])
+                            && request["message_id"] == 3
+                        {
+                            cleanup_seen.send(()).await.ok();
+                        }
+                        let _ =
+                            write_json_response(&mut stream, r#"{"ok":true,"result":true}"#).await;
+                    } else if request.get("text").is_some() {
+                        let _ = write_json_response(
+                            &mut stream,
+                            r#"{"ok":true,"result":{"message_id":99,"date":0,"chat":{"id":10,"type":"supergroup","title":"T"}}}"#,
+                        )
+                        .await;
+                    } else {
+                        panic!("unexpected Telegram request: {request}");
+                    }
+                }));
+            }
+        });
+
+        let actor_state = state.clone();
+        let actor_bot = bot.clone();
+        let router: Router<BotUpdate> = Router::spawn(
+            move |ctx, rx| {
+                let state = actor_state.clone();
+                let bot = actor_bot.clone();
+                async move { run(ctx, rx, bot, state).await }
+            },
+            Duration::from_millis(5),
+        );
+        let handle = router.handle();
+        handle
+            .update(
+                key.clone(),
+                BotUpdate::Text(text_message_with_id(1, "cancel idle")),
+            )
+            .await
+            .expect("route idle-session prompt");
+        assert!(
+            signaled(&typing_started_rx, Duration::from_secs(1)).await,
+            "typing did not start"
+        );
+        assert!(state.sessions.get(&ctx).await.is_some());
+
+        handle
+            .update(key.clone(), command(Command::Abort))
+            .await
+            .expect("route abort");
+        assert!(
+            signaled(&abort_seen_rx, Duration::from_secs(1)).await,
+            "abort was not acknowledged"
+        );
+        release_typing_tx.send(()).await.ok();
+        let canceled_prompt = smol::future::or(
+            async { prompt_rx.recv().await.ok() },
+            async {
+                smol::Timer::after(Duration::from_millis(200)).await;
+                None
+            },
+        )
+        .await;
+
+        handle
+            .update(
+                key.clone(),
+                BotUpdate::Text(text_message_with_id(3, "next idle")),
+            )
+            .await
+            .expect("route next prompt");
+        let next_prompt = smol::future::or(
+            async { prompt_rx.recv().await.ok() },
+            async {
+                smol::Timer::after(Duration::from_secs(1)).await;
+                None
+            },
+        )
+        .await;
+        assert!(
+            signaled(&cleanup_seen_rx, Duration::from_secs(1)).await,
+            "next work cleanup did not finish"
+        );
+        router.shutdown().await;
+        server.cancel().await;
+
+        assert!(
+            canceled_prompt.is_none(),
+            "cancelled idle-session prompt was submitted: {canceled_prompt:?}"
+        );
+        assert_eq!(next_prompt.as_deref(), Some("next idle"));
     }));
 }
 

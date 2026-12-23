@@ -25,6 +25,7 @@ Conversation identity is the full `(chat_id, message_thread_id)` key. General-to
 ## Failure and recovery policies
 
 - Post partial answer text once before an error, then clear the turn buffer.
+- Timeouts clean up only resources owned by the timed-out operation. RPC response timeout removes only its pending waiter and ignores late responses; queued writes are skipped. Signal an RPC child's own process group only when its in-flight or partial write makes continued use unsafe, never the caller or sibling groups. CLI EOF, turn, abort, and dispose paths use bounded waits, then kill and reap only their own process tree.
 - On detected RPC process failure, report that the current update and RPC-queued steering will not be replayed, then attempt session removal and recreation at most three times. Actor-local pending updates remain queued. A successful restart restores the durable session path and continues without replaying partial work. New session paths are persisted even when status messages are disabled.
 - After the third failed restart attempt, the actor reports `Failed`. Router reports the failure to the same chat's General topic (`message_thread_id=None`). If Telegram delivery fails, stderr is the fallback visible report and recovery proceeds.
 - The first eligible conversation consumes the configured bootstrap `pi_session_path`; later conversations use their stored paths.
