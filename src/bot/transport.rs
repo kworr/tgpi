@@ -156,28 +156,18 @@ pub async fn send_text(
 
 /// Validate complete HTML, prepare every chunk, then send new messages.
 ///
-/// Invalid HTML uses decoded plain text for every chunk. Telegram rejections
-/// are returned instead of mixing HTML and plain fallback within one answer.
+/// Chunks are attempted in order on a best-effort basis. A failed chunk is
+/// reported to General; a failed report is logged. Later chunks are still
+/// attempted because one failure does not predict the next.
+///
+/// Invalid HTML uses decoded plain text for every chunk. If any chunk fails,
+/// the last chunk error is returned after all attempts.
 pub async fn send_html_split(
     bot: &Client,
     chat: ChatId,
     thread: Option<ThreadId>,
     text: &str,
 ) -> Result<Option<Message>, ExecuteError> {
-    send_html_split_with_progress(bot, chat, thread, text, |_, _| {}).await
-}
-
-/// Send prepared chunks and report each acknowledged chunk as `(accepted, total)`.
-pub async fn send_html_split_with_progress<F>(
-    bot: &Client,
-    chat: ChatId,
-    thread: Option<ThreadId>,
-    text: &str,
-    progress: F,
-) -> Result<Option<Message>, ExecuteError>
-where
-    F: FnMut(usize, usize),
-{
     let (chunks, is_html) = match crate::telegram_html::prepare(text, TELEGRAM_MESSAGE_LIMIT) {
         crate::telegram_html::PreparedMessage::Html {
             chunks,
@@ -203,32 +193,9 @@ where
         }
     };
 
-    send_chunks(
-        chat,
-        thread,
-        chunks,
-        is_html,
-        |request| bot.execute(request),
-        progress,
-    )
-    .await
-}
-
-async fn send_chunks<F, Fut, G>(
-    chat: ChatId,
-    thread: Option<ThreadId>,
-    chunks: Vec<String>,
-    is_html: bool,
-    mut execute: F,
-    mut progress: G,
-) -> Result<Option<Message>, ExecuteError>
-where
-    F: FnMut(SendMessage) -> Fut,
-    Fut: std::future::Future<Output = Result<Message, ExecuteError>>,
-    G: FnMut(usize, usize),
-{
     let total = chunks.len();
     let mut last = None;
+    let mut last_error = None;
     for (index, chunk) in chunks.into_iter().enumerate() {
         let input = InputText::from(chunk);
         let input = if is_html {
@@ -240,10 +207,33 @@ where
         if let Some(thread) = thread {
             request = request.with_message_thread_id(thread);
         }
-        last = Some(execute(request).await?);
-        progress(index + 1, total);
+        match bot.execute(request).await {
+            Ok(message) => last = Some(message),
+            Err(error) => {
+                warn!(
+                    "answer chunk failed: chat={chat} thread={thread:?} chunk={} total={total} error={error}",
+                    index + 1
+                );
+                let warning = format!(
+                    "❌ Answer chunk {}/{} failed to send.",
+                    index + 1,
+                    total
+                );
+                // The original topic may be unavailable while General still accepts messages.
+                if let Err(report_error) = send_in(bot, chat, None, warning).await {
+                    warn!(
+                        "failed to report answer chunk error to General: chat={chat} chunk={} error={report_error}",
+                        index + 1
+                    );
+                }
+                last_error = Some(error);
+            }
+        }
     }
-    Ok(last)
+    match last_error {
+        Some(error) => Err(error),
+        None => Ok(last),
+    }
 }
 
 /// Edit an existing message's text.
@@ -412,25 +402,6 @@ fn split_text(text: &str, limit: usize) -> Vec<String> {
 mod tests {
     use super::*;
     use smol::io::{AsyncReadExt, AsyncWriteExt};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    fn message(id: MessageId) -> Message {
-        serde_json::from_value(serde_json::json!({
-            "message_id": id,
-            "date": 0,
-            "chat": {"type": "group", "id": 1, "title": "Test"}
-        }))
-        .expect("test message")
-    }
-
-    fn telegram_error() -> ExecuteError {
-        let response: tgbot::types::Response<Message> = serde_json::from_value(
-            serde_json::json!({"ok": false, "description": "test failure"}),
-        )
-        .expect("test error response");
-        ExecuteError::Response(response.into_result().expect_err("Telegram error"))
-    }
 
     async fn read_json_request(stream: &mut smol::net::TcpStream) -> serde_json::Value {
         let mut request = Vec::new();
@@ -587,34 +558,56 @@ mod tests {
     }
 
     #[test]
-    fn html_split_reports_only_accepted_chunks() {
-        smol::block_on(async {
-            let calls = Arc::new(AtomicUsize::new(0));
-            let execute_calls = calls.clone();
-            let mut progress = Vec::new();
-            let result = send_chunks(
-                1,
-                None,
-                vec!["first".to_string(), "second".to_string()],
-                true,
-                move |_| {
-                    let call = execute_calls.fetch_add(1, Ordering::SeqCst) + 1;
-                    async move {
-                        if call == 1 {
-                            Ok(message(10))
-                        } else {
-                            Err(telegram_error())
-                        }
+    fn html_split_reports_general_failures_and_continues() {
+        smol::block_on(async_compat::Compat::new(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback listener");
+            let address = listener.local_addr().expect("loopback address");
+            let server = smol::spawn(async move {
+                let mut requests = Vec::new();
+                for index in 0..3 {
+                    let accepted = smol::future::or(
+                        async { Some(listener.accept().await.expect("accept request")) },
+                        async {
+                            smol::Timer::after(std::time::Duration::from_secs(1)).await;
+                            None
+                        },
+                    )
+                    .await;
+                    let Some((mut stream, _)) = accepted else {
+                        panic!("timed out waiting for request {}", index + 1);
+                    };
+                    requests.push(read_json_request(&mut stream).await);
+                    if index == 2 {
+                        write_json_response(
+                            &mut stream,
+                            r#"{"ok":true,"result":{"message_id":30,"date":0,"chat":{"type":"group","id":1,"title":"Test"}}}"#,
+                        )
+                        .await;
                     }
-                },
-                |accepted, total| progress.push((accepted, total)),
-            )
-            .await;
+                }
+                requests
+            });
 
-            assert!(result.is_err());
-            assert_eq!(calls.load(Ordering::SeqCst), 2);
-            assert_eq!(progress, vec![(1, 2)]);
-        });
+            let bot = edit_client(address);
+            let text = "a".repeat(TELEGRAM_MESSAGE_LIMIT + 1);
+            let result = send_html_split(&bot, 1, Some(20), &text).await;
+            let requests = server.await;
+
+            assert!(result.is_err(), "earlier chunk failure must remain visible");
+            assert_eq!(requests.len(), 3);
+            assert_eq!(requests[0]["message_thread_id"], 20);
+            assert!(requests[1].get("message_thread_id").is_none());
+            assert!(
+                requests[1]["text"]
+                    .as_str()
+                    .expect("General error text")
+                    .contains("chunk 1/2")
+            );
+            assert_eq!(requests[2]["message_thread_id"], 20);
+            assert_eq!(requests[2]["text"], "a");
+        }));
     }
 
     #[test]

@@ -406,13 +406,14 @@ pub async fn photo_handler(
     match result {
         Ok(response) => {
             let formatted = progress::answer_body(&response.text);
+            // Transport has already reported chunk errors to General or the logs.
             let _ = transport::send_html_split(
                 bot,
                 tg::chat_id(msg),
                 tg::thread_id(msg),
                 &formatted,
             )
-            .await?;
+            .await;
         }
         Err(e) => {
             error!("failed to process image prompt: error={}", e);
@@ -553,19 +554,7 @@ async fn post_answer(
     thread_id: Option<i64>,
     text: &str,
 ) -> AnswerDelivery {
-    let mut accepted = 0;
-    let mut total = 0;
-    let result = transport::send_html_split_with_progress(
-        bot,
-        chat_id,
-        thread_id,
-        text,
-        |done, all| {
-            accepted = done;
-            total = all;
-        },
-    )
-    .await;
+    let result = transport::send_html_split(bot, chat_id, thread_id, text).await;
 
     match result {
         Ok(Some(message)) => {
@@ -577,22 +566,8 @@ async fn post_answer(
             AnswerDelivery::Complete
         }
         Ok(None) => AnswerDelivery::NotDelivered,
-        Err(e) if accepted == 0 => {
-            warn!("failed to post the first answer chunk: error={}", e);
-            AnswerDelivery::NotDelivered
-        }
-        Err(e) => {
-            warn!(
-                "answer delivery incomplete: accepted={accepted} total={total} error={e}"
-            );
-            let warning = format!(
-                "⚠️ Answer incomplete: Telegram accepted {accepted} of {total} messages. Please retry."
-            );
-            if let Err(warning_error) =
-                transport::send_in(bot, chat_id, thread_id, warning).await
-            {
-                warn!("failed to report incomplete answer: error={warning_error}");
-            }
+        Err(_) => {
+            // All chunks were attempted and reported. A full fallback could duplicate accepted chunks.
             AnswerDelivery::Incomplete
         }
     }
