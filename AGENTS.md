@@ -81,10 +81,10 @@ cp .env.example .env                     # Or use .env as fallback
 - **Config resolution**: `TGPI_CONFIG` env → `./tgpi.toml` → `~/.pi/tgpi/config.toml`; env vars override individual TOML fields
 - **Validation**: run tests after code changes. Do not block large refactors on Clippy lints; CI or a later clean session handles them. Never claim Clippy is clean without a fresh run.
 - **Error handling**: `thiserror` enum (`TgpiError`) with `to_friendly_error()`; `From<tgbot::api::ExecuteError>` for API errors; only `main()` uses `stacked_errors`
-- **Session management**: per-chat isolation via `SessionRegistry` (HashMap + `Arc<RwLock>`)
+- **Session management**: per-topic actor-owned `SessionRegistry::fork`; root registry is control-only. Owner disposes before `Exited` and during panic cleanup; failed disposal retains the owner for retry.
 - **Conversation actors**: serialize updates per full chat/thread key; active text uses RPC steering
 - **Streaming**: `PiEvent` enum + mpsc channel; `bot/progress.rs` sends the answer, each reasoning block and every tool call as separate messages
-- **Status message**: one pinned message per chat key, edited in place; `/new` posts a fresh one
+- **Status message**: one pinned message per chat key, edited in place; `/clear` posts a fresh one
 - **Proxy**: set on the shared `reqwest::Client` in `bot/mod.rs`, not via env vars
 
 ## Public Interfaces
@@ -117,13 +117,13 @@ cp .env.example .env                     # Or use .env as fallback
 ## Gotchas
 
 - **Dead code**: `commands/tree.rs` defines `cmd_branch` and `cmd_label` stubs not wired into the `Command` enum
-- **Bootstrap path**: `PI_SESSION_PATH` is consumed by first session creation, then ignored
+- **Bootstrap path**: `PI_SESSION_PATH` is reserved by the first eligible topic. Failure releases the reservation; successful creation and persistence consume it. `/new` and `/clear` bypass it.
 - **Unimplemented features**: voice Parakeet/Sherpa-ONNX backends are stubs, `stats()` returns zeros, `set_model()` is a no-op, `tgpi setup` only prints a template
 - **Gateway status**: service running check is still a stub (`running: false`)
 - **Tests**: 96 `#[test]` functions across 16 files (config, status, store, title, version, transport, keyboard, progress, model, tree, session file, note, format); no integration tests
 - **Version stamping**: `build.rs` sets `TGPI_VERSION` = `<cargo version>+<short sha>[-dirty]`; `src/version.rs` re-exports it. The startup log line carries `commit=` and `dirty=`. Without `.git` the version falls back to the plain package version. A debug build reports `-dirty` until the tree is committed; `-dirty` also flips on untracked files.
 - **Retries**: startup (webhook clear + command menu) retries forever with exponential backoff (4s, capped at 4^6); if `LongPoll::run` returns, the bot restarts polling up to 5× with a 3s delay — this covers a competing instance's 409 Conflict
-- **Status message**: one pinned message per chat key, created on the first turn and edited after that; `/new` forgets it and posts a fresh one for the new session, leaving the old message in the chat. `🌀` marks an active LLM run and `💤` idle; refreshes follow Pi turn/usage events and run completion, not tool steps. `update_every` and `TGPI_STATUS_EVERY` are deprecated compatibility settings. The text carries pi's footer numbers on the first line (a new idle session shows `💤 ↑0 ↓0 $0.000 ?/?`), the model and the 📊 session tag at the end of the second line, and every number in monospace. Pinning needs `can_pin_messages` in supergroups; a failed pin only logs, the message is still edited. There is no `/status` command; the message maintains itself.
+- **Status message**: one pinned message per chat key, created on the first turn and edited after that; `/clear` forgets it and posts a fresh one for the new session, leaving the old message in the chat. `🌀` marks an active LLM run and `💤` idle; refreshes follow Pi turn/usage events and run completion, not tool steps. `update_every` and `TGPI_STATUS_EVERY` are deprecated compatibility settings. The text carries pi's footer numbers on the first line (a new idle session shows `💤 ↑0 ↓0 $0.000 ?/?`), the model and the 📊 session tag at the end of the second line, and every number in monospace. Pinning needs `can_pin_messages` in supergroups; a failed pin only logs, the message is still edited. There is no `/status` command; the message maintains itself.
 - **smol → tokio bridge**: tgbot/reqwest need a Tokio reactor. Wrapping `bot::run` in `block_on(Compat::new(..))` is not enough — every `smol::spawn`ed future that touches them must also be wrapped: `smol::spawn(Compat::new(async move { .. }))`. Otherwise a smol worker thread panics with `there is no reactor running` in hyper-util's DNS resolver. Same pattern as rsstg and diggabot.
 - **No Docker**: the Dockerfile and docker-compose.yml were removed; deploy with `cargo build --release` plus `tgpi gateway start`.
 

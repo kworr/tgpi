@@ -6,6 +6,8 @@ Conversation identity is the full `(chat_id, thread_id)` key with a concrete int
 
 General is control-only and cannot own a session. `/start` shows a persistent keyboard, `/help` renders static help, and `/new` creates a forum topic. Other General commands are rejected, ordinary inputs are ignored, and callbacks are answered with a rejection. Topic `/start` is ignored before actor creation.
 
+Each topic actor receives an independent `SessionRegistry::fork`; the root registry is control-only. The owner disposes its session before `Exited` and during panic cleanup. Failed disposal emits `Failed` and retains the session for retry. A session path bound to another topic is rejected.
+
 | Input | Idle actor | Running actor | Execution and ordering |
 |---|---|---|---|
 | Ordinary text | Start with RPC `prompt` | RPC `steer` | Actor reads inbox during the run. Pi delivers steering after the current tool batch, default `one-at-a-time`. |
@@ -32,7 +34,7 @@ General is control-only and cannot own a session. `/start` shows a persistent ke
 - Timeouts clean up only resources owned by the timed-out operation. RPC response timeout removes only its pending waiter and ignores late responses; queued writes are skipped. Signal an RPC child's own process group only when its in-flight or partial write makes continued use unsafe, never the caller or sibling groups. CLI EOF, turn, abort, and dispose paths use bounded waits, then kill and reap only their own process tree.
 - On detected RPC process failure, report that the current update and RPC-queued steering will not be replayed, then attempt session removal and recreation at most three times. Actor-local pending updates remain queued. A successful restart restores the durable session path and continues without replaying partial work. New session paths are persisted even when status messages are disabled.
 - After the third failed restart attempt, the actor reports `Failed`. Router reports the failure to the same chat's General topic (canonical thread ID `1`). If Telegram delivery fails, stderr is the fallback visible report and recovery proceeds.
-- The first eligible conversation consumes the configured bootstrap `pi_session_path`; later conversations use their stored paths. `/new` and `/clear` bypass bootstrap and always create fresh sessions.
+- The first eligible topic reserves the configured bootstrap `pi_session_path`. Failure or panic releases the reservation without losing the path; successful creation and persistence consume it. Later conversations use their stored paths. `/new` and `/clear` bypass bootstrap and always create fresh sessions.
 - Do not use a Router-held receiver clone in the initial actor implementation. Abnormal update loss requires a visible error first.
 - Reactions are cleared at the end of the overall agent run, not between steering turns. Reaction IDs are shared across normal completion, `/abort`, actor stop, and Router recovery; concurrent cleanup sends at most one clear request.
 - ToolState entries are removed after the final tool completion is published with its duration. No later update is expected for that tool. Active entries remain until that final edit; TTL is only a stale-entry safeguard. TTL is `3 × pi_timeout_secs` with independent 60-second purging. Approved capacity: 1024 restored calls globally. Checked-out active calls are pinned against TTL and capacity eviction.

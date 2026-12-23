@@ -49,7 +49,7 @@ pub async fn restart(
         let state = state.clone();
         let ctx = ctx.clone();
         async move {
-            state.sessions.remove(&ctx).await;
+            state.sessions.remove(&ctx).await?;
             let session = state.sessions.get_or_create(&ctx).await?;
             session.is_running().await.map(drop)
         }

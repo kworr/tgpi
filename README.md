@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/badge/license-MIT-22C55E?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%20·%20Linux-8B5CF6?style=flat-square)]()
 
-**Telegram bridge for the Pi coding agent.** Send messages to a Telegram bot, get streamed responses from `pi` CLI. Built on smol + tgbot. Supports per-chat sessions, voice transcription, image processing, and background service management.
+**Telegram bridge for the Pi coding agent.** Send messages to a Telegram bot, get streamed responses from `pi` CLI. Built on smol + tgbot. Supports per-topic sessions, voice transcription, image processing, and background service management.
 
 [🔧 Quick Start](#quick-start) · [📡 Commands](#commands) · [⚙️ Configuration](#configuration) · [🏗️ Architecture](#architecture) · [🔧 Building](#building)
 
@@ -121,7 +121,7 @@ a second line, and every number is monospaced. The context percentage is marked 
 projected context more precisely than tgpi's latest-response approximation.
 
 `/new` starts a fresh status message: the old one stays in the chat, the new one is posted
-and pinned for the new session, so `/new` answers with the fresh status line instead of a
+and pinned for the new session, so `/clear` answers with the fresh status line instead of a
 separate confirmation. A session that has not answered yet still renders its counters
 (`💤 ↑0 ↓0 $0.000 ?/?`); before the session file names a model, pi's default model from
 `settings.json` is shown.
@@ -175,7 +175,7 @@ cargo test
 
 ## Features
 
-- **Per-chat sessions** — isolated conversation state per Telegram chat
+- **Per-topic sessions** — actor-owned conversation state with disposal on idle exit and panic cleanup
 - **Streaming responses** — the answer edits in place, each reasoning block is a folded quote, and every tool call is its own notification with the full command
 - **Voice transcription** — send voice messages, get transcribed and processed
 - **Image processing** — send photos for visual analysis

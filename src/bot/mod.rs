@@ -157,7 +157,7 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
 
     let handler_state = HandlerState {
         config: config.clone(),
-        sessions: sessions.clone(),
+        sessions: sessions.control_only(),
         chat_state: chat_state.clone(),
         http: http_client,
         picker_cache: picker::PickerCache::default(),
@@ -168,7 +168,7 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
 
     let actor_bot = tg.clone();
     let actor_state = handler_state.clone();
-    let stop_sessions = sessions.clone();
+    let actor_sessions = sessions.clone();
     let stop_chat_state = chat_state.clone();
     let stop_bot = tg.clone();
     let report_bot = tg.clone();
@@ -181,21 +181,19 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
     let router: router::Router<actor::BotUpdate> = router::Router::spawn_with_recovery(
         move |ctx, rx| {
             let bot = actor_bot.clone();
-            let state = actor_state.clone();
+            let mut state = actor_state.clone();
+            state.sessions = actor_sessions.fork();
             async move { actor::run(ctx, rx, bot, state).await }
         },
         router::DEFAULT_MAINTENANCE_INTERVAL,
         watchdog,
         move |ctx| {
-            let sessions = stop_sessions.clone();
             let chat_state = stop_chat_state.clone();
             let bot = stop_bot.clone();
             async move {
                 ctx.stop();
                 let key = actor::chat_key(ctx.key());
                 handler::clear_tracked_reaction(&bot, &chat_state, &key).await;
-                let session_ctx = actor::session_context(ctx.key());
-                sessions.remove(&session_ctx).await;
             }
         },
         move |key, _generation, reason, _range| {

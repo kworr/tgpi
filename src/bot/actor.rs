@@ -1,10 +1,12 @@
 use std::collections::VecDeque;
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
 
 use log::{info, warn};
 use smol::channel as mpsc;
+use smol::prelude::*;
 use tgbot::api::Client;
 use tgbot::types::{CallbackQuery, Message};
 
@@ -79,7 +81,34 @@ pub async fn run(
     bot: Client,
     state: HandlerState,
 ) {
-    Actor { ctx, bot, state }.event_loop(rx).await;
+    let cleanup_ctx = ctx.clone();
+    let key = ctx.key().clone();
+    let result = AssertUnwindSafe(
+        Actor {
+            ctx,
+            bot,
+            state: state.clone(),
+        }
+        .event_loop(rx),
+    )
+    .catch_unwind()
+    .await;
+
+    // The owner releases its session before Exited or panic recovery can replace it.
+    let cleanup = state.sessions.remove(&session_context(&key)).await;
+    match (result, cleanup) {
+        (Ok(latest_seq), Ok(())) => cleanup_ctx.exited(latest_seq).await,
+        (Ok(latest_seq), Err(error)) => {
+            cleanup_ctx
+                .failed(latest_seq, format!("Session cleanup failed: {error}"))
+                .await;
+        }
+        (Err(payload), Ok(())) => resume_unwind(payload),
+        (Err(payload), Err(error)) => {
+            warn!("session cleanup after panic failed: key={key:?} error={error}");
+            resume_unwind(payload);
+        }
+    }
 }
 
 pub(crate) fn session_context(key: &ConversationKey) -> SessionContext {
@@ -149,7 +178,7 @@ fn running_action(
 }
 
 impl Actor {
-    async fn event_loop(self, rx: mpsc::Receiver<ActorUpdate<BotUpdate>>) {
+    async fn event_loop(self, rx: mpsc::Receiver<ActorUpdate<BotUpdate>>) -> u64 {
         let mut latest_seq = 0;
         let mut pending = VecDeque::new();
         let mut running = None;
@@ -205,7 +234,7 @@ impl Actor {
         let key = chat_key(self.ctx.key());
         handler::clear_tracked_reaction(&self.bot, &self.state.chat_state, &key).await;
         self.report_dropped(dropped).await;
-        self.ctx.exited(latest_seq).await;
+        latest_seq
     }
 
     async fn idle_event(&self, rx: &mpsc::Receiver<ActorUpdate<BotUpdate>>) -> ActorEvent {

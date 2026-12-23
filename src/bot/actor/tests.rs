@@ -69,6 +69,23 @@ pub(super) async fn signaled(rx: &mpsc::Receiver<()>, wait: Duration) -> bool {
     .await
 }
 
+async fn session_removed_within(
+    state: &HandlerState,
+    ctx: &SessionContext,
+    wait: Duration,
+) -> bool {
+    let deadline = Instant::now() + wait;
+    loop {
+        if state.sessions.get(ctx).await.is_none() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        smol::Timer::after(Duration::from_millis(1)).await;
+    }
+}
+
 pub(crate) fn loopback_client(address: std::net::SocketAddr) -> tgbot::api::Client {
     let http = reqwest::Client::builder()
         .no_proxy()
@@ -146,14 +163,40 @@ pub(super) fn handler_state(dir: &std::path::Path) -> HandlerState {
     }
 }
 
+struct DisposeSignal {
+    tx: mpsc::Sender<()>,
+    error: bool,
+}
+
 pub(super) struct FakeSession {
     info: SessionInfo,
     prompts: mpsc::Sender<String>,
+    dispose_tx: Option<DisposeSignal>,
 }
 
 impl FakeSession {
     pub(super) fn new(info: SessionInfo, prompts: mpsc::Sender<String>) -> Self {
-        Self { info, prompts }
+        Self {
+            info,
+            prompts,
+            dispose_tx: None,
+        }
+    }
+
+    fn with_dispose_signal(mut self, dispose_tx: mpsc::Sender<()>) -> Self {
+        self.dispose_tx = Some(DisposeSignal {
+            tx: dispose_tx,
+            error: false,
+        });
+        self
+    }
+
+    fn with_dispose_error(mut self) -> Self {
+        self.dispose_tx
+            .as_mut()
+            .expect("dispose signal must be installed first")
+            .error = true;
+        self
     }
 
     pub(super) fn record(&self, text: &str) {
@@ -266,6 +309,14 @@ impl PiSession for FakeSession {
     }
 
     async fn dispose(&self) -> Result<()> {
+        if let Some(signal) = &self.dispose_tx {
+            signal.tx.try_send(()).ok();
+            if signal.error {
+                return Err(crate::error::TgpiError::PiProcess(
+                    "dispose failed".to_string(),
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -510,6 +561,7 @@ fn abort_before_session_creation_cancels_prompt_after_cleanup() {
                         session_name: None,
                     },
                     prompts,
+                    dispose_tx: None,
                 };
                 Ok(Arc::new(session) as Arc<dyn PiSession>)
             })
@@ -649,6 +701,7 @@ fn abort_with_idle_session_cancels_before_prompt_submission() {
                         session_name: None,
                     },
                     prompts,
+                    dispose_tx: None,
                 };
                 Ok(Arc::new(session) as Arc<dyn PiSession>)
             })
@@ -940,6 +993,215 @@ fn initialize_session_creates_fresh_session_in_actor_context() {
             .await
             .and_then(|chat| chat.session_path);
         assert_eq!(stored, Some(session_path));
+    }));
+}
+
+fn session_factory_with_dispose_signal(
+    dir: &std::path::Path,
+    dispose_tx: mpsc::Sender<()>,
+    panic_on_second_call: bool,
+) -> Arc<SessionFactory> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let session_path = dir.join("owned.jsonl");
+    Arc::new(move |config, ctx, _bootstrap| {
+        let calls = calls.clone();
+        let dispose_tx = dispose_tx.clone();
+        let session_path = session_path.clone();
+        Box::pin(async move {
+            let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if panic_on_second_call && call > 0 {
+                panic!("factory panic");
+            }
+            std::fs::write(&session_path, "").expect("write owned session");
+            let (prompt_tx, _prompt_rx) = mpsc::bounded(1);
+            let session = FakeSession::new(
+                SessionInfo {
+                    session_id: format!("owned-{call}"),
+                    session_path,
+                    workspace: config.workspace.clone(),
+                    model: None,
+                    session_name: None,
+                },
+                prompt_tx,
+            )
+            .with_dispose_signal(dispose_tx);
+            let _ = ctx;
+            Ok(Arc::new(session) as Arc<dyn PiSession>)
+        })
+    })
+}
+
+#[test]
+fn actor_disposes_owned_session_on_idle_exit() {
+    smol::block_on(async_compat::Compat::new(async {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mut state = handler_state(dir.path());
+        let (dispose_tx, dispose_rx) = mpsc::bounded(1);
+        state.sessions = SessionRegistry::with_factory(
+            state.config.clone(),
+            state.store.clone(),
+            session_factory_with_dispose_signal(dir.path(), dispose_tx, false),
+        );
+        let key = ConversationKey::Telegram {
+            chat_id: 10,
+            message_thread_id: 20,
+        };
+        let ctx = session_context(&key);
+        state
+            .sessions
+            .get_or_create(&ctx)
+            .await
+            .expect("seed owned session");
+
+        let actor_state = state.clone();
+        let bot = tgbot::api::Client::new("test").expect("Telegram client");
+        let actor_bot = bot.clone();
+        let router = Router::spawn(
+            move |ctx, rx| {
+                let state = actor_state.clone();
+                let bot = actor_bot.clone();
+                async move { run(ctx, rx, bot, state).await }
+            },
+            Duration::from_millis(5),
+        );
+        router
+            .handle()
+            .update(key, BotUpdate::Other(other_message()))
+            .await
+            .expect("route idle update");
+
+        assert!(
+            signaled(&dispose_rx, Duration::from_secs(1)).await,
+            "idle actor did not dispose its session"
+        );
+        assert!(
+            session_removed_within(&state, &ctx, Duration::from_secs(1)).await,
+            "disposed session remained in the owner registry"
+        );
+        router.shutdown().await;
+    }));
+}
+
+#[test]
+fn actor_disposes_owned_session_when_work_panics() {
+    smol::block_on(async_compat::Compat::new(async {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mut state = handler_state(dir.path());
+        let (dispose_tx, dispose_rx) = mpsc::bounded(1);
+        state.sessions = SessionRegistry::with_factory(
+            state.config.clone(),
+            state.store.clone(),
+            session_factory_with_dispose_signal(dir.path(), dispose_tx, true),
+        );
+        let key = ConversationKey::Telegram {
+            chat_id: 10,
+            message_thread_id: 20,
+        };
+        let ctx = session_context(&key);
+        state
+            .sessions
+            .get_or_create(&ctx)
+            .await
+            .expect("seed owned session");
+
+        let actor_state = state.clone();
+        let bot = tgbot::api::Client::new("test").expect("Telegram client");
+        let actor_bot = bot.clone();
+        let router = Router::spawn(
+            move |ctx, rx| {
+                let state = actor_state.clone();
+                let bot = actor_bot.clone();
+                async move { run(ctx, rx, bot, state).await }
+            },
+            Duration::from_secs(60),
+        );
+        router
+            .handle()
+            .update(key, BotUpdate::InitializeSession)
+            .await
+            .expect("route panicking initialization");
+
+        assert!(
+            signaled(&dispose_rx, Duration::from_secs(1)).await,
+            "panic path did not dispose the owned session"
+        );
+        assert!(
+            session_removed_within(&state, &ctx, Duration::from_secs(1)).await,
+            "disposed session remained in the owner registry"
+        );
+        router.shutdown().await;
+    }));
+}
+
+#[test]
+fn actor_preserves_session_when_dispose_fails() {
+    smol::block_on(async_compat::Compat::new(async {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mut state = handler_state(dir.path());
+        let (dispose_tx, dispose_rx) = mpsc::bounded(1);
+        let session_path = dir.path().join("owned.jsonl");
+        let factory_path = session_path.clone();
+        let factory: Arc<SessionFactory> = Arc::new(move |config, ctx, _bootstrap| {
+            let dispose_tx = dispose_tx.clone();
+            let session_path = factory_path.clone();
+            Box::pin(async move {
+                std::fs::write(&session_path, "").expect("write owned session");
+                let (prompt_tx, _prompt_rx) = mpsc::bounded(1);
+                let session = FakeSession::new(
+                    SessionInfo {
+                        session_id: "owned".to_string(),
+                        session_path,
+                        workspace: config.workspace.clone(),
+                        model: None,
+                        session_name: None,
+                    },
+                    prompt_tx,
+                )
+                .with_dispose_signal(dispose_tx)
+                .with_dispose_error();
+                let _ = ctx;
+                Ok(Arc::new(session) as Arc<dyn PiSession>)
+            })
+        });
+        state.sessions =
+            SessionRegistry::with_factory(state.config.clone(), state.store.clone(), factory);
+        let key = ConversationKey::Telegram {
+            chat_id: 10,
+            message_thread_id: 20,
+        };
+        let ctx = session_context(&key);
+        state
+            .sessions
+            .get_or_create(&ctx)
+            .await
+            .expect("seed owned session");
+
+        let actor_state = state.clone();
+        let bot = tgbot::api::Client::new("test").expect("Telegram client");
+        let actor_bot = bot.clone();
+        let router = Router::spawn(
+            move |ctx, rx| {
+                let state = actor_state.clone();
+                let bot = actor_bot.clone();
+                async move { run(ctx, rx, bot, state).await }
+            },
+            Duration::from_millis(5),
+        );
+        router
+            .handle()
+            .update(key, BotUpdate::Other(other_message()))
+            .await
+            .expect("route idle update");
+
+        assert!(
+            signaled(&dispose_rx, Duration::from_secs(1)).await,
+            "dispose was not attempted"
+        );
+        assert!(
+            state.sessions.get(&ctx).await.is_some(),
+            "failed dispose must retain the owner for retry"
+        );
+        router.shutdown().await;
     }));
 }
 

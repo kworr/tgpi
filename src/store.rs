@@ -105,6 +105,14 @@ impl ChatStore {
         inner.chats.iter().find(|chat| chat.key == key).cloned()
     }
 
+    /// Whether another topic already owns this session path.
+    pub async fn session_path_conflict(&self, path: &Path, key: &str) -> bool {
+        let inner = self.inner.lock().await;
+        inner.chats.iter().any(|chat| {
+            chat.key != key && chat.session_path.as_deref() == Some(path)
+        })
+    }
+
     /// The chat whose status message is `message_id`, if any.
     pub async fn status_owner(&self, message_id: i64) -> Option<ChatState> {
         let inner = self.inner.lock().await;
