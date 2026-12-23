@@ -1,9 +1,9 @@
 # TODO
 
-## Optional: replace formatter placeholders with structural restoration
+## Optional: remove formatter placeholder strings after unified scanning
 
-`markdown_to_telegram_html` now uses a per-run marker namespace absent from the source. A future refactoring can remove string sentinels for literal code regions, fenced code blocks, and inline code spans entirely.
+`src/format/scanner.rs` now assigns literal, fenced, and inline source regions in one pass. Final LC/CB/IC restoration still uses per-run string markers and global replacement.
 
-Use structured segments or source positions and restore them in one pass. Source text then cannot collide with internal markers by construction, and inserted content cannot be processed again by later restoration iterations.
+A future refactoring can carry structured segments through the remaining Markdown passes and render them directly. This would eliminate sentinels and repeated replacement entirely.
 
-Preserve the existing opaque `<pre>`/`<code>` behavior, entity spellings, and Markdown code-span boundaries. Keep regressions for marker-like source text, cross-marker-boundary forgery, nested literal regions, early code restoration, and exponential expansion.
+Preserve the existing opaque `<pre>`/`<code>` behavior, entity spellings, Markdown code-span boundaries, and regressions for marker-like source text, cross-marker-boundary forgery, nested regions, and exponential expansion.
