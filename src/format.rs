@@ -1,6 +1,6 @@
 use html5ever::tokenizer::{Tag, TagKind};
 use regex::{Regex, RegexBuilder};
-use std::{borrow::Cow, sync::LazyLock};
+use std::{borrow::Cow, collections::HashSet, sync::LazyLock};
 
 use crate::error::TgpiError;
 
@@ -240,6 +240,45 @@ fn restored_anchor_start(tag: &Tag, nested: bool) -> Option<String> {
     Some(render_start_tag(tag))
 }
 
+/// Marker prefix whose bare `tgpi<N>:` token is absent from the source.
+/// Checking the bare token also prevents forgery across a generated marker's
+/// trailing delimiter.
+struct PlaceholderNamespace {
+    prefix: String,
+}
+
+impl PlaceholderNamespace {
+    fn new(text: &str) -> Self {
+        const BASE: &str = "tgpi";
+
+        let mut used = HashSet::new();
+        for (start, _) in text.match_indices(BASE) {
+            let suffix = &text[start + BASE.len()..];
+            let digits = suffix
+                .bytes()
+                .take_while(|byte| byte.is_ascii_digit())
+                .count();
+            if digits == 0 || suffix.as_bytes().get(digits) != Some(&b':') {
+                continue;
+            }
+            if let Ok(nonce) = suffix[..digits].parse::<usize>() {
+                used.insert(nonce);
+            }
+        }
+
+        let nonce = (0..=used.len())
+            .find(|nonce| !used.contains(nonce))
+            .expect("range always contains an unused nonce");
+        Self {
+            prefix: format!("\u{E000}{BASE}{nonce}:"),
+        }
+    }
+
+    fn marker(&self, kind: &str, index: usize) -> String {
+        format!("{}{kind}{index}\u{E000}", self.prefix)
+    }
+}
+
 /// Convert Markdown to Telegram HTML.
 ///
 /// Supports: code blocks, inline code, headings, bullet lists, horizontal
@@ -249,10 +288,11 @@ fn restored_anchor_start(tag: &Tag, nested: bool) -> Option<String> {
 pub fn markdown_to_telegram_html(markdown: &str) -> String {
     // Step 1: Escape HTML entities in the raw markdown
     let mut text = escape_html(markdown);
+    let placeholders = PlaceholderNamespace::new(&text);
 
     // Step 2: Keep literal code/pre regions opaque before any code conversion.
     // Telegram owns highlighting; their contents and inner tags stay literal.
-    let (protected, literal_code_regions) = protect_literal_code_regions(&text);
+    let (protected, literal_code_regions) = protect_literal_code_regions(&text, &placeholders);
     text = protected;
 
     // Step 3: Extract and protect code blocks (```...```)
@@ -263,11 +303,14 @@ pub fn markdown_to_telegram_html(markdown: &str) -> String {
     text = CODE_BLOCK_RE
         .replace_all(&text, |caps: &regex::Captures| {
             let lang = &caps[1];
-            let code =
-                restore_escaped_literal_code_regions(&caps[2], &literal_code_regions);
+            let code = restore_escaped_literal_code_regions(
+                &caps[2],
+                &literal_code_regions,
+                &placeholders,
+            );
             let code = code.trim();
             let idx = code_blocks.len();
-            let placeholder = format!("\u{E000}CB{idx}\u{E000}");
+            let placeholder = placeholders.marker("CB", idx);
             if lang.is_empty() {
                 code_blocks.push(format!("<pre>{}</pre>", code.trim()));
             } else {
@@ -288,8 +331,12 @@ pub fn markdown_to_telegram_html(markdown: &str) -> String {
     text = INLINE_CODE_RE
         .replace_all(&text, |caps: &regex::Captures| {
             let idx = inline_codes.len();
-            let placeholder = format!("\u{E000}IC{idx}\u{E000}");
-            let code = restore_escaped_literal_code_regions(&caps[1], &literal_code_regions);
+            let placeholder = placeholders.marker("IC", idx);
+            let code = restore_escaped_literal_code_regions(
+                &caps[1],
+                &literal_code_regions,
+                &placeholders,
+            );
             inline_codes.push(format!("<code>{}</code>", code));
             placeholder
         })
@@ -385,20 +432,17 @@ pub fn markdown_to_telegram_html(markdown: &str) -> String {
 
     // Step 15: Restore inline code placeholders
     for (idx, code) in inline_codes.iter().enumerate() {
-        text = text.replace(&format!("\u{E000}IC{idx}\u{E000}"), code);
+        text = text.replace(&placeholders.marker("IC", idx), code);
     }
 
     // Step 16: Restore code block placeholders
     for (idx, block) in code_blocks.iter().enumerate() {
-        text = text.replace(&format!("\u{E000}CB{idx}\u{E000}"), block);
+        text = text.replace(&placeholders.marker("CB", idx), block);
     }
 
     // Step 17: Restore literal code/pre regions after every other conversion.
     for (index, region) in literal_code_regions.iter().enumerate() {
-        text = text.replace(
-            &format!("\u{E000}LC{index}\u{E000}"),
-            &region.restored,
-        );
+        text = text.replace(&placeholders.marker("LC", index), &region.restored);
     }
 
     text
@@ -759,5 +803,79 @@ mod tests {
         let result = markdown_to_telegram_html(input);
         assert!(result.contains("# not a heading"));
         assert!(result.contains("- not a bullet"));
+    }
+
+    fn literal_marker(index: usize) -> String {
+        format!("\u{E000}LC{index}\u{E000}")
+    }
+
+    #[test]
+    fn test_source_placeholder_markers_stay_literal() {
+        let source_markers = format!(
+            "{}{}{}{}{}{}",
+            literal_marker(0),
+            "\u{E000}CB0\u{E000}",
+            "\u{E000}IC0\u{E000}",
+            "\u{E000}tgpi0:LC0\u{E000}",
+            "\u{E000}tgpi0:CB0\u{E000}",
+            "\u{E000}tgpi0:IC0\u{E000}",
+        );
+        let input = format!("{source_markers}<code>**x**</code>\n```\nblock\n```\n`inline`");
+        let expected =
+            format!("{source_markers}<code>**x**</code>\n<pre>block</pre>\n<code>inline</code>");
+        assert_eq!(markdown_to_telegram_html(&input), expected);
+    }
+
+    #[test]
+    fn test_placeholder_namespace_skips_all_source_nonces() {
+        let source = (0..20_000)
+            .map(|nonce| format!("tgpi{nonce}:"))
+            .collect::<String>();
+        let namespace = PlaceholderNamespace::new(&source);
+        assert_eq!(namespace.prefix, "\u{E000}tgpi20000:");
+    }
+
+    #[test]
+    fn test_source_marker_cannot_reuse_generated_trailing_delimiter() {
+        let input = "`a` `b`tgpi0:IC0\u{E000}";
+        let expected = "<code>a</code> <code>b</code>tgpi0:IC0\u{E000}";
+        assert_eq!(markdown_to_telegram_html(input), expected);
+    }
+
+    #[test]
+    fn test_source_literal_markers_survive_early_code_restoration() {
+        let marker = literal_marker(0);
+        let escaped = "&lt;code&gt;**x**&lt;/code&gt;";
+        for (input, expected) in [
+            (
+                format!("`{marker}<code>**x**</code>`"),
+                format!("<code>{marker}{escaped}</code>"),
+            ),
+            (
+                format!("```\n{marker}<code>**x**</code>\n```"),
+                format!("<pre>{marker}{escaped}</pre>"),
+            ),
+        ] {
+            assert_eq!(markdown_to_telegram_html(&input), expected);
+        }
+    }
+
+    #[test]
+    fn test_literal_code_markers_do_not_expand() {
+        let mut input = String::new();
+        for index in 0..18 {
+            input.push_str("<code>");
+            if index < 17 {
+                input.push_str(&literal_marker(index + 1));
+                input.push_str(&literal_marker(index + 1));
+            } else {
+                input.push('x');
+            }
+            input.push_str("</code>");
+        }
+
+        let output = markdown_to_telegram_html(&input);
+        assert_eq!(output.chars().count(), input.chars().count());
+        assert!(output == input);
     }
 }

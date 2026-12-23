@@ -4,7 +4,7 @@ use html5ever::tokenizer::{
 };
 use std::cell::RefCell;
 
-use super::{RestoreNode, TagRestoration};
+use super::{PlaceholderNamespace, RestoreNode, TagRestoration};
 
 #[derive(Debug, Default)]
 struct SingleTag {
@@ -141,7 +141,10 @@ impl TagRestoration {
         LiteralCodeRegion { restored, escaped }
     }
 
-    fn render_with_literal_code_placeholders(&self) -> (String, Vec<LiteralCodeRegion>) {
+    fn render_with_literal_code_placeholders(
+        &self,
+        placeholders: &PlaceholderNamespace,
+    ) -> (String, Vec<LiteralCodeRegion>) {
         let mut output = String::new();
         let mut regions = Vec::new();
         let mut index = 0;
@@ -164,7 +167,7 @@ impl TagRestoration {
                 _ => None,
             };
             if let Some((end, id)) = opaque {
-                let placeholder = format!("\u{E000}LC{}\u{E000}", regions.len());
+                let placeholder = placeholders.marker("LC", regions.len());
                 regions.push(self.literal_code_region(index, end, id));
                 output.push_str(&placeholder);
                 index = end + 1;
@@ -222,20 +225,21 @@ pub(super) fn restore_telegram_html_tags(text: &str) -> String {
     parse_tag_restoration(text).render()
 }
 
-pub(super) fn protect_literal_code_regions(text: &str) -> (String, Vec<LiteralCodeRegion>) {
-    parse_tag_restoration(text).render_with_literal_code_placeholders()
+pub(super) fn protect_literal_code_regions(
+    text: &str,
+    placeholders: &PlaceholderNamespace,
+) -> (String, Vec<LiteralCodeRegion>) {
+    parse_tag_restoration(text).render_with_literal_code_placeholders(placeholders)
 }
 
 pub(super) fn restore_escaped_literal_code_regions(
     text: &str,
     regions: &[LiteralCodeRegion],
+    placeholders: &PlaceholderNamespace,
 ) -> String {
     let mut text = text.to_string();
     for (index, region) in regions.iter().enumerate() {
-        text = text.replace(
-            &format!("\u{E000}LC{index}\u{E000}"),
-            &region.escaped,
-        );
+        text = text.replace(&placeholders.marker("LC", index), &region.escaped);
     }
     text
 }
