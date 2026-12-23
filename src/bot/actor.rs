@@ -52,14 +52,6 @@ struct RunningWork {
     seq: u64,
 }
 
-fn finish_abort(result: &Result<()>, running: &mut Option<RunningWork>) -> bool {
-    if result.is_err() {
-        return false;
-    }
-    *running = None;
-    true
-}
-
 struct Actor {
     ctx: ActorContext<BotUpdate>,
     bot: Client,
@@ -347,8 +339,7 @@ impl Actor {
             return;
         }
         let update = pending.pop_front().expect("pending update");
-        self.perform_action(action, update, session, pending, running)
-            .await;
+        self.perform_action(action, update, session, pending).await;
     }
 
     async fn handle_running(
@@ -374,8 +365,7 @@ impl Actor {
             search_waiting,
             session.is_some(),
         );
-        self.perform_action(action, update, session, pending, running)
-            .await;
+        self.perform_action(action, update, session, pending).await;
     }
 
     async fn perform_action(
@@ -384,7 +374,6 @@ impl Actor {
         update: ActorUpdate<BotUpdate>,
         session: Option<Arc<dyn PiSession>>,
         pending: &mut VecDeque<ActorUpdate<BotUpdate>>,
-        running: &mut Option<RunningWork>,
     ) {
         match action {
             RunningAction::Queue => pending.push_back(update),
@@ -411,7 +400,7 @@ impl Actor {
             }
             RunningAction::Abort => {
                 if let BotUpdate::Command { message, .. } = update.payload {
-                    self.abort(&message, running).await;
+                    self.abort(&message).await;
                 }
             }
             RunningAction::BusyNew | RunningAction::BusyRetry => {
@@ -464,7 +453,7 @@ impl Actor {
         self.state.chat_state.has_search_reply(&key).await
     }
 
-    async fn abort(&self, message: &Message, running: &mut Option<RunningWork>) {
+    async fn abort(&self, message: &Message) {
         let key = chat_key(self.ctx.key());
         if let Some(key) = &key {
             self.state.chat_state.cancel_search_reply(key).await;
@@ -474,7 +463,8 @@ impl Actor {
             Some(session) => session.abort().await,
             None => Ok(()),
         };
-        let confirmed = finish_abort(&result, running);
+        // The owner future releases running only after it finishes cleanup.
+        let confirmed = result.is_ok();
         if confirmed
             && let Some(session) = session
         {
