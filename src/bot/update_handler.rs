@@ -6,7 +6,7 @@ use serde_json::Value;
 use tgbot::api::Client;
 use tgbot::handler::UpdateHandler;
 use tgbot::types::{
-    CallbackQuery, Chat, MaybeInaccessibleMessage, Message, Update, UpdateType,
+    CallbackQuery, Chat, CreateForumTopic, MaybeInaccessibleMessage, Message, Update, UpdateType,
 };
 
 use crate::conversation::GENERAL_THREAD_ID;
@@ -29,6 +29,7 @@ enum ControlAction {
     GeneralStart,
     GeneralHelp,
     GeneralReject,
+    CreateTopic,
 }
 
 const FORUM_REQUIRED: &str =
@@ -93,6 +94,10 @@ impl BotHandler {
         match control_action(&key, command) {
             ControlAction::Route => {}
             ControlAction::Ignore => return,
+            ControlAction::CreateTopic => {
+                self.create_topic(message).await;
+                return;
+            }
             action => {
                 self.dispatch_general(message, action).await;
                 return;
@@ -113,6 +118,31 @@ impl BotHandler {
             BotUpdate::Other(message)
         };
         self.route(key, update).await;
+    }
+
+    async fn create_topic(&self, message: Message) {
+        let bot = self.tg.clone();
+        let router = self.router.clone();
+        self.outgoing(None, async move {
+            let chat_id = tg::chat_id(&message);
+            let result = create_topic_and_route(&bot, &router, chat_id).await;
+
+            if let Err(error) = result {
+                warn!("topic creation failed: chat={chat_id} error={error}");
+                if let Err(report_error) = transport::send_error(
+                    &bot,
+                    chat_id,
+                    None,
+                    &format!("❌ Could not create topic: {error}"),
+                )
+                .await
+                {
+                    warn!("topic error report failed: chat={chat_id} error={report_error}");
+                }
+            }
+            Ok::<Value, String>(Value::Null)
+        })
+        .await;
     }
 
     async fn dispatch_general(&self, message: Message, action: ControlAction) {
@@ -145,7 +175,7 @@ impl BotHandler {
                 )
                 .await;
             }
-            ControlAction::Route | ControlAction::Ignore => {
+            ControlAction::Route | ControlAction::Ignore | ControlAction::CreateTopic => {
                 unreachable!("non-General control action")
             }
         }
@@ -326,6 +356,9 @@ impl UpdateHandler for BotHandler {
 }
 
 fn control_action(key: &ConversationKey, command: Option<commands::Command>) -> ControlAction {
+    if command == Some(commands::Command::New) {
+        return ControlAction::CreateTopic;
+    }
     if key.is_general() {
         return match command {
             Some(commands::Command::Start) => ControlAction::GeneralStart,
@@ -338,6 +371,36 @@ fn control_action(key: &ConversationKey, command: Option<commands::Command>) -> 
         return ControlAction::Ignore;
     }
     ControlAction::Route
+}
+
+async fn create_topic_and_route(
+    bot: &Client,
+    router: &RouterHandle<BotUpdate>,
+    chat_id: i64,
+) -> Result<(), String> {
+    let topic = bot
+        .execute(CreateForumTopic::new(chat_id, "New session"))
+        .await
+        .map_err(|error| error.to_string())?;
+    let key = topic_conversation_key(chat_id, topic.message_thread_id)?;
+    router
+        .update(key, BotUpdate::InitializeSession)
+        .await
+        .map_err(|error| error.reason)?;
+    Ok(())
+}
+
+fn topic_conversation_key(
+    chat_id: i64,
+    thread_id: i64,
+) -> Result<ConversationKey, String> {
+    if thread_id <= GENERAL_THREAD_ID {
+        return Err(format!("Telegram returned invalid new topic ID: {thread_id}"));
+    }
+    Ok(ConversationKey::Telegram {
+        chat_id,
+        message_thread_id: thread_id,
+    })
 }
 
 fn conversation_key(
@@ -368,6 +431,9 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::bot::actor::tests::{
+        loopback_client, read_json_request, write_json_response,
+    };
 
     fn message(chat: serde_json::Value, thread_id: Option<i64>) -> Message {
         let mut value = json!({
@@ -447,7 +513,19 @@ mod tests {
         );
         assert_eq!(
             control_action(&general, Some(commands::Command::New)),
+            ControlAction::CreateTopic
+        );
+        assert_eq!(
+            control_action(&topic, Some(commands::Command::New)),
+            ControlAction::CreateTopic
+        );
+        assert_eq!(
+            control_action(&general, Some(commands::Command::Clear)),
             ControlAction::GeneralReject
+        );
+        assert_eq!(
+            control_action(&topic, Some(commands::Command::Clear)),
+            ControlAction::Route
         );
         assert_eq!(control_action(&general, None), ControlAction::Ignore);
         assert_eq!(
@@ -455,6 +533,76 @@ mod tests {
             ControlAction::Ignore
         );
         assert_eq!(control_action(&topic, None), ControlAction::Route);
+    }
+
+    #[test]
+    fn create_topic_routes_initialize_to_the_new_actor() {
+        smol::block_on(async_compat::Compat::new(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback listener");
+            let address = listener.local_addr().expect("loopback address");
+            let server = smol::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept createTopic");
+                let request = read_json_request(&mut stream).await;
+                write_json_response(
+                    &mut stream,
+                    r#"{"ok":true,"result":{"message_thread_id":20,"name":"New session","icon_color":7322096}}"#,
+                )
+                .await
+                .expect("write createTopic response");
+                request
+            });
+            let bot = loopback_client(address);
+            let (initialized_tx, initialized_rx) = smol::channel::bounded(1);
+            let router = crate::bot::router::Router::spawn(
+                move |ctx, rx| {
+                    let initialized_tx = initialized_tx.clone();
+                    async move {
+                        while let Ok(update) = rx.recv().await {
+                            if matches!(update.payload, BotUpdate::InitializeSession) {
+                                initialized_tx.send(ctx.key().clone()).await.ok();
+                            }
+                        }
+                    }
+                },
+                std::time::Duration::from_secs(60),
+            );
+
+            create_topic_and_route(&bot, &router.handle(), 10)
+                .await
+                .expect("create and route topic");
+
+            let key = smol::future::or(
+                async { initialized_rx.recv().await.ok() },
+                async {
+                    smol::Timer::after(std::time::Duration::from_secs(1)).await;
+                    None
+                },
+            )
+            .await
+            .expect("InitializeSession reached new actor");
+            assert_eq!(key.chat_id(), 10);
+            assert_eq!(key.thread_id(), 20);
+
+            let request = server.await;
+            assert_eq!(request["chat_id"], 10);
+            assert_eq!(request["name"], "New session");
+            router.shutdown().await;
+        }));
+    }
+
+    #[test]
+    fn new_topic_ids_must_be_concrete_and_not_general() {
+        assert_eq!(
+            topic_conversation_key(10, 20).expect("new topic key"),
+            ConversationKey::Telegram {
+                chat_id: 10,
+                message_thread_id: 20,
+            }
+        );
+        assert!(topic_conversation_key(10, GENERAL_THREAD_ID).is_err());
+        assert!(topic_conversation_key(10, 0).is_err());
     }
 
     #[test]

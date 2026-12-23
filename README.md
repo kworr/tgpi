@@ -55,8 +55,10 @@ tgpi gateway restart  # Restart
 
 | Command | Description |
 |---------|-------------|
-| `/start`, `/help` | Welcome message and command list |
-| `/new` | Create a fresh session |
+| `/start` | Show the General command keyboard; ignored in topics |
+| `/help` | Show the same static help in General and topics |
+| `/new` | Create a new topic with a fresh session |
+| `/clear` | Reset the current topic's session |
 | `/sessions` | List and switch sessions |
 | `/handback` | Resume session in terminal |
 | `/abort` | Cancel running operation |

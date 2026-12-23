@@ -27,6 +27,8 @@ pub enum BotUpdate {
     Other(Message),
     Callback(CallbackQuery),
     TopicName(Message),
+    /// Initialize a freshly created forum topic with a new session.
+    InitializeSession,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,7 +42,7 @@ enum RunningAction {
     Steer,
     Queue,
     Abort,
-    BusyNew,
+    BusyClear,
     BusyRetry,
 }
 
@@ -132,7 +134,8 @@ fn running_action(
     match update {
         BotUpdate::Command { command, .. } => match command {
             Command::Abort => RunningAction::Abort,
-            Command::New => RunningAction::BusyNew,
+            Command::New => RunningAction::Queue,
+            Command::Clear => RunningAction::BusyClear,
             Command::Retry => RunningAction::BusyRetry,
             _ => RunningAction::Queue,
         },
@@ -250,7 +253,7 @@ impl Actor {
         let prompt_gate = Arc::new(PromptGate::new());
         let dispatch_gate = prompt_gate.clone();
         let future = async move {
-            let result = dispatch_work(&bot, &state, update.payload, dispatch_gate).await;
+            let result = dispatch_work(&bot, &state, &key, update.payload, dispatch_gate).await;
             let chat_key = chat_key(&key);
             handler::clear_tracked_reaction(&bot, &state.chat_state, &chat_key).await;
             if context.is_stopped() {
@@ -433,7 +436,7 @@ impl Actor {
                     self.abort(&message, &prompt_gate).await;
                 }
             }
-            RunningAction::BusyNew | RunningAction::BusyRetry => {
+            RunningAction::BusyClear | RunningAction::BusyRetry => {
                 if let BotUpdate::Command { message, command } = update.payload {
                     self.busy(&message, command).await;
                 }
@@ -559,6 +562,7 @@ impl Actor {
             return;
         }
         let name = match command {
+            Command::Clear => "/clear",
             Command::New => "/new",
             Command::Retry => "/retry",
             _ => return,
@@ -601,13 +605,14 @@ fn update_message(update: &BotUpdate) -> Option<&Message> {
         | BotUpdate::Photo(message)
         | BotUpdate::Other(message)
         | BotUpdate::TopicName(message) => Some(message),
-        BotUpdate::Callback(_) => None,
+        BotUpdate::Callback(_) | BotUpdate::InitializeSession => None,
     }
 }
 
 async fn dispatch_work(
     bot: &Client,
     state: &HandlerState,
+    key: &ConversationKey,
     update: BotUpdate,
     prompt_gate: Arc<PromptGate>,
 ) -> Result<()> {
@@ -652,10 +657,46 @@ async fn dispatch_work(
             }
             Ok(())
         }
+        BotUpdate::InitializeSession => initialize_session(bot, state, key).await,
     }
+}
+
+async fn initialize_session(
+    bot: &Client,
+    state: &HandlerState,
+    key: &ConversationKey,
+) -> Result<()> {
+    let ctx = session_context(key);
+    let chat_id = key.chat_id();
+    let thread_id = transport::thread_field(key.thread_id());
+    match state.sessions.create_new(&ctx).await {
+        Ok(session) => {
+            let info = session.info();
+            transport::send_in_html(
+                bot,
+                chat_id,
+                thread_id,
+                format!(
+                    "✅ New session created.\nWorkspace: <code>{}</code>",
+                    info.workspace.display()
+                ),
+            )
+            .await?;
+        }
+        Err(error) => {
+            transport::send_error(
+                bot,
+                chat_id,
+                thread_id,
+                &format!("❌ Failed to create session: {error}"),
+            )
+            .await?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 mod abort_tests;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

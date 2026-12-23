@@ -17,7 +17,7 @@ use crate::store::ChatStore;
 use super::*;
 use smol::io::{AsyncReadExt, AsyncWriteExt};
 
-pub(super) async fn read_json_request(stream: &mut smol::net::TcpStream) -> serde_json::Value {
+pub(crate) async fn read_json_request(stream: &mut smol::net::TcpStream) -> serde_json::Value {
     let mut request = Vec::new();
     let mut buffer = [0; 1024];
     let header_end = loop {
@@ -46,7 +46,7 @@ pub(super) async fn read_json_request(stream: &mut smol::net::TcpStream) -> serd
         .expect("request JSON")
 }
 
-pub(super) async fn write_json_response(
+pub(crate) async fn write_json_response(
     stream: &mut smol::net::TcpStream,
     body: &str,
 ) -> std::io::Result<()> {
@@ -69,7 +69,7 @@ pub(super) async fn signaled(rx: &mpsc::Receiver<()>, wait: Duration) -> bool {
     .await
 }
 
-pub(super) fn loopback_client(address: std::net::SocketAddr) -> tgbot::api::Client {
+pub(crate) fn loopback_client(address: std::net::SocketAddr) -> tgbot::api::Client {
     let http = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(5))
@@ -861,6 +861,89 @@ fn telegram_session_context_preserves_the_full_key() {
 }
 
 #[test]
+fn initialize_session_creates_fresh_session_in_actor_context() {
+    smol::block_on(async_compat::Compat::new(async {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mut state = handler_state(dir.path());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory_calls = calls.clone();
+        let session_path = dir.path().join("fresh.jsonl");
+        let factory_path = session_path.clone();
+        let factory: Arc<SessionFactory> = Arc::new(move |config, ctx, bootstrap| {
+            let calls = factory_calls.clone();
+            let session_path = factory_path.clone();
+            Box::pin(async move {
+                assert!(bootstrap.is_none(), "/new must not consume bootstrap");
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (prompt_tx, _prompt_rx) = mpsc::bounded(1);
+                let session = FakeSession::new(
+                    SessionInfo {
+                        session_id: "fresh".to_string(),
+                        session_path,
+                        workspace: config.workspace.clone(),
+                        model: None,
+                        session_name: None,
+                    },
+                    prompt_tx,
+                );
+                let _ = ctx;
+                Ok(Arc::new(session) as Arc<dyn PiSession>)
+            })
+        });
+        state.sessions =
+            SessionRegistry::with_factory(state.config.clone(), state.store.clone(), factory);
+
+        let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let address = listener.local_addr().expect("loopback address");
+        let server = smol::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept confirmation");
+            let request = read_json_request(&mut stream).await;
+            write_json_response(
+                &mut stream,
+                r#"{"ok":true,"result":{"message_id":1,"date":0,"chat":{"id":10,"type":"supergroup","title":"T"},"text":"ok"}}"#,
+            )
+            .await
+            .expect("write confirmation");
+            request
+        });
+        let bot = loopback_client(address);
+        let key = ConversationKey::Telegram {
+            chat_id: 10,
+            message_thread_id: 20,
+        };
+
+        dispatch_work(
+            &bot,
+            &state,
+            &key,
+            BotUpdate::InitializeSession,
+            Arc::new(PromptGate::new()),
+        )
+        .await
+        .expect("initialize fresh session");
+
+        let request = server.await;
+        assert_eq!(request["message_thread_id"], 20);
+        assert!(
+            request["text"]
+                .as_str()
+                .expect("confirmation text")
+                .contains("New session created"),
+            "{request}"
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let stored = state
+            .store
+            .get("10::20")
+            .await
+            .and_then(|chat| chat.session_path);
+        assert_eq!(stored, Some(session_path));
+    }));
+}
+
+#[test]
 fn immediate_controls_do_not_reorder_ordinary_work() {
     let text = BotUpdate::Text(message());
     assert_eq!(
@@ -873,7 +956,11 @@ fn immediate_controls_do_not_reorder_ordinary_work() {
     );
     assert_eq!(
         running_action(&command(Command::New), WorkKind::Prompt, false, false, true),
-        RunningAction::BusyNew
+        RunningAction::Queue
+    );
+    assert_eq!(
+        running_action(&command(Command::Clear), WorkKind::Prompt, false, false, true),
+        RunningAction::BusyClear
     );
     assert_eq!(
         running_action(&command(Command::Retry), WorkKind::Prompt, false, false, true),

@@ -23,6 +23,7 @@ pub enum Command {
     Start,
     Help,
     New,
+    Clear,
     Sessions,
     Handback,
     Abort,
@@ -38,7 +39,8 @@ impl Command {
         &[
             (Command::Start, "start", "Show command keyboard"),
             (Command::Help, "help", "Show usage guide"),
-            (Command::New, "new", "Create a new session"),
+            (Command::New, "new", "Create a new topic with a fresh session"),
+            (Command::Clear, "clear", "Reset this topic's session"),
             (Command::Sessions, "sessions", "List and switch sessions"),
             (Command::Handback, "handback", "Resume session in terminal"),
             (Command::Abort, "abort", "Cancel running operation"),
@@ -110,7 +112,16 @@ pub async fn dispatch(
     match cmd {
         Command::Start => {}
         Command::Help => send_help(bot, msg).await?,
-        Command::New => sessions::cmd_new(bot, msg, state).await?,
+        Command::New => {
+            transport::send_error(
+                bot,
+                tg::chat_id(msg),
+                tg::thread_id(msg),
+                "❌ /new topic creation is unavailable in this path.",
+            )
+            .await?;
+        }
+        Command::Clear => sessions::cmd_clear(bot, msg, state).await?,
         Command::Sessions => sessions::cmd_sessions(bot, msg, state).await?,
         Command::Handback => sessions::cmd_handback(bot, msg, state).await?,
         Command::Abort => {
@@ -146,17 +157,22 @@ pub async fn send_help(bot: &Client, msg: &Message) -> crate::error::Result<()> 
 }
 
 fn general_keyboard() -> ReplyMarkup {
-    ReplyKeyboardMarkup::from(vec![vec![KeyboardButton::new("/help")]])
-        .with_resize_keyboard(true)
-        .with_is_persistent(true)
-        .into()
+    ReplyKeyboardMarkup::from(vec![vec![
+        KeyboardButton::new("/new"),
+        KeyboardButton::new("/help"),
+    ]])
+    .with_resize_keyboard(true)
+    .with_is_persistent(true)
+    .into()
 }
 
 fn help_text() -> &'static str {
     "<b>General:</b>\n\
+     /new — Create a new topic with a fresh session\n\
      /help — Show this help\n\n\
      <b>Forum topics:</b>\n\
-     /new — Create a fresh session\n\
+     /new — Create another topic with a fresh session\n\
+     /clear — Reset this topic's session\n\
      /model — Switch this session's model\n\
      /retry — Re-send the last prompt\n\
      /abort — Cancel the running operation\n\
@@ -175,12 +191,14 @@ mod tests {
         let markup = serde_json::to_value(general_keyboard()).expect("serialize keyboard");
         assert_eq!(markup["is_persistent"], true);
         assert_eq!(markup["resize_keyboard"], true);
-        assert_eq!(markup["keyboard"][0][0]["text"], "/help");
+        assert_eq!(markup["keyboard"][0][0]["text"], "/new");
+        assert_eq!(markup["keyboard"][0][1]["text"], "/help");
         assert!(markup["keyboard"][1].is_null());
 
         let help = help_text();
         assert!(!help.contains("Current session"));
-        assert!(help.contains("/new"));
+        assert!(help.contains("/clear"));
+        assert!(help.contains("Create a new topic"));
         assert!(help.contains("General"));
     }
 }

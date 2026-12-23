@@ -3,7 +3,7 @@
 //! The message is created on the first turn of a chat and pinned there, so the status
 //! line stays visible at the top of the topic. Later turns edit that message instead of
 //! posting more pins, and every `status.update_every` tool steps the text is refreshed.
-//! `/new` starts a new session, so it drops the stored id and posts a new message: the
+//! `/clear` starts a new session, so it drops the stored id and posts a new message: the
 //! text doubles as the confirmation, and the old message stays where it is. Telegram
 //! also posts a service message about the pin; the update handler deletes it, so the
 //! chat shows the status line alone.
@@ -154,7 +154,7 @@ pub async fn ensure(
 
 /// Start a fresh status message for a new session.
 ///
-/// The stored id is forgotten and a new message is posted and pinned, so `/new` answers
+/// The stored id is forgotten and a new message is posted and pinned, so `/clear` answers
 /// with the fresh status line instead of a separate confirmation. The previous message
 /// is left in the chat, still pinned, and is no longer edited. A failing post leaves no
 /// id, and the next turn posts one.

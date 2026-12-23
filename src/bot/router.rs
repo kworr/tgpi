@@ -32,6 +32,12 @@ pub enum ConversationKey {
 }
 
 impl ConversationKey {
+    pub fn chat_id(&self) -> i64 {
+        match self {
+            Self::Telegram { chat_id, .. } => *chat_id,
+        }
+    }
+
     pub fn thread_id(&self) -> ThreadId {
         match self {
             Self::Telegram {

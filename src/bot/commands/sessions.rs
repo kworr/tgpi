@@ -5,8 +5,8 @@ use crate::bot::handler::HandlerState;
 use crate::bot::tg;
 use crate::bot::transport;
 
-/// /new — Create a new Pi session for this chat
-pub async fn cmd_new(
+/// /clear — Create a fresh Pi session for the current forum topic.
+pub async fn cmd_clear(
     bot: &Client,
     msg: &Message,
     state: &HandlerState,
@@ -17,7 +17,7 @@ pub async fn cmd_new(
     match state.sessions.create_new(&ctx).await {
         Ok(session) => {
             let info = session.info();
-            // The new session replaces the old status message: /new posts the fresh
+            // The new session replaces the old status message: /clear posts the fresh
             // status line itself instead of a separate "New Session created" reply.
             let posted = crate::bot::status::reset(
                 bot,
@@ -30,7 +30,7 @@ pub async fn cmd_new(
             .await;
             if posted.is_none() {
                 // Without a posted status message (feature off, or Telegram refused it),
-                // /new still has to confirm itself.
+                // /clear still has to confirm itself.
                 state
                     .store
                     .update(&key, |chat| {

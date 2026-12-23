@@ -388,10 +388,14 @@ mod tests {
             commands::Command::parse(&command("/NEW"), ME),
             Some(commands::Command::New)
         );
+        assert_eq!(
+            commands::Command::parse(&command("/clear"), ME),
+            Some(commands::Command::Clear)
+        );
     }
 
     /// Only a `bot_command` entity makes a message a command: a prompt that
-    /// merely opens with a command word must reach pi, not `cmd_new`.
+    /// merely opens with a command word must reach pi, not `cmd_clear`.
     #[test]
     fn test_commands_parse_requires_entity() {
         for text in [
