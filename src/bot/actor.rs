@@ -365,7 +365,7 @@ impl Actor {
         let session = if is_abort(&pending.front().expect("pending update").payload) {
             None
         } else {
-            self.steer_target().await
+            self.running_session().await
         };
         let search_waiting = self
             .search_waiting(&pending.front().expect("pending update").payload)
@@ -402,7 +402,7 @@ impl Actor {
             .map(|running| running.kind)
             .unwrap_or(WorkKind::Command);
         let session = if work == WorkKind::Prompt && !is_abort(&update.payload) {
-            self.steer_target().await
+            self.running_session().await
         } else {
             None
         };
@@ -509,21 +509,15 @@ impl Actor {
 
     /// Session a text update can steer into, when Pi still reports an active run.
     ///
-    /// A failed state query must not push the text behind the whole running update, so an
-    /// unreadable state is treated as active. Pi keeps steering that no run drains and
-    /// delivers it at the start of the next run, which is still sooner than the end of this one.
-    async fn steer_target(&self) -> Option<Arc<dyn PiSession>> {
+    /// An unreadable state is treated as idle on purpose. Pi holds steering that no run
+    /// drains until the next run starts, so guessing "active" could leave the text waiting
+    /// for a run the actor never starts; queueing it here instead lets the actor deliver it
+    /// as its own prompt when this work finishes.
+    async fn running_session(&self) -> Option<Arc<dyn PiSession>> {
         let session = self.session().await?;
         match session.is_running().await {
             Ok(true) => Some(session),
-            Ok(false) => None,
-            Err(error) => {
-                warn!(
-                    "steering on an unreadable RPC state: key={:?} error={error}",
-                    self.ctx.key()
-                );
-                Some(session)
-            }
+            Ok(false) | Err(_) => None,
         }
     }
 

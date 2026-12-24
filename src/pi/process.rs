@@ -182,36 +182,77 @@ pub(crate) async fn pid_exited(pid: u32, timeout: std::time::Duration) -> bool {
 
 #[cfg(all(test, unix, any(target_os = "freebsd", target_os = "linux")))]
 mod tests {
+    use std::os::unix::process::CommandExt as _;
+    use std::path::Path;
+    use std::time::Duration;
+
     use super::*;
 
+    /// Tells the probe run of this same test binary which role it plays.
     const PROBE: &str = "TGPI_PDEATHSIG_PROBE";
+    /// Where the probe parent writes the pid of the child it leaves behind.
+    const PIDFILE: &str = "TGPI_PDEATHSIG_PIDFILE";
 
     #[test]
-    fn spawned_child_arms_the_parent_death_signal() {
-        // The probe is this same test binary, started through `command`, so it exits
-        // non-zero unless the kernel already holds the armed signal for it.
-        let exe = std::env::current_exe().expect("current test binary");
-        let mut child = command(&exe)
-            .args([
-                "--exact",
-                "pi::process::tests::probe_reports_the_armed_signal",
-                "--nocapture",
-            ])
-            .env(PROBE, "1")
-            .spawn()
-            .expect("spawn probe");
-        let status = smol::block_on(child.status()).expect("probe status");
-        assert!(status.success(), "probe reported {status}");
+    fn the_arming_call_sets_the_signal_before_exec() {
+        // Runs in the forked child: arm the signal the same way `command` does and read it
+        // back. A kernel that refuses or ignores the call fails the spawn, not an assertion.
+        let mut probe = std::process::Command::new("/bin/sh");
+        probe.arg("-c").arg("exit 0");
+        // SAFETY: the hook only issues syscalls, which an async-signal-safe child hook may do.
+        unsafe {
+            probe.pre_exec(|| {
+                arm_parent_death_signal(libc::getppid())?;
+                let armed = parent_death_signal()?;
+                if armed != PARENT_DEATH_SIGNAL {
+                    return Err(io::Error::from_raw_os_error(libc::EINVAL));
+                }
+                Ok(())
+            });
+        }
+        let status = probe.status().expect("spawn the armed probe");
+        assert!(status.success(), "armed probe reported {status}");
     }
 
     #[test]
-    fn probe_reports_the_armed_signal() {
-        if std::env::var_os(PROBE).is_none() {
+    fn child_dies_when_its_parent_exits() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let pidfile = dir.path().join("child.pid");
+        let exe = std::env::current_exe().expect("current test binary");
+        let status = std::process::Command::new(exe)
+            .args([
+                "--exact",
+                "pi::process::tests::probe_parent_that_leaves_a_child",
+                "--nocapture",
+            ])
+            .env(PROBE, "parent")
+            .env(PIDFILE, &pidfile)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run the probe parent");
+        assert!(status.success(), "probe parent reported {status}");
+
+        let pid = smol::block_on(wait_for_pid(pidfile, Duration::from_secs(5)))
+            .expect("probe parent wrote the child pid");
+        assert!(
+            smol::block_on(pid_exited(pid, Duration::from_secs(5))),
+            "child {pid} outlived the parent that spawned it"
+        );
+    }
+
+    /// Probe role: spawn a child the way tgpi spawns Pi, report its pid, and exit at once
+    /// without disposing it. The parent-death signal must be what removes the child.
+    #[test]
+    fn probe_parent_that_leaves_a_child() {
+        if std::env::var_os(PROBE).as_deref() != Some(std::ffi::OsStr::new("parent")) {
             return;
         }
-        assert_eq!(
-            parent_death_signal().expect("read the armed parent-death signal"),
-            PARENT_DEATH_SIGNAL
-        );
+        let pidfile = std::env::var(PIDFILE).expect("pid file path");
+        let child = command(Path::new("/bin/sleep"))
+            .arg("30")
+            .spawn()
+            .expect("spawn the probe child");
+        std::fs::write(pidfile, child.id().to_string()).expect("write the child pid");
     }
 }
