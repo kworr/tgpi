@@ -1,5 +1,6 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use log::{error, info, warn};
 use smol::channel as mpsc;
@@ -498,7 +499,41 @@ async fn clear_tracked_reaction_with<F, Fut, E>(
 /// A command too long for one message goes out as several messages, so the
 /// whole command line stays visible. The first message carries the header and
 /// is the one later edited to show the result.
+/// Report how long a chat-visible post took, so Telegram throttling shows up in the log.
+///
+/// Activity is posted from the same task that consumes Pi's stream, so a slow send is
+/// also chat-visible lag: the model may already be several steps ahead of the messages.
+fn log_post(kind: &str, started: Instant, written: usize) {
+    let elapsed = started.elapsed();
+    if elapsed >= Duration::from_secs(1) {
+        warn!(
+            "slow {kind} post: messages={written} ms={}",
+            elapsed.as_millis()
+        );
+    } else {
+        info!(
+            "{kind} posted: messages={written} ms={}",
+            elapsed.as_millis()
+        );
+    }
+}
+
 async fn send_tool(
+    bot: &Client,
+    chat_id: i64,
+    thread_id: Option<i64>,
+    call: &ToolCall,
+    tail: &[String],
+    verbosity: crate::config::ToolVerbosity,
+) -> Option<(Vec<transport::MessageId>, Option<String>)> {
+    let started = Instant::now();
+    let result = post_tool(bot, chat_id, thread_id, call, tail, verbosity).await;
+    let written = result.as_ref().map_or(0, |(ids, _)| ids.len());
+    log_post("tool", started, written);
+    result
+}
+
+async fn post_tool(
     bot: &Client,
     chat_id: i64,
     thread_id: Option<i64>,
@@ -562,14 +597,16 @@ async fn post_answer(
     thread_id: Option<i64>,
     text: &str,
 ) -> AnswerDelivery {
+    let started = Instant::now();
     let result = transport::send_html_split(bot, chat_id, thread_id, text).await;
 
     match result {
         Ok(Some(message)) => {
             info!(
-                "answer chunk posted: message_id={} text_len={}",
+                "answer chunk posted: message_id={} text_len={} ms={}",
                 message.id,
-                text.len()
+                text.len(),
+                started.elapsed().as_millis()
             );
             AnswerDelivery::Complete
         }
@@ -638,11 +675,15 @@ async fn flush_thinking(
     buffer: &mut String,
 ) {
     let text = std::mem::take(buffer);
+    let started = Instant::now();
+    let mut written = 0;
     for message in progress::thinking_messages(&text) {
-        if let Err(e) = transport::send_in_html(bot, chat_id, thread_id, message).await {
-            warn!("failed to post reasoning: error={}", e);
+        match transport::send_in_html(bot, chat_id, thread_id, message).await {
+            Ok(_) => written += 1,
+            Err(e) => warn!("failed to post reasoning: error={}", e),
         }
     }
+    log_post("reasoning", started, written);
 }
 
 /// Process a text prompt through the Pi session with streaming.
