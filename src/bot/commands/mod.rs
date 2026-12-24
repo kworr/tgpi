@@ -159,6 +159,7 @@ pub async fn send_help(bot: &Client, msg: &Message) -> crate::error::Result<()> 
 fn general_keyboard() -> ReplyMarkup {
     ReplyKeyboardMarkup::from(vec![vec![
         KeyboardButton::new("/new"),
+        KeyboardButton::new("/model"),
         KeyboardButton::new("/help"),
     ]])
     .with_resize_keyboard(true)
@@ -169,6 +170,7 @@ fn general_keyboard() -> ReplyMarkup {
 fn help_text() -> &'static str {
     "<b>General:</b>\n\
      /new — Create a new topic with a fresh session\n\
+     /model — Set the global default model\n\
      /help — Show this help\n\n\
      <b>Forum topics:</b>\n\
      /new — Create another topic with a fresh session\n\
@@ -192,13 +194,15 @@ mod tests {
         assert_eq!(markup["is_persistent"], true);
         assert_eq!(markup["resize_keyboard"], true);
         assert_eq!(markup["keyboard"][0][0]["text"], "/new");
-        assert_eq!(markup["keyboard"][0][1]["text"], "/help");
+        assert_eq!(markup["keyboard"][0][1]["text"], "/model");
+        assert_eq!(markup["keyboard"][0][2]["text"], "/help");
         assert!(markup["keyboard"][1].is_null());
 
         let help = help_text();
         assert!(!help.contains("Current session"));
         assert!(help.contains("/clear"));
         assert!(help.contains("Create a new topic"));
+        assert!(help.contains("global default model"));
         assert!(help.contains("General"));
     }
 }

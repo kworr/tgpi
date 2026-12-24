@@ -28,6 +28,7 @@ enum ControlAction {
     Ignore,
     GeneralStart,
     GeneralHelp,
+    GeneralModel,
     GeneralReject,
     CreateTopic,
 }
@@ -91,6 +92,25 @@ impl BotHandler {
             return;
         }
         let command = commands::Command::parse(&message, self.state.bot_username.as_deref());
+        if key.is_general() {
+            let chat_key = crate::bot::state::chat_key(key.chat_id(), key.thread_id());
+            if command.is_some() {
+                self.state.chat_state.cancel_search_reply(&chat_key).await;
+            } else if should_consume_general_search(
+                &key,
+                command,
+                self.state.chat_state.has_search_reply(&chat_key).await,
+            ) {
+                let bot = self.tg.clone();
+                let state = self.state.clone();
+                self.outgoing(None, async move {
+                    commands::model::consume_filter_reply(&bot, &message, &state).await;
+                    Ok::<Value, String>(Value::Null)
+                })
+                .await;
+                return;
+            }
+        }
         match control_action(&key, command) {
             ControlAction::Route => {}
             ControlAction::Ignore => return,
@@ -167,6 +187,17 @@ impl BotHandler {
                 })
                 .await;
             }
+            ControlAction::GeneralModel => {
+                let bot = self.tg.clone();
+                let state = self.state.clone();
+                self.outgoing(None, async move {
+                    commands::model::cmd_model(&bot, &message, &state)
+                        .await
+                        .map(|_| Value::Null)
+                        .map_err(|error| error.to_string())
+                })
+                .await;
+            }
             ControlAction::GeneralReject => {
                 self.send_message_error(
                     &message,
@@ -190,11 +221,14 @@ impl BotHandler {
         let key = self.callback_key(&query).await;
         match key {
             Ok(Some(key)) if key.is_general() => {
-                self.reject_callback(
-                    query,
-                    None,
-                    "❌ General callbacks are not supported yet.",
-                )
+                let bot = self.tg.clone();
+                let state = self.state.clone();
+                self.outgoing(None, async move {
+                    commands::model::handle_model_callback(&bot, &query, &state)
+                        .await
+                        .map(|_| Value::Null)
+                        .map_err(|error| error.to_string())
+                })
                 .await;
             }
             Ok(Some(key)) => self.route(key, BotUpdate::Callback(query)).await,
@@ -355,6 +389,14 @@ impl UpdateHandler for BotHandler {
     }
 }
 
+fn should_consume_general_search(
+    key: &ConversationKey,
+    command: Option<commands::Command>,
+    search_waiting: bool,
+) -> bool {
+    key.is_general() && command.is_none() && search_waiting
+}
+
 fn control_action(key: &ConversationKey, command: Option<commands::Command>) -> ControlAction {
     if command == Some(commands::Command::New) {
         return ControlAction::CreateTopic;
@@ -363,6 +405,7 @@ fn control_action(key: &ConversationKey, command: Option<commands::Command>) -> 
         return match command {
             Some(commands::Command::Start) => ControlAction::GeneralStart,
             Some(commands::Command::Help) => ControlAction::GeneralHelp,
+            Some(commands::Command::Model) => ControlAction::GeneralModel,
             Some(_) => ControlAction::GeneralReject,
             None => ControlAction::Ignore,
         };
@@ -527,12 +570,36 @@ mod tests {
             control_action(&topic, Some(commands::Command::Clear)),
             ControlAction::Route
         );
+        assert_eq!(
+            control_action(&general, Some(commands::Command::Model)),
+            ControlAction::GeneralModel
+        );
         assert_eq!(control_action(&general, None), ControlAction::Ignore);
         assert_eq!(
             control_action(&topic, Some(commands::Command::Start)),
             ControlAction::Ignore
         );
         assert_eq!(control_action(&topic, None), ControlAction::Route);
+    }
+
+    #[test]
+    fn general_search_replies_use_control_path_only_while_waiting() {
+        let general = ConversationKey::Telegram {
+            chat_id: 10,
+            message_thread_id: GENERAL_THREAD_ID,
+        };
+        let topic = ConversationKey::Telegram {
+            chat_id: 10,
+            message_thread_id: 20,
+        };
+        assert!(should_consume_general_search(&general, None, true));
+        assert!(!should_consume_general_search(&general, None, false));
+        assert!(!should_consume_general_search(
+            &general,
+            Some(commands::Command::Help),
+            true
+        ));
+        assert!(!should_consume_general_search(&topic, None, true));
     }
 
     #[test]

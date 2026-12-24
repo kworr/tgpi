@@ -82,6 +82,7 @@ cp .env.example .env                     # Or use .env as fallback
 - **Validation**: run tests after code changes. Do not block large refactors on Clippy lints; CI or a later clean session handles them. Never claim Clippy is clean without a fresh run.
 - **Error handling**: `thiserror` enum (`TgpiError`) with `to_friendly_error()`; `From<tgbot::api::ExecuteError>` for API errors; only `main()` uses `stacked_errors`
 - **Session management**: per-topic actor-owned `SessionRegistry::fork`; root registry is control-only. Owner disposes before `Exited` and during panic cleanup; failed disposal retains the owner for retry.
+- **Default model**: Pi global `settings.json` is the only source for new processes. General `/model` writes it under the Pi-compatible lock with readback; topic `/model` remains session-only. Legacy tgpi startup `pi.model` / `PI_MODEL` override is ignored.
 - **Conversation actors**: serialize updates per full chat/thread key; active text uses RPC steering. Session startup is payload-driven: restore for valid session-requiring updates, fresh-if-unbound for topic initialization, skip for control/invalid updates.
 - **Streaming**: `PiEvent` enum + mpsc channel; `bot/progress.rs` sends the answer, each reasoning block and every tool call as separate messages
 - **Status message**: one pinned message per chat key, edited in place; `/clear` posts a fresh one
@@ -110,7 +111,7 @@ cp .env.example .env                     # Or use .env as fallback
 | `/handback` | Resume session in terminal |
 | `/abort` | Cancel running operation |
 | `/retry` | Re-send last prompt |
-| `/model [filter]` | Model picker: filter, ten per page, Back / Search / Next |
+| `/model [filter]` | General: global default picker; topics: session model picker |
 | `/context` | Show session stats |
 | `/tree` | View conversation tree |
 

@@ -39,6 +39,19 @@ impl std::fmt::Debug for RpcSession {
     }
 }
 
+fn new_client_options(
+    workspace: &std::path::Path,
+    program: PathBuf,
+    session_path: PathBuf,
+) -> RpcClientOptions {
+    RpcClientOptions {
+        program,
+        cwd: Some(workspace.to_path_buf()),
+        session_path: Some(session_path),
+        ..RpcClientOptions::default()
+    }
+}
+
 impl RpcSession {
     pub async fn create(
         config: Arc<TgpiConfig>,
@@ -58,17 +71,10 @@ impl RpcSession {
                 directory.join("session.jsonl")
             }
         };
-        let (provider, model) = model_flags(config.pi_model.as_deref())?;
+        // Pi global settings own the default model for every new process.
         let program = which::which("pi")
             .map_err(|_| TgpiError::PiProcess("`pi` CLI not found on PATH".to_string()))?;
-        let options = RpcClientOptions {
-            program,
-            cwd: Some(config.workspace.clone()),
-            session_path: Some(session_path),
-            provider,
-            model,
-            ..RpcClientOptions::default()
-        };
+        let options = new_client_options(&config.workspace, program, session_path);
         Self::with_client(
             options,
             ctx,
@@ -266,21 +272,6 @@ fn parse_model(value: &str) -> Result<(String, String)> {
         )));
     }
     Ok((provider.to_string(), model.to_string()))
-}
-
-fn model_flags(value: Option<&str>) -> Result<(Option<String>, Option<String>)> {
-    value
-        .map(|value| {
-            if value.contains('/') {
-                let (provider, model) = parse_model(value)?;
-                Ok((Some(provider), Some(model)))
-            } else if value.is_empty() {
-                Err(TgpiError::PiSession("RPC model ID is empty".to_string()))
-            } else {
-                Ok((None, Some(value.to_string())))
-            }
-        })
-        .unwrap_or(Ok((None, None)))
 }
 
 #[derive(Deserialize)]
@@ -817,16 +808,28 @@ mod tests {
     }
 
     #[test]
+    fn new_client_options_leave_default_model_to_pi_global_settings() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let session_path = dir.path().join("session.jsonl");
+        let options = new_client_options(
+            dir.path(),
+            PathBuf::from("pi"),
+            session_path.clone(),
+        );
+
+        assert_eq!(options.cwd, Some(dir.path().to_path_buf()));
+        assert_eq!(options.session_path, Some(session_path));
+        assert_eq!(options.provider, None);
+        assert_eq!(options.model, None);
+    }
+
+    #[test]
     fn model_ids_require_provider_and_model() {
         assert!(parse_model("model-only").is_err());
         assert!(parse_model("/model").is_err());
         assert_eq!(
             parse_model("provider/model/with/slashes").expect("model"),
             ("provider".to_string(), "model/with/slashes".to_string())
-        );
-        assert_eq!(
-            model_flags(Some("model-only")).expect("startup model"),
-            (None, Some("model-only".to_string()))
         );
     }
 

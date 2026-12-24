@@ -22,7 +22,6 @@ fn test_session(dir: &Path) -> CliSession {
             sherpa_onnx_model_dir: None,
             sherpa_onnx_num_threads: 1,
             pi_session_path: None,
-            pi_model: None,
             pi_timeout_secs: 1,
             status_enabled: false,
             status_update_every: 0,

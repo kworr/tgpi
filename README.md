@@ -63,7 +63,7 @@ tgpi gateway restart  # Restart
 | `/handback` | Resume session in terminal |
 | `/abort` | Cancel running operation |
 | `/retry` | Re-send last prompt |
-| `/model` | Show/set current AI model |
+| `/model` | General: set global default model; topics: set session model |
 | `/context` | Show session stats |
 | `/tree` | View conversation tree |
 

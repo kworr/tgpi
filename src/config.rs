@@ -66,7 +66,6 @@ pub struct TelegramSection {
 #[serde(default)]
 pub struct PiSection {
     pub workspace: Option<PathBuf>,
-    pub model: Option<String>,
     pub session_path: Option<PathBuf>,
     pub tool_verbosity: Option<ToolVerbosity>,
     pub timeout_secs: Option<u64>,
@@ -114,7 +113,6 @@ pub struct TgpiConfig {
     pub sherpa_onnx_model_dir: Option<PathBuf>,
     pub sherpa_onnx_num_threads: u32,
     pub pi_session_path: Option<PathBuf>,
-    pub pi_model: Option<String>,
     /// How long one pi turn may run before tgpi kills it.
     pub pi_timeout_secs: u64,
     /// Keep a status message per chat, mirroring pi's status line.
@@ -203,9 +201,6 @@ pub fn load_config() -> Result<TgpiConfig> {
         .map(PathBuf::from)
         .or(toml_config.pi.session_path);
 
-    let pi_model = env_override("PI_MODEL")
-        .or(toml_config.pi.model);
-
     let proxy = env_override("HTTP_PROXY")
         .or(env_override("HTTPS_PROXY"))
         .or(env_override("ALL_PROXY"))
@@ -239,7 +234,6 @@ pub fn load_config() -> Result<TgpiConfig> {
         sherpa_onnx_model_dir,
         sherpa_onnx_num_threads,
         pi_session_path,
-        pi_model,
         pi_timeout_secs,
         status_enabled,
         status_update_every,
@@ -411,7 +405,7 @@ tool_verbosity = "all"
         let config: TomlConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(config.telegram.bot_token.as_deref(), Some("test-token"));
         assert_eq!(config.telegram.allowed_user_ids, vec![123, 456]);
-        assert_eq!(config.pi.model.as_deref(), Some("test-model"));
+        // Legacy pi.model is ignored; Pi global settings own the default model.
         assert_eq!(config.pi.tool_verbosity, Some(ToolVerbosity::All));
     }
 
@@ -424,7 +418,6 @@ bot_token = "test-token"
         let config: TomlConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(config.telegram.bot_token.as_deref(), Some("test-token"));
         assert!(config.telegram.allowed_user_ids.is_empty());
-        assert!(config.pi.model.is_none());
         assert!(config.pi.tool_verbosity.is_none());
     }
 

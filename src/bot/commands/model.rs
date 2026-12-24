@@ -18,9 +18,26 @@ use crate::bot::progress::split_escaped;
 use crate::bot::tg;
 use crate::bot::transport;
 use crate::bot::transport::{ChatId, MessageId, ThreadId};
+use crate::conversation::GENERAL_THREAD_ID;
 use crate::error::TgpiError;
+use crate::pi::settings::{parse_model_id, read_default, write_default};
 use crate::format::escape_html;
 use crate::pi::cli_session::{CliSession, ModelInfo};
+
+fn is_general_thread(thread_id: Option<ThreadId>) -> bool {
+    thread_id.unwrap_or(GENERAL_THREAD_ID) == GENERAL_THREAD_ID
+}
+
+async fn global_default_model() -> String {
+    match read_default().await {
+        Ok(Some((provider, model))) => format!("{provider}/{model}"),
+        Ok(None) => "default".to_string(),
+        Err(error) => {
+            warn!("cannot read global default model: {error}");
+            "default".to_string()
+        }
+    }
+}
 
 /// /model [filter] — show the model picker, filtered by `filter`.
 pub async fn cmd_model(
@@ -33,19 +50,23 @@ pub async fn cmd_model(
     let key = crate::bot::state::chat_key(chat_id, thread_id);
     let ctx = crate::bot::state::chat_key_to_context(&key);
 
-    let session = match state.sessions.get_or_create(&ctx).await {
-        Ok(s) => s,
-        Err(e) => {
-            transport::send_in_html(bot, chat_id, thread_id, format!("❌ Session error: {e}"))
-                .await?;
-            return Ok(());
-        }
+    let current = if is_general_thread(thread_id) {
+        global_default_model().await
+    } else {
+        let session = match state.sessions.get_or_create(&ctx).await {
+            Ok(s) => s,
+            Err(e) => {
+                transport::send_in_html(bot, chat_id, thread_id, format!("❌ Session error: {e}"))
+                    .await?;
+                return Ok(());
+            }
+        };
+        session
+            .info()
+            .model
+            .clone()
+            .unwrap_or_else(|| "default".to_string())
     };
-    let current = session
-        .info()
-        .model
-        .clone()
-        .unwrap_or_else(|| "default".to_string());
 
     let filter = command_filter(tg::text(msg).unwrap_or_default());
     let filter = (!filter.is_empty()).then_some(filter);
@@ -221,6 +242,36 @@ async fn select_model(
     };
     if !models.iter().any(|model| model.to_string() == model_id.as_str()) {
         selection_answer(bot, query, "❌ Model is no longer available.", silent).await?;
+        return Ok(());
+    }
+
+    if is_general_thread(thread_id) {
+        let key = crate::bot::state::chat_key(context.chat_id, thread_id);
+        let (provider, model) = match parse_model_id(&model_id) {
+            Ok(parsed) => parsed,
+            Err(error) => {
+                selection_answer(bot, query, &format!("❌ {error}"), silent).await?;
+                return Ok(());
+            }
+        };
+        if let Err(error) = write_default(&provider, &model).await {
+            selection_answer(bot, query, &format!("❌ Could not save global default: {error}"), silent)
+                .await?;
+            return Ok(());
+        }
+        state.chat_state.cancel_search_reply(&key).await;
+        state
+            .picker_cache
+            .retire(context.chat_id, context.message_id, thread_id)
+            .await;
+        delete_message_best_effort(bot, context.chat_id, context.message_id).await;
+        selection_answer(
+            bot,
+            query,
+            &format!("✅ Global default model set to {model_id}"),
+            silent,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -855,6 +906,9 @@ async fn current_model(
     thread_id: Option<ThreadId>,
     state: &HandlerState,
 ) -> String {
+    if is_general_thread(thread_id) {
+        return global_default_model().await;
+    }
     let key = crate::bot::state::chat_key(chat_id, thread_id);
     let ctx = crate::bot::state::chat_key_to_context(&key);
     match state.sessions.get_or_create(&ctx).await {
@@ -978,6 +1032,13 @@ mod tests {
             page,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn general_thread_scope_includes_wire_general_and_canonical_general() {
+        assert!(is_general_thread(None));
+        assert!(is_general_thread(Some(GENERAL_THREAD_ID)));
+        assert!(!is_general_thread(Some(20)));
     }
 
     #[test]
