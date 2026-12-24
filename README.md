@@ -109,7 +109,7 @@ pin = true
 
 [state]
 # Forget sessions unused for this many days and no longer bound to a chat.
-# Only the database row goes; the session files stay on disk. 0 keeps them.
+# The session file and its directory go with it. 0 keeps them.
 retention_days = 365
 ```
 

@@ -226,33 +226,41 @@ impl ChatStore {
 
     /// Delete sessions not used for `days` days and no longer bound to a chat.
     ///
-    /// The session files themselves are left alone; this only forgets the row.
+    /// The session file and its directory go with the row. The directory is removed
+    /// only when the session file leaves it empty, so a bootstrapped session that lives
+    /// next to other files never loses them. A file that cannot be removed keeps its
+    /// row, so the next start retries.
     pub async fn prune_sessions(&self, days: u32) -> usize {
         if days == 0 {
             return 0;
         }
         let cutoff = now_secs() - i64::from(days) * 86_400;
         let conn = self.conn.lock().await;
-        let removed = conn
-            .execute(
-                "DELETE FROM sessions WHERE last_used_at < ?1 \
-                 AND path NOT IN (SELECT session_path FROM chats WHERE session_path IS NOT NULL)",
-                (cutoff,),
-            )
-            .await;
-        match removed {
-            Ok(count) => {
-                let count = count as usize;
-                if count > 0 {
-                    info!("pruned {count} sessions unused for {days} days");
-                }
-                count
-            }
+        let expired = match session_paths_before(&conn, cutoff).await {
+            Ok(paths) => paths,
             Err(e) => {
-                warn!("cannot prune sessions: error={e}");
-                0
+                warn!("cannot list expired sessions: error={e}");
+                return 0;
+            }
+        };
+        let mut removed = 0;
+        for path in expired {
+            if let Err(e) = remove_session_files(Path::new(&path)) {
+                warn!("cannot delete an expired session: path={path} error={e}");
+                continue;
+            }
+            match conn
+                .execute("DELETE FROM sessions WHERE path = ?1", (path.as_str(),))
+                .await
+            {
+                Ok(_) => removed += 1,
+                Err(e) => warn!("cannot forget an expired session: path={path} error={e}"),
             }
         }
+        if removed > 0 {
+            info!("pruned {removed} sessions unused for {days} days");
+        }
+        removed
     }
 
     /// Import `state.toml` once, then rename it.
@@ -489,6 +497,55 @@ fn text_at(row: &Row, index: usize) -> Result<Option<String>> {
             "unexpected state column type",
             format!("{other:?}"),
         )),
+    }
+}
+
+async fn session_paths_before(conn: &Connection, cutoff: i64) -> Result<Vec<String>> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT path FROM sessions WHERE last_used_at < ?1 \
+             AND path NOT IN (SELECT session_path FROM chats WHERE session_path IS NOT NULL)",
+        )
+        .await
+        .map_err(|e| store_error("cannot prepare the prune query", e))?;
+    let mut rows = stmt
+        .query((cutoff,))
+        .await
+        .map_err(|e| store_error("cannot run the prune query", e))?;
+    let mut paths = Vec::new();
+    while let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| store_error("cannot read a prune row", e))?
+    {
+        if let Some(path) = text_at(&row, 0)? {
+            paths.push(path);
+        }
+    }
+    Ok(paths)
+}
+
+/// Remove an expired session's file and, when it leaves the directory empty, the directory.
+///
+/// Only an empty directory is removed: a session that points into a directory holding
+/// other files keeps that directory.
+fn remove_session_files(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let Some(dir) = path.parent() else {
+        return Ok(());
+    };
+    let empty = std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none());
+    if !empty {
+        return Ok(());
+    }
+    match std::fs::remove_dir(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -755,10 +812,14 @@ mod tests {
             let old = sessions.join("old");
             let bound = sessions.join("bound");
             let recent = sessions.join("recent");
-            for path in [&old, &bound, &recent] {
+            let shared = sessions.join("shared");
+            for path in [&old, &bound, &recent, &shared] {
                 std::fs::create_dir_all(path).expect("session dir");
                 std::fs::write(path.join("session.jsonl"), "").expect("session file");
             }
+            // A session that shares its directory with anything else keeps the directory.
+            let shared_extra = shared.join("notes.txt");
+            std::fs::write(&shared_extra, "keep me").expect("extra file");
             let store = store_in_dir(&dir);
             store
                 .update("10::20", |chat| {
@@ -770,7 +831,7 @@ mod tests {
             {
                 let conn = smol::block_on(store.conn.lock());
                 let long_ago = now_secs() - 400 * 86_400;
-                for path in [&old, &bound] {
+                for path in [&old, &bound, &shared] {
                     let text = path.join("session.jsonl").to_string_lossy().to_string();
                     smol::block_on(conn.execute(
                         "UPDATE sessions SET last_used_at = ?2 WHERE path = ?1",
@@ -781,9 +842,24 @@ mod tests {
             }
 
             let removed = store.prune_sessions(365).await;
-            assert_eq!(removed, 1, "only the unbound old session goes");
-            let left = store.session_count();
-            assert_eq!(left, 2, "the bound and the recent session stay");
+            assert_eq!(removed, 2, "only the unbound old sessions go");
+            assert_eq!(
+                store.session_count(),
+                2,
+                "the bound and recent sessions stay"
+            );
+            assert!(!old.join("session.jsonl").exists());
+            assert!(!old.exists(), "the emptied session directory goes too");
+            assert!(!shared.join("session.jsonl").exists());
+            assert!(shared_extra.exists(), "an unrelated file survives");
+            assert!(
+                bound.join("session.jsonl").exists(),
+                "a bound session stays"
+            );
+            assert!(
+                recent.join("session.jsonl").exists(),
+                "a recent session stays"
+            );
         });
     }
 }

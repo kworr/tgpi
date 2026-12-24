@@ -84,7 +84,7 @@ pub struct VoiceSection {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct StateSection {
-    /// Forget sessions unused for this many days. 0 keeps them forever.
+    /// Forget sessions unused for this many days, files included. 0 keeps them.
     pub retention_days: Option<u32>,
 }
 
