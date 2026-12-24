@@ -814,6 +814,8 @@ async fn initialize_session(
         key.chat_id(),
         transport::thread_field(key.thread_id()),
         &info.session_path,
+        // No prompt follows, so the fresh session starts idle.
+        false,
     )
     .await;
     Ok(())

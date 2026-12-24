@@ -371,6 +371,7 @@ pub async fn photo_handler(
         tg::chat_id(msg),
         tg::thread_id(msg),
         &info.session_path,
+        true,
     )
     .await;
 
@@ -710,6 +711,7 @@ async fn process_prompt(
         chat_id,
         thread_id,
         &info.session_path,
+        true,
     )
     .await;
 

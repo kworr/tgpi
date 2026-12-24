@@ -95,6 +95,9 @@ async fn update_store(
 
 /// Create the status message for this chat, or reuse the stored one.
 ///
+/// `active` marks a run that is about to start. A session created without a prompt
+/// passes `false`, so a fresh topic shows the idle line until its first turn.
+///
 /// Returns the message id. Pin failures are logged and do not fail the turn: the
 /// message is still edited in place.
 pub async fn ensure(
@@ -104,6 +107,7 @@ pub async fn ensure(
     chat: ChatId,
     thread: Option<ThreadId>,
     session_path: &Path,
+    active: bool,
 ) -> Option<MessageId> {
     let stored = state.store.get(key).await;
     let snapshot = snapshot_of(state, session_path).await;
@@ -120,7 +124,7 @@ pub async fn ensure(
     if !state.config.status_enabled {
         return None;
     }
-    let text = status_text_with_activity(&snapshot, session_path, true);
+    let text = status_text_with_activity(&snapshot, session_path, active);
 
     match stored.as_ref().and_then(|chat| chat.status_message_id) {
         Some(message_id) => match transport::edit_text(bot, chat, message_id, &text).await {

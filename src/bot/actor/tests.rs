@@ -965,6 +965,12 @@ fn initialize_session_creates_fresh_session_in_actor_context() {
     smol::block_on(async_compat::Compat::new(async {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let mut state = handler_state(dir.path());
+        // Initialization posts the confirmation and then the pinned status message, so
+        // the loopback server has to answer twice.
+        state.config = Arc::new(crate::config::TgpiConfig {
+            status_enabled: true,
+            ..(*state.config).clone()
+        });
         let calls = Arc::new(AtomicUsize::new(0));
         let factory_calls = calls.clone();
         let session_path = dir.path().join("fresh.jsonl");
@@ -1006,7 +1012,15 @@ fn initialize_session_creates_fresh_session_in_actor_context() {
             )
             .await
             .expect("write confirmation");
-            request
+            let (mut stream, _) = listener.accept().await.expect("accept status post");
+            let status_request = read_json_request(&mut stream).await;
+            write_json_response(
+                &mut stream,
+                r#"{"ok":true,"result":{"message_id":2,"date":0,"chat":{"id":10,"type":"supergroup","title":"T"},"text":"ok"}}"#,
+            )
+            .await
+            .expect("write status post");
+            (request, status_request)
         });
         let bot = loopback_client(address);
         let key = ConversationKey::Telegram {
@@ -1024,7 +1038,7 @@ fn initialize_session_creates_fresh_session_in_actor_context() {
         .await
         .expect("initialize fresh session");
 
-        let request = server.await;
+        let (request, status_request) = server.await;
         assert_eq!(request["message_thread_id"], 20);
         assert!(
             request["text"]
@@ -1034,6 +1048,13 @@ fn initialize_session_creates_fresh_session_in_actor_context() {
             "{request}"
         );
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert!(
+            status_request["text"]
+                .as_str()
+                .expect("status text")
+                .starts_with("💤 "),
+            "a fresh session must start idle: {status_request}"
+        );
         let stored = state
             .store
             .get("10::20")
