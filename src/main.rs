@@ -6,42 +6,12 @@ use tgpi::cli::{Cli, Commands, GatewayCommand};
 use tgpi::config;
 use tgpi::version;
 
-/// Kill any existing tgpi processes to ensure a clean start.
-fn kill_existing_processes() {
-    use std::process::Command;
-
-    let self_pid = std::process::id();
-    let Ok(output) = Command::new("pgrep").arg("-f").arg("tgpi").output() else {
-        return;
-    };
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
-        if let Ok(pid) = line.trim().parse::<u32>()
-            && pid != self_pid
-		{
-			eprintln!("killing previous tgpi process (pid {pid})...");
-			let _ = Command::new("kill").arg(pid.to_string()).status();
-        }
-    }
-
-    // Also kill orphan pi CLI children from both protocol generations.
-    let _ = Command::new("pkill").arg("-f").arg("pi --mode json").status();
-    let _ = Command::new("pkill").arg("-f").arg("pi --mode rpc").status();
-
-    // Wait for processes to die
-    std::thread::sleep(std::time::Duration::from_secs(1));
-}
-
 fn main() -> stacked_errors::Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
         Some(Commands::Start) | None => {
             let cfg = config::load_config().stack()?;
-
-            // Clean up any previous instances
-            kill_existing_processes();
 
             // Proxy is now configured on reqwest::Client in bot/mod.rs
             // No need to set env vars
