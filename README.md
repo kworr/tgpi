@@ -175,7 +175,7 @@ cargo test
 
 ## Features
 
-- **Per-topic sessions** — actor-owned conversation state with disposal on idle exit and panic cleanup
+- **Per-topic sessions** — actor-owned state, payload-driven startup, and disposal on idle exit and panic cleanup
 - **Streaming responses** — the answer edits in place, each reasoning block is a folded quote, and every tool call is its own notification with the full command
 - **Voice transcription** — send voice messages, get transcribed and processed
 - **Image processing** — send photos for visual analysis

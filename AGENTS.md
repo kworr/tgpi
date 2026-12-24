@@ -82,7 +82,7 @@ cp .env.example .env                     # Or use .env as fallback
 - **Validation**: run tests after code changes. Do not block large refactors on Clippy lints; CI or a later clean session handles them. Never claim Clippy is clean without a fresh run.
 - **Error handling**: `thiserror` enum (`TgpiError`) with `to_friendly_error()`; `From<tgbot::api::ExecuteError>` for API errors; only `main()` uses `stacked_errors`
 - **Session management**: per-topic actor-owned `SessionRegistry::fork`; root registry is control-only. Owner disposes before `Exited` and during panic cleanup; failed disposal retains the owner for retry.
-- **Conversation actors**: serialize updates per full chat/thread key; active text uses RPC steering
+- **Conversation actors**: serialize updates per full chat/thread key; active text uses RPC steering. Session startup is payload-driven: restore for valid session-requiring updates, fresh-if-unbound for topic initialization, skip for control/invalid updates.
 - **Streaming**: `PiEvent` enum + mpsc channel; `bot/progress.rs` sends the answer, each reasoning block and every tool call as separate messages
 - **Status message**: one pinned message per chat key, edited in place; `/clear` posts a fresh one
 - **Proxy**: set on the shared `reqwest::Client` in `bot/mod.rs`, not via env vars

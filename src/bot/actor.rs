@@ -31,6 +31,8 @@ pub enum BotUpdate {
     TopicName(Message),
     /// Initialize a freshly created forum topic with a new session.
     InitializeSession,
+    #[cfg(test)]
+    Panic,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -635,7 +637,90 @@ fn update_message(update: &BotUpdate) -> Option<&Message> {
         | BotUpdate::Other(message)
         | BotUpdate::TopicName(message) => Some(message),
         BotUpdate::Callback(_) | BotUpdate::InitializeSession => None,
+        #[cfg(test)]
+        BotUpdate::Panic => None,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionStartup {
+    Skip,
+    Restore,
+    FreshIfUnbound,
+}
+
+fn session_startup(update: &BotUpdate) -> SessionStartup {
+    match update {
+        BotUpdate::InitializeSession => SessionStartup::FreshIfUnbound,
+        #[cfg(test)]
+        BotUpdate::Panic => SessionStartup::Restore,
+        BotUpdate::TopicName(message) if tg::topic_name(message).is_some() => {
+            SessionStartup::FreshIfUnbound
+        }
+        BotUpdate::TopicName(_) | BotUpdate::Other(_) => SessionStartup::Skip,
+        BotUpdate::Command { command, .. } => match command {
+            Command::Start
+            | Command::Help
+            | Command::New
+            | Command::Clear
+            | Command::Abort
+            | Command::Sessions => SessionStartup::Skip,
+            _ => SessionStartup::Restore,
+        },
+        BotUpdate::Text(message) if tg::text(message).is_some() => SessionStartup::Restore,
+        BotUpdate::Voice(message) if tg::voice_file_id(message).is_some() => {
+            SessionStartup::Restore
+        }
+        BotUpdate::Photo(message) if tg::image_file_id(message).is_some() => {
+            SessionStartup::Restore
+        }
+        BotUpdate::Text(_) | BotUpdate::Voice(_) | BotUpdate::Photo(_) => SessionStartup::Skip,
+        BotUpdate::Callback(_) => SessionStartup::Restore,
+    }
+}
+
+async fn ensure_session(
+    bot: &Client,
+    state: &HandlerState,
+    key: &ConversationKey,
+    update: &BotUpdate,
+) -> Result<()> {
+    let policy = session_startup(update);
+    if policy == SessionStartup::Skip {
+        return Ok(());
+    }
+    let ctx = session_context(key);
+    if state.sessions.get(&ctx).await.is_some() {
+        return Ok(());
+    }
+
+    let result = match policy {
+        SessionStartup::Skip => Ok(()),
+        SessionStartup::Restore => state.sessions.get_or_create(&ctx).await.map(drop),
+        SessionStartup::FreshIfUnbound => {
+            let stored = state
+                .store
+                .get(&ctx.to_string())
+                .await
+                .and_then(|chat| chat.session_path);
+            if stored.is_some() {
+                state.sessions.get_or_create(&ctx).await.map(drop)
+            } else {
+                state.sessions.create_new(&ctx).await.map(drop)
+            }
+        }
+    };
+    if let Err(error) = result {
+        transport::send_error(
+            bot,
+            key.chat_id(),
+            transport::thread_field(key.thread_id()),
+            &format!("❌ Session error: {error}"),
+        )
+        .await?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 async fn dispatch_work(
@@ -645,6 +730,7 @@ async fn dispatch_work(
     update: BotUpdate,
     prompt_gate: Arc<PromptGate>,
 ) -> Result<()> {
+    ensure_session(bot, state, key, &update).await?;
     match update {
         BotUpdate::Command { message, command } => {
             if commands::model::consume_filter_reply(bot, &message, state).await {
@@ -687,6 +773,8 @@ async fn dispatch_work(
             Ok(())
         }
         BotUpdate::InitializeSession => initialize_session(bot, state, key).await,
+        #[cfg(test)]
+        BotUpdate::Panic => panic!("test panic"),
     }
 }
 
@@ -696,32 +784,20 @@ async fn initialize_session(
     key: &ConversationKey,
 ) -> Result<()> {
     let ctx = session_context(key);
-    let chat_id = key.chat_id();
-    let thread_id = transport::thread_field(key.thread_id());
-    match state.sessions.create_new(&ctx).await {
-        Ok(session) => {
-            let info = session.info();
-            transport::send_in_html(
-                bot,
-                chat_id,
-                thread_id,
-                format!(
-                    "✅ New session created.\nWorkspace: <code>{}</code>",
-                    info.workspace.display()
-                ),
-            )
-            .await?;
-        }
-        Err(error) => {
-            transport::send_error(
-                bot,
-                chat_id,
-                thread_id,
-                &format!("❌ Failed to create session: {error}"),
-            )
-            .await?;
-        }
-    }
+    let session = state.sessions.get(&ctx).await.ok_or_else(|| {
+        TgpiError::PiSession("Session initialization produced no session".to_string())
+    })?;
+    let info = session.info();
+    transport::send_in_html(
+        bot,
+        key.chat_id(),
+        transport::thread_field(key.thread_id()),
+        format!(
+            "✅ New session created.\nWorkspace: <code>{}</code>",
+            info.workspace.display()
+        ),
+    )
+    .await?;
     Ok(())
 }
 

@@ -8,6 +8,8 @@ General is control-only and cannot own a session. `/start` shows a persistent ke
 
 Each topic actor receives an independent `SessionRegistry::fork`; the root registry is control-only. The owner disposes its session before `Exited` and during panic cleanup. Failed disposal emits `Failed` and retains the session for retry. A session path bound to another topic is rejected.
 
+Session startup is payload-driven. Valid prompts, media and session commands restore the owner session. `InitializeSession` and topic-name service messages create fresh only when no binding exists, otherwise restore it. `/start`, `/help`, `/new`, `/clear`, idle `/abort`, `/sessions`, `Other` and invalid payloads do not eagerly create a session. `/clear` creates fresh in its command handler.
+
 | Input | Idle actor | Running actor | Execution and ordering |
 |---|---|---|---|
 | Ordinary text | Start with RPC `prompt` | RPC `steer` | Actor reads inbox during the run. Pi delivers steering after the current tool batch, default `one-at-a-time`. |
@@ -25,7 +27,7 @@ Each topic actor receives an independent `SessionRegistry::fork`; the root regis
 | Picker callbacks | Validate and apply against shared picker state | Queue in the actor inbox | Execute at the next idle boundary. Always call `answerCallbackQuery`, including invalid, stale, and expired callbacks. Source message identity and ownership tokens remain mandatory. |
 | Model-search reply | Consume once as the filter, then open the picker | Queue in the actor inbox; do not steer | Consume at the next idle boundary if the ownership token is still valid. Commands and non-text inputs cancel waiting and follow their own policy. |
 | Pin service message | Route deletion to outbound worker | Route deletion to outbound worker | No Pi prompt and no actor-only authorization check. |
-| Topic-name service message | Update shared durable topic state | Queue with the conversation | Serialize with session-title updates at the next idle boundary. |
+| Topic-name service message | Create fresh if unbound, otherwise restore; then update durable topic state | Queue with the conversation | Initialization is idempotent with `InitializeSession`. Serialize with session-title updates at the next idle boundary. |
 | Unauthorized message/callback | Do not create an actor | Do not create an actor | Send rejection or callback answer through outbound worker. |
 
 ## Failure and recovery policies

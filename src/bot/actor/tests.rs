@@ -117,6 +117,18 @@ pub(super) fn text_message_with_id(message_id: i64, text: &str) -> Message {
     .expect("valid message")
 }
 
+fn topic_name_message(name: &str) -> Message {
+    serde_json::from_value(serde_json::json!({
+        "message_id": 3,
+        "date": 1700000000,
+        "chat": {"id": 10, "type": "supergroup", "title": "T"},
+        "message_thread_id": 20,
+        "from": {"id": 5, "is_bot": false, "first_name": "A"},
+        "forum_topic_created": {"name": name, "icon_color": 7322096}
+    }))
+    .expect("valid topic service message")
+}
+
 fn other_message() -> Message {
     serde_json::from_str(
         r#"{"message_id":2,"date":1700000000,"chat":{"id":10,"type":"supergroup","title":"T"},"message_thread_id":20,"from":{"id":5,"is_bot":false,"first_name":"A"},"location":{"latitude":1.0,"longitude":2.0}}"#,
@@ -396,7 +408,13 @@ fn actor_loop_processes_a_routed_update() {
 fn abort_keeps_previous_cleanup_before_next_work() {
     smol::block_on(async_compat::Compat::new(async {
         let dir = tempfile::TempDir::new().expect("temp dir");
-        let state = handler_state(dir.path());
+        let mut state = handler_state(dir.path());
+        let (dispose_tx, _dispose_rx) = mpsc::bounded(1);
+        state.sessions = SessionRegistry::with_factory(
+            state.config.clone(),
+            state.store.clone(),
+            session_factory_with_dispose_signal(dir.path(), dispose_tx),
+        );
         let key = ConversationKey::Telegram {
             chat_id: 10,
             message_thread_id: 20,
@@ -414,21 +432,32 @@ fn abort_keeps_previous_cleanup_before_next_work() {
         let (abort_seen_tx, abort_seen_rx) = mpsc::bounded(1);
         let (typing_seen_tx, typing_seen_rx) = mpsc::bounded(1);
         let (release_typing_tx, release_typing_rx) = mpsc::bounded(1);
+        let (help_seen_tx, help_seen_rx) = mpsc::bounded(1);
 
         let mut server = smol::spawn(async move {
             let mut handlers = Vec::new();
-            for _ in 0..3 {
+            for _ in 0..6 {
                 let (mut stream, _) = listener.accept().await.expect("accept request");
                 let clear_seen = clear_seen_tx.clone();
                 let release_clear = release_clear_rx.clone();
                 let abort_seen = abort_seen_tx.clone();
                 let typing_seen = typing_seen_tx.clone();
                 let release_typing = release_typing_rx.clone();
+                let help_seen = help_seen_tx.clone();
                 handlers.push(smol::spawn(async move {
                     let request = read_json_request(&mut stream).await;
-                    if request.get("reaction").is_some() {
+                    if request["reaction"]
+                        .as_array()
+                        .is_some_and(|reaction| reaction.is_empty())
+                    {
                         clear_seen.send(()).await.ok();
                         release_clear.recv().await.ok();
+                        let _ = write_json_response(
+                            &mut stream,
+                            r#"{"ok":true,"result":true}"#,
+                        )
+                        .await;
+                    } else if request.get("reaction").is_some() {
                         let _ = write_json_response(
                             &mut stream,
                             r#"{"ok":true,"result":true}"#,
@@ -449,6 +478,16 @@ fn abort_keeps_previous_cleanup_before_next_work() {
                             r#"{"ok":true,"result":true}"#,
                         )
                         .await;
+                    } else if request["text"]
+                        .as_str()
+                        .is_some_and(|text| text.contains("General:"))
+                    {
+                        let _ = write_json_response(
+                            &mut stream,
+                            r#"{"ok":true,"result":{"message_id":99,"date":0,"chat":{"id":10,"type":"supergroup","title":"T"}}}"#,
+                        )
+                        .await;
+                        help_seen.send(()).await.ok();
                     } else {
                         panic!("unexpected Telegram request: {request}");
                     }
@@ -498,8 +537,17 @@ fn abort_keeps_previous_cleanup_before_next_work() {
         release_clear_tx.send(()).await.ok();
         let typing_after_cleanup = early_typing
             || signaled(&typing_seen_rx, Duration::from_secs(1)).await;
-        router.shutdown().await;
+        release_clear_tx.send(()).await.ok();
         release_typing_tx.send(()).await.ok();
+        handle
+            .update(key.clone(), command(Command::Help))
+            .await
+            .expect("route help barrier");
+        assert!(
+            signaled(&help_seen_rx, Duration::from_secs(1)).await,
+            "help did not run after the previous prompt"
+        );
+        router.shutdown().await;
 
         let server_finished = smol::future::or(
             async {
@@ -999,7 +1047,6 @@ fn initialize_session_creates_fresh_session_in_actor_context() {
 fn session_factory_with_dispose_signal(
     dir: &std::path::Path,
     dispose_tx: mpsc::Sender<()>,
-    panic_on_second_call: bool,
 ) -> Arc<SessionFactory> {
     let calls = Arc::new(AtomicUsize::new(0));
     let session_path = dir.join("owned.jsonl");
@@ -1009,9 +1056,6 @@ fn session_factory_with_dispose_signal(
         let session_path = session_path.clone();
         Box::pin(async move {
             let call = calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if panic_on_second_call && call > 0 {
-                panic!("factory panic");
-            }
             std::fs::write(&session_path, "").expect("write owned session");
             let (prompt_tx, _prompt_rx) = mpsc::bounded(1);
             let session = FakeSession::new(
@@ -1040,7 +1084,7 @@ fn actor_disposes_owned_session_on_idle_exit() {
         state.sessions = SessionRegistry::with_factory(
             state.config.clone(),
             state.store.clone(),
-            session_factory_with_dispose_signal(dir.path(), dispose_tx, false),
+            session_factory_with_dispose_signal(dir.path(), dispose_tx),
         );
         let key = ConversationKey::Telegram {
             chat_id: 10,
@@ -1091,7 +1135,7 @@ fn actor_disposes_owned_session_when_work_panics() {
         state.sessions = SessionRegistry::with_factory(
             state.config.clone(),
             state.store.clone(),
-            session_factory_with_dispose_signal(dir.path(), dispose_tx, true),
+            session_factory_with_dispose_signal(dir.path(), dispose_tx),
         );
         let key = ConversationKey::Telegram {
             chat_id: 10,
@@ -1117,9 +1161,9 @@ fn actor_disposes_owned_session_when_work_panics() {
         );
         router
             .handle()
-            .update(key, BotUpdate::InitializeSession)
+            .update(key, BotUpdate::Panic)
             .await
-            .expect("route panicking initialization");
+            .expect("route panicking update");
 
         assert!(
             signaled(&dispose_rx, Duration::from_secs(1)).await,
@@ -1203,6 +1247,153 @@ fn actor_preserves_session_when_dispose_fails() {
         );
         router.shutdown().await;
     }));
+}
+
+#[test]
+fn session_startup_skips_control_updates_that_do_not_need_a_session() {
+    assert_eq!(session_startup(&command(Command::Help)), SessionStartup::Skip);
+    assert_eq!(session_startup(&command(Command::Abort)), SessionStartup::Skip);
+    assert_eq!(session_startup(&command(Command::Clear)), SessionStartup::Skip);
+    assert_eq!(
+        session_startup(&BotUpdate::Other(other_message())),
+        SessionStartup::Skip
+    );
+    assert_eq!(
+        session_startup(&BotUpdate::Text(message())),
+        SessionStartup::Restore
+    );
+    assert_eq!(
+        session_startup(&BotUpdate::Text(other_message())),
+        SessionStartup::Skip
+    );
+    assert_eq!(
+        session_startup(&command(Command::Model)),
+        SessionStartup::Restore
+    );
+    assert_eq!(
+        session_startup(&BotUpdate::InitializeSession),
+        SessionStartup::FreshIfUnbound
+    );
+    assert_eq!(
+        session_startup(&BotUpdate::TopicName(topic_name_message("Topic"))),
+        SessionStartup::FreshIfUnbound
+    );
+}
+
+#[test]
+fn topic_name_initializes_a_fresh_session_only_when_unbound() {
+    smol::block_on(async {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mut state = handler_state(dir.path());
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory_calls = calls.clone();
+        let session_path = dir.path().join("fresh-topic.jsonl");
+        let factory_path = session_path.clone();
+        let factory: Arc<SessionFactory> = Arc::new(move |config, ctx, bootstrap| {
+            let calls = factory_calls.clone();
+            let session_path = factory_path.clone();
+            Box::pin(async move {
+                assert!(bootstrap.is_none());
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::fs::write(&session_path, "").expect("write fresh topic session");
+                let (prompt_tx, _prompt_rx) = mpsc::bounded(1);
+                let session = FakeSession::new(
+                    SessionInfo {
+                        session_id: "fresh-topic".to_string(),
+                        session_path,
+                        workspace: config.workspace.clone(),
+                        model: None,
+                        session_name: None,
+                    },
+                    prompt_tx,
+                );
+                let _ = ctx;
+                Ok(Arc::new(session) as Arc<dyn PiSession>)
+            })
+        });
+        state.sessions =
+            SessionRegistry::with_factory(state.config.clone(), state.store.clone(), factory);
+        let key = ConversationKey::Telegram {
+            chat_id: 10,
+            message_thread_id: 20,
+        };
+        let bot = tgbot::api::Client::new("test").expect("Telegram client");
+
+        dispatch_work(
+            &bot,
+            &state,
+            &key,
+            BotUpdate::TopicName(topic_name_message("Fresh topic")),
+            Arc::new(PromptGate::new()),
+        )
+        .await
+        .expect("initialize topic from service message");
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let stored = state.store.get("10::20").await.expect("topic state");
+        assert_eq!(stored.topic_name.as_deref(), Some("Fresh topic"));
+        assert_eq!(stored.session_path, Some(session_path));
+    });
+}
+
+#[test]
+fn topic_name_restores_an_existing_binding() {
+    smol::block_on(async {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mut state = handler_state(dir.path());
+        let existing = dir.path().join("existing.jsonl");
+        std::fs::write(&existing, "").expect("write existing session");
+        state
+            .store
+            .update("10::20", |chat| {
+                chat.session_path = Some(existing.clone());
+            })
+            .await
+            .expect("seed existing binding");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let factory_calls = calls.clone();
+        let factory_path = existing.clone();
+        let factory: Arc<SessionFactory> = Arc::new(move |config, ctx, bootstrap| {
+            let calls = factory_calls.clone();
+            let session_path = factory_path.clone();
+            Box::pin(async move {
+                assert_eq!(bootstrap, Some(session_path.clone()));
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let (prompt_tx, _prompt_rx) = mpsc::bounded(1);
+                let session = FakeSession::new(
+                    SessionInfo {
+                        session_id: "existing".to_string(),
+                        session_path,
+                        workspace: config.workspace.clone(),
+                        model: None,
+                        session_name: None,
+                    },
+                    prompt_tx,
+                );
+                let _ = ctx;
+                Ok(Arc::new(session) as Arc<dyn PiSession>)
+            })
+        });
+        state.sessions =
+            SessionRegistry::with_factory(state.config.clone(), state.store.clone(), factory);
+        let key = ConversationKey::Telegram {
+            chat_id: 10,
+            message_thread_id: 20,
+        };
+        let bot = tgbot::api::Client::new("test").expect("Telegram client");
+
+        dispatch_work(
+            &bot,
+            &state,
+            &key,
+            BotUpdate::TopicName(topic_name_message("Existing topic")),
+            Arc::new(PromptGate::new()),
+        )
+        .await
+        .expect("restore existing topic");
+
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    });
 }
 
 #[test]
