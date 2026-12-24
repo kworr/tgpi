@@ -4,7 +4,12 @@
 //! so descendants started by Pi do not survive their direct parent. Cleanup on
 //! `SIGTERM`/`SIGINT` runs in the usual dispose path; a parent that dies without
 //! one (a panic under `panic = "abort"`, or `SIGKILL`) instead relies on the
-//! parent-death signal, armed in the child before it execs Pi.
+//! parent-death signal, armed in the child before it execs Pi, and on Pi's own
+//! shutdown: the child's stdin closes with the dead parent and it exits on EOF.
+//!
+//! Both of those cover the direct child. Its own descendants are stopped only as
+//! far as Pi's dispose reaches, and a descendant that left Pi's process group is
+//! signalled by neither path.
 
 use std::io;
 use std::path::Path;
