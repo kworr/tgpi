@@ -1,12 +1,10 @@
 use std::collections::VecDeque;
 use std::future::Future;
-use std::panic::{AssertUnwindSafe, resume_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
 
 use log::{info, warn};
 use smol::channel as mpsc;
-use smol::prelude::*;
 use tgbot::api::Client;
 use tgbot::types::{CallbackQuery, Message};
 
@@ -31,8 +29,6 @@ pub enum BotUpdate {
     TopicName(Message),
     /// Initialize a freshly created forum topic with a new session.
     InitializeSession,
-    #[cfg(test)]
-    Panic,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -85,30 +81,23 @@ pub async fn run(
 ) {
     let cleanup_ctx = ctx.clone();
     let key = ctx.key().clone();
-    let result = AssertUnwindSafe(
-        Actor {
-            ctx,
-            bot,
-            state: state.clone(),
-        }
-        .event_loop(rx),
-    )
-    .catch_unwind()
+    // A panic aborts the process (`panic = "abort"`), so there is no unwinding path: the
+    // Pi child dies with its parent-death signal instead of being disposed here.
+    let latest_seq = Actor {
+        ctx,
+        bot,
+        state: state.clone(),
+    }
+    .event_loop(rx)
     .await;
 
-    // The owner releases its session before Exited or panic recovery can replace it.
-    let cleanup = state.sessions.remove(&session_context(&key)).await;
-    match (result, cleanup) {
-        (Ok(latest_seq), Ok(())) => cleanup_ctx.exited(latest_seq).await,
-        (Ok(latest_seq), Err(error)) => {
+    // The owner releases its session before Exited or a replacement can take it.
+    match state.sessions.remove(&session_context(&key)).await {
+        Ok(()) => cleanup_ctx.exited(latest_seq).await,
+        Err(error) => {
             cleanup_ctx
                 .failed(latest_seq, format!("Session cleanup failed: {error}"))
                 .await;
-        }
-        (Err(payload), Ok(())) => resume_unwind(payload),
-        (Err(payload), Err(error)) => {
-            warn!("session cleanup after panic failed: key={key:?} error={error}");
-            resume_unwind(payload);
         }
     }
 }
@@ -637,8 +626,6 @@ fn update_message(update: &BotUpdate) -> Option<&Message> {
         | BotUpdate::Other(message)
         | BotUpdate::TopicName(message) => Some(message),
         BotUpdate::Callback(_) | BotUpdate::InitializeSession => None,
-        #[cfg(test)]
-        BotUpdate::Panic => None,
     }
 }
 
@@ -652,8 +639,6 @@ enum SessionStartup {
 fn session_startup(update: &BotUpdate) -> SessionStartup {
     match update {
         BotUpdate::InitializeSession => SessionStartup::FreshIfUnbound,
-        #[cfg(test)]
-        BotUpdate::Panic => SessionStartup::Restore,
         BotUpdate::TopicName(message) if tg::topic_name(message).is_some() => {
             SessionStartup::FreshIfUnbound
         }
@@ -773,8 +758,6 @@ async fn dispatch_work(
             Ok(())
         }
         BotUpdate::InitializeSession => initialize_session(bot, state, key).await,
-        #[cfg(test)]
-        BotUpdate::Panic => panic!("test panic"),
     }
 }
 

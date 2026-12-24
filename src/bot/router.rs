@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::future::Future;
-use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -9,7 +8,6 @@ use std::time::{Duration, Instant};
 use async_compat::Compat;
 use log::{info, warn};
 use smol::channel as mpsc;
-use smol::prelude::*;
 
 use crate::conversation::{GENERAL_THREAD_ID, ThreadId};
 
@@ -570,21 +568,14 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
         let run = (self.factory)(context.clone(), receiver);
         let handle_context = context.clone();
         let task = smol::spawn(Compat::new(async move {
-            let result = AssertUnwindSafe(run).catch_unwind().await;
-            match result {
-                Ok(()) if !context.is_exited() => {
-                    let seq = context.seq();
-                    context
-                        .failed(seq, "Actor returned without Exited".to_string())
-                        .await;
-                }
-                Ok(()) => {}
-                Err(payload) => {
-                    let seq = context.seq();
-                    context
-                        .failed(seq, format!("Actor panicked: {}", panic_text(payload)))
-                        .await;
-                }
+            // A panicking actor aborts the process (`panic = "abort"`); only a clean
+            // return without `Exited` reaches this check.
+            run.await;
+            if !context.is_exited() {
+                let seq = context.seq();
+                context
+                    .failed(seq, "Actor returned without Exited".to_string())
+                    .await;
             }
         }));
         self.actors.insert(
@@ -776,16 +767,6 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
-}
-
-fn panic_text(payload: Box<dyn std::any::Any + Send>) -> String {
-    if let Some(text) = payload.downcast_ref::<&str>() {
-        (*text).to_string()
-    } else if let Some(text) = payload.downcast_ref::<String>() {
-        text.clone()
-    } else {
-        "unknown panic payload".to_string()
-    }
 }
 
 async fn reap_task(mut task: smol::Task<()>) {

@@ -1126,57 +1126,6 @@ fn actor_disposes_owned_session_on_idle_exit() {
 }
 
 #[test]
-fn actor_disposes_owned_session_when_work_panics() {
-    smol::block_on(async_compat::Compat::new(async {
-        let dir = tempfile::TempDir::new().expect("temp dir");
-        let mut state = handler_state(dir.path());
-        let (dispose_tx, dispose_rx) = mpsc::bounded(1);
-        state.sessions = SessionRegistry::with_factory(
-            state.config.clone(),
-            state.store.clone(),
-            session_factory_with_dispose_signal(dir.path(), dispose_tx),
-        );
-        let key = ConversationKey::Telegram {
-            chat_id: 10,
-            message_thread_id: 20,
-        };
-        let ctx = session_context(&key);
-        state
-            .sessions
-            .get_or_create(&ctx)
-            .await
-            .expect("seed owned session");
-
-        let actor_state = state.clone();
-        let bot = tgbot::api::Client::new("test").expect("Telegram client");
-        let actor_bot = bot.clone();
-        let router = Router::spawn(
-            move |ctx, rx| {
-                let state = actor_state.clone();
-                let bot = actor_bot.clone();
-                async move { run(ctx, rx, bot, state).await }
-            },
-            Duration::from_secs(60),
-        );
-        router
-            .handle()
-            .update(key, BotUpdate::Panic)
-            .await
-            .expect("route panicking update");
-
-        assert!(
-            signaled(&dispose_rx, Duration::from_secs(1)).await,
-            "panic path did not dispose the owned session"
-        );
-        assert!(
-            session_removed_within(&state, &ctx, Duration::from_secs(1)).await,
-            "disposed session remained in the owner registry"
-        );
-        router.shutdown().await;
-    }));
-}
-
-#[test]
 fn actor_preserves_session_when_dispose_fails() {
     smol::block_on(async_compat::Compat::new(async {
         let dir = tempfile::TempDir::new().expect("temp dir");

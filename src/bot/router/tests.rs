@@ -253,46 +253,6 @@ fn failed_report_keeps_actor_and_channel_open() {
 }
 
 #[test]
-fn panic_is_reported_and_replaced_after_confirmed_stop() {
-    smol::block_on(async {
-        let (report_tx, report_rx) = smol::channel::unbounded();
-        let (stop_tx, stop_rx) = smol::channel::unbounded();
-        let router: Router<String> = Router::spawn_with_recovery(
-            move |_ctx, rx| async move {
-                rx.recv().await.expect("update before panic");
-                panic!("boom");
-            },
-            Duration::from_millis(5),
-            Duration::from_secs(60),
-            move |_ctx| {
-                let stop_tx = stop_tx.clone();
-                async move {
-                    stop_tx.try_send(()).ok();
-                }
-            },
-            move |_key, generation, reason, _range| {
-                let report_tx = report_tx.clone();
-                async move {
-                    report_tx.try_send((generation, reason)).ok();
-                    Ok::<(), String>(())
-                }
-            },
-        );
-        router.handle().update(key(), "first".to_string()).await.ok();
-        let (first_generation, reason) = recv_within(&report_rx).await;
-        assert!(reason.contains("panicked"), "{reason}");
-        assert!(reason.contains("boom"), "{reason}");
-        recv_within(&stop_rx).await;
-
-        router.handle().update(key(), "second".to_string()).await.ok();
-        let (second_generation, _) = recv_within(&report_rx).await;
-        assert!(second_generation > first_generation);
-        recv_within(&stop_rx).await;
-        router.shutdown().await;
-    });
-}
-
-#[test]
 fn outgoing_barrier_fences_old_generation() {
     smol::block_on(async {
         let mut inner = RouterInner::new(

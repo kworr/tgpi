@@ -1,5 +1,4 @@
 use std::future::Future;
-use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 
 use async_compat::Compat;
@@ -93,13 +92,10 @@ impl OutgoingAction {
 
     async fn execute(mut self) {
         let run = self.run.take().expect("outgoing action future");
-        let result = AssertUnwindSafe(run).catch_unwind().await;
-        let result = match result {
-            Ok(Ok(value)) => Ok(value),
-            Ok(Err(error)) => Err(OutgoingError::Failed(error)),
-            Err(_) => Err(OutgoingError::Failed(
-                "outbound action panicked".to_string(),
-            )),
+        // A panicking action aborts the process (`panic = "abort"`); there is nothing to catch.
+        let result = match run.await {
+            Ok(value) => Ok(value),
+            Err(error) => Err(OutgoingError::Failed(error)),
         };
         self.send(result);
     }
