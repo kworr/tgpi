@@ -54,7 +54,7 @@ Three-layer design: CLI entry (`main.rs`, `cli.rs`) → Bot layer (`bot/`) → S
 | Logging | log + env_logger | 0.4 + 0.11 |
 | Config | dotenvy + toml | 0.15 + 0.8 |
 
-Release profile: `panic = "abort"`, `opt-level = "z"`.
+Release profile: `panic = "abort"`, `opt-level = "z"`. Because a panic aborts the process instead of unwinding, Pi cleanup on that path cannot run in the dispose code; every Pi child instead carries a parent-death signal (`SIGTERM`) armed before exec — `PROC_PDEATHSIG_CTL` on FreeBSD, `PR_SET_PDEATHSIG` on Linux. Other platforms have no kernel equivalent and rely on the dispose path alone.
 
 ## Commands
 
@@ -81,7 +81,7 @@ cp .env.example .env                     # Or use .env as fallback
 - **Config resolution**: `TGPI_CONFIG` env → `./tgpi.toml` → `~/.pi/tgpi/config.toml`; env vars override individual TOML fields
 - **Validation**: run tests after code changes. Do not block large refactors on Clippy lints; CI or a later clean session handles them. Never claim Clippy is clean without a fresh run.
 - **Error handling**: `thiserror` enum (`TgpiError`) with `to_friendly_error()`; `From<tgbot::api::ExecuteError>` for API errors; only `main()` uses `stacked_errors`
-- **Session management**: per-topic actor-owned `SessionRegistry::fork`; root registry is control-only. Owner disposes before `Exited` and during panic cleanup; failed disposal retains the owner for retry.
+- **Session management**: per-topic actor-owned `SessionRegistry::fork`; root registry is control-only. Owner disposes before `Exited` and during panic cleanup; failed disposal retains the owner for retry. `pi::process::command` also arms a parent-death signal in the child, so a death without dispose (`panic = "abort"`, `SIGKILL`) still stops Pi and its process group instead of leaving orphans.
 - **Default model**: Pi global `settings.json` is the only source for new processes. General `/model` writes it under the Pi-compatible lock with readback; topic `/model` remains session-only. Legacy tgpi startup `pi.model` / `PI_MODEL` override is ignored.
 - **Conversation actors**: serialize updates per full chat/thread key; active text uses RPC steering. Session startup is payload-driven: restore for valid session-requiring updates, fresh-if-unbound for topic initialization, skip for control/invalid updates.
 - **Streaming**: `PiEvent` enum + mpsc channel; `bot/progress.rs` sends the answer, each reasoning block and every tool call as separate messages
