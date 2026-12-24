@@ -13,7 +13,7 @@ use tgbot::types::{CallbackQuery, Message};
 use super::commands::Command;
 use super::handler::HandlerState;
 use super::router::{ActorContext, ActorUpdate, ConversationKey};
-use super::{commands, handler, state, tg, topic, transport};
+use super::{commands, handler, state, status, tg, topic, transport};
 use crate::error::{Result, TgpiError};
 use crate::pi::session::{PiSession, PromptGate, SessionContext};
 
@@ -798,6 +798,16 @@ async fn initialize_session(
         ),
     )
     .await?;
+    // A fresh topic gets its pinned status line straight away instead of after the first prompt.
+    status::ensure(
+        bot,
+        state,
+        &chat_key(key),
+        key.chat_id(),
+        transport::thread_field(key.thread_id()),
+        &info.session_path,
+    )
+    .await;
     Ok(())
 }
 
