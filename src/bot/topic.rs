@@ -1,7 +1,7 @@
 //! Forum topic titles follow the session name.
 //!
 //! Telegram has no method that reads a topic title back, so the title the bot last set
-//! is kept in `state.toml`. The rename goes out only when the session name differs from
+//! is kept in the state database. The rename goes out only when the session name differs from
 //! that stored title, and service messages about topic edits keep the stored title true
 //! for edits made outside the bot.
 

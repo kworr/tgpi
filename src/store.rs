@@ -1,190 +1,629 @@
-//! Persistent per-chat state in `state.toml`.
+//! Durable tgpi state in one SQLite file (Turso).
 //!
-//! tgpi keeps its chat bindings on disk so that a restart does not orphan the
-//! session it was working in, nor lose the status message it pins.
+//! Two tables. `sessions` lists every session file tgpi knows, with the last time it
+//! was used, so old ones can age out. `chats` binds a Telegram chat key to a session,
+//! the pinned status message, and the topic name. The database replaces the
+//! whole-file `state.toml` rewrite: a chat update touches its own rows only.
 //!
-//! ```toml
-//! [[chat]]
-//! key = "101::5"
-//! session_path = "/home/rock/.local/share/tgpi/sessions/…/session.jsonl"
-//! status_message_id = 42
-//! topic_name = "Fix the status line"
+//! ```sql
+//! sessions(path PRIMARY KEY, id, origin, created_at, last_used_at, disabled_at)
+//! chats(key PRIMARY KEY, session_path, status_message_id, topic_name, updated_at)
 //! ```
+//!
+//! An existing `state.toml` is imported once and renamed to `state.toml.migrated`.
 
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use log::{info, warn};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use smol::lock::Mutex;
+use turso::{Builder, Connection, Database, Row, Value};
 
 use crate::error::{Result, TgpiError};
 
+/// Schema, applied on every open.
+const SCHEMA: &str = "\
+CREATE TABLE IF NOT EXISTS sessions (\
+    path TEXT PRIMARY KEY,\
+    id TEXT NOT NULL,\
+    origin TEXT NOT NULL,\
+    created_at INTEGER NOT NULL,\
+    last_used_at INTEGER NOT NULL,\
+    disabled_at INTEGER\
+);\
+CREATE TABLE IF NOT EXISTS chats (\
+    key TEXT PRIMARY KEY,\
+    session_path TEXT REFERENCES sessions(path),\
+    status_message_id INTEGER,\
+    topic_name TEXT,\
+    updated_at INTEGER NOT NULL\
+);\
+CREATE INDEX IF NOT EXISTS chats_by_session ON chats(session_path);";
+
 /// One chat's durable state, keyed by [`crate::bot::state::ChatKey`].
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChatState {
     pub key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_path: Option<PathBuf>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status_message_id: Option<i64>,
     /// Title of the forum topic as the bot last saw it: Telegram cannot read it back.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub topic_name: Option<String>,
 }
 
-/// The whole state file.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct StoreFile {
-    #[serde(default, rename = "chat")]
-    pub chats: Vec<ChatState>,
-}
-
-/// Durable state of every chat, loaded once and written back on each change.
-#[derive(Debug)]
+/// Durable state of every chat and session.
+///
+/// One connection serializes every statement, which is what the previous file store
+/// did with its save lock. The database itself is the source of truth.
 pub struct ChatStore {
     path: PathBuf,
-    inner: Mutex<StoreFile>,
-    // Lock order: save_lock, then inner. Keep save_lock through the file write.
-    save_lock: Mutex<()>,
+    sessions_root: PathBuf,
+    /// Kept alive for the lifetime of the connection.
+    _db: Database,
+    conn: Mutex<Connection>,
+}
+
+impl std::fmt::Debug for ChatStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatStore")
+            .field("path", &self.path)
+            .finish()
+    }
 }
 
 impl ChatStore {
-    /// Default location: `<data dir>/tgpi/state.toml`.
+    /// Default location: `<data dir>/tgpi/state.db`.
     pub fn default_path() -> PathBuf {
         dirs::data_dir()
             .unwrap_or_else(|| PathBuf::from("/tmp"))
             .join("tgpi")
-            .join("state.toml")
+            .join("state.db")
     }
 
-    /// Load the store at `path`. A missing file is an empty store; a broken one is
-    /// logged and replaced on the next write.
+    /// Open the store at `path`, create the schema, and import legacy state.
+    ///
+    /// A database that cannot be opened is fatal: the bot has nowhere else to keep
+    /// its chat bindings. The caller retries startup on error.
     pub fn load(path: PathBuf) -> Self {
-        let inner = match std::fs::read_to_string(&path) {
-            Ok(text) => match toml::from_str::<StoreFile>(&text) {
-                Ok(file) => file,
-                Err(e) => {
-                    warn!(
-                        "ignoring unreadable state file, starting empty: path={} error={}",
-                        path.display(),
-                        e
-                    );
-                    StoreFile::default()
-                }
-            },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => StoreFile::default(),
-            Err(e) => {
-                warn!(
-                    "cannot read state file, starting empty: path={} error={}",
-                    path.display(),
-                    e
-                );
-                StoreFile::default()
-            }
+        // A `state.toml` argument is the pre-database location of the same state: keep
+        // the database next to it and import the file.
+        let legacy = if path.extension().is_some_and(|ext| ext == "toml") {
+            Some(path.clone())
+        } else {
+            Some(path.with_file_name("state.toml"))
         };
-        info!(
-            "chat store loaded: path={} chats={}",
-            path.display(),
-            inner.chats.len()
-        );
-        Self {
+        let path = if path.extension().is_some_and(|ext| ext == "toml") {
+            path.with_extension("db")
+        } else {
+            path
+        };
+        let sessions_root = path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("sessions");
+        let (db, conn) = smol::block_on(async {
+            let text = path.to_string_lossy().to_string();
+            let db = match Builder::new_local(&text).build().await {
+                Ok(db) => db,
+                Err(e) => panic!("cannot open the state database {}: {e}", path.display()),
+            };
+            let conn = match db.connect() {
+                Ok(conn) => conn,
+                Err(e) => panic!(
+                    "cannot connect to the state database {}: {e}",
+                    path.display()
+                ),
+            };
+            if let Err(e) = conn.execute_batch(SCHEMA).await {
+                panic!("cannot create the state schema in {}: {e}", path.display());
+            }
+            (db, conn)
+        });
+        let store = Self {
             path,
-            inner: Mutex::new(inner),
-            save_lock: Mutex::new(()),
+            sessions_root,
+            _db: db,
+            conn: Mutex::new(conn),
+        };
+        if let Some(legacy) = legacy {
+            store.import_legacy(&legacy);
         }
+        store.import_sessions();
+        let sessions = store.session_count();
+        info!(
+            "chat store ready: path={} sessions={sessions}",
+            store.path.display()
+        );
+        store
     }
 
-    /// Path of the file this store writes.
+    /// Path of the database this store writes.
     pub fn path(&self) -> &Path {
         &self.path
     }
 
     /// State of one chat, if it has any.
     pub async fn get(&self, key: &str) -> Option<ChatState> {
-        let inner = self.inner.lock().await;
-        inner.chats.iter().find(|chat| chat.key == key).cloned()
+        let conn = self.conn.lock().await;
+        chat_by_key(&conn, key).await.ok().flatten()
     }
 
-    /// Whether another topic already owns this session path.
+    /// Whether another chat already owns this session path.
     pub async fn session_path_conflict(&self, path: &Path, key: &str) -> bool {
-        let inner = self.inner.lock().await;
-        inner.chats.iter().any(|chat| {
-            chat.key != key && chat.session_path.as_deref() == Some(path)
-        })
+        let conn = self.conn.lock().await;
+        let text = path.to_string_lossy().to_string();
+        matches!(
+            scalar(
+                &conn,
+                "SELECT count(*) FROM chats WHERE session_path = ?1 AND key <> ?2",
+                (text, key),
+            )
+            .await,
+            Ok(Some(count)) if count > 0
+        )
     }
 
     /// The chat whose status message is `message_id`, if any.
     pub async fn status_owner(&self, message_id: i64) -> Option<ChatState> {
-        let inner = self.inner.lock().await;
-        inner
-            .chats
-            .iter()
-            .find(|chat| chat.status_message_id == Some(message_id))
-            .cloned()
+        let conn = self.conn.lock().await;
+        let key = text_scalar(
+            &conn,
+            "SELECT key FROM chats WHERE status_message_id = ?1 LIMIT 1",
+            (message_id,),
+        )
+        .await
+        .ok()
+        .flatten();
+        match key {
+            Some(key) => chat_by_key(&conn, &key).await.ok().flatten(),
+            None => None,
+        }
     }
 
-    /// Apply `change` to one chat's state and save. Returns the updated state.
+    /// Apply `change` to one chat's state and save it. Returns the updated state.
     pub async fn update(
         &self,
         key: &str,
         change: impl FnOnce(&mut ChatState),
     ) -> Result<ChatState> {
-        let _save_guard = self.save_lock.lock().await;
-        let mut inner = self.inner.lock().await;
-        let index = match inner.chats.iter().position(|chat| chat.key == key) {
-            Some(index) => index,
-            None => {
-                inner.chats.push(ChatState {
-                    key: key.to_string(),
-                    ..ChatState::default()
-                });
-                inner.chats.len() - 1
-            }
-        };
-        change(&mut inner.chats[index]);
-        let updated = inner.chats[index].clone();
-        let snapshot = inner.clone();
-        drop(inner);
-        save(&self.path, &snapshot).await?;
-        Ok(updated)
+        let conn = self.conn.lock().await;
+        let mut state = chat_by_key(&conn, key).await?.unwrap_or_else(|| ChatState {
+            key: key.to_string(),
+            ..ChatState::default()
+        });
+        change(&mut state);
+        state.key = key.to_string();
+        let now = now_secs();
+        if let Some(path) = state.session_path.clone() {
+            record_session(&conn, &path, now).await?;
+        }
+        save_chat(&conn, &state, now).await?;
+        Ok(state)
     }
 
     /// Forget one chat: `/new` on a fresh workspace, or a deleted session.
     pub async fn remove(&self, key: &str) {
-        let _save_guard = self.save_lock.lock().await;
-        let mut inner = self.inner.lock().await;
-        inner.chats.retain(|chat| chat.key != key);
-        let snapshot = inner.clone();
-        drop(inner);
-        if let Err(e) = save(&self.path, &snapshot).await {
-            warn!("cannot remove chat state: key={} error={}", key, e);
+        let conn = self.conn.lock().await;
+        if let Err(e) = conn
+            .execute("DELETE FROM chats WHERE key = ?1", (key,))
+            .await
+        {
+            warn!("cannot remove chat state: key={} error={e}", key);
+        }
+    }
+
+    /// Number of sessions tgpi knows. Blocking: only used at startup and in tests.
+    pub fn session_count(&self) -> i64 {
+        smol::block_on(async {
+            let conn = self.conn.lock().await;
+            scalar(&conn, "SELECT count(*) FROM sessions", ())
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(0)
+        })
+    }
+
+    /// Delete sessions not used for `days` days and no longer bound to a chat.
+    ///
+    /// The session files themselves are left alone; this only forgets the row.
+    pub async fn prune_sessions(&self, days: u32) -> usize {
+        if days == 0 {
+            return 0;
+        }
+        let cutoff = now_secs() - i64::from(days) * 86_400;
+        let conn = self.conn.lock().await;
+        let removed = conn
+            .execute(
+                "DELETE FROM sessions WHERE last_used_at < ?1 \
+                 AND path NOT IN (SELECT session_path FROM chats WHERE session_path IS NOT NULL)",
+                (cutoff,),
+            )
+            .await;
+        match removed {
+            Ok(count) => {
+                let count = count as usize;
+                if count > 0 {
+                    info!("pruned {count} sessions unused for {days} days");
+                }
+                count
+            }
+            Err(e) => {
+                warn!("cannot prune sessions: error={e}");
+                0
+            }
+        }
+    }
+
+    /// Import `state.toml` once, then rename it.
+    fn import_legacy(&self, legacy: &Path) {
+        let text = match std::fs::read_to_string(legacy) {
+            Ok(text) => text,
+            Err(_) => return,
+        };
+        let parsed: LegacyFile = match toml::from_str(&text) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                warn!(
+                    "ignoring unreadable legacy state file: path={} error={e}",
+                    legacy.display()
+                );
+                return;
+            }
+        };
+        let mut chats = 0;
+        let mut disabled = 0;
+        smol::block_on(async {
+            let conn = self.conn.lock().await;
+            let now = now_secs();
+            for chat in parsed.chats {
+                let is_control = !chat.key.contains("::");
+                if let Some(path) = chat.session_path.as_ref() {
+                    if let Err(e) = record_session(&conn, path, now).await {
+                        warn!(
+                            "cannot import legacy session: path={} error={e}",
+                            path.display()
+                        );
+                    }
+                    if is_control {
+                        // The General topic is control-only; keep its session as a
+                        // disabled record instead of a live binding.
+                        if let Err(e) = disable_session(&conn, path, now).await {
+                            warn!(
+                                "cannot disable the control session: path={} error={e}",
+                                path.display()
+                            );
+                        }
+                        disabled += 1;
+                        continue;
+                    }
+                } else if is_control {
+                    continue;
+                }
+                let state = ChatState {
+                    key: chat.key,
+                    session_path: chat.session_path,
+                    status_message_id: chat.status_message_id,
+                    topic_name: chat.topic_name,
+                };
+                if let Err(e) = save_chat(&conn, &state, now).await {
+                    warn!("cannot import legacy chat: key={} error={e}", state.key);
+                } else {
+                    chats += 1;
+                }
+            }
+        });
+        match std::fs::rename(legacy, legacy.with_extension("toml.migrated")) {
+            Ok(()) => info!(
+                "imported legacy state: chats={chats} control_sessions_disabled={disabled} from={}",
+                legacy.display()
+            ),
+            Err(e) => warn!(
+                "imported legacy state but cannot rename it: path={} error={e}",
+                legacy.display()
+            ),
+        }
+    }
+
+    /// Record every session file already on disk, so old ones can age out.
+    fn import_sessions(&self) {
+        let entries = match std::fs::read_dir(&self.sessions_root) {
+            Ok(entries) => entries,
+            Err(_) => return,
+        };
+        let mut imported = 0;
+        smol::block_on(async {
+            let conn = self.conn.lock().await;
+            for entry in entries.flatten() {
+                let path = entry.path().join("session.jsonl");
+                if !path.is_file() {
+                    continue;
+                }
+                let known = scalar(
+                    &conn,
+                    "SELECT count(*) FROM sessions WHERE path = ?1",
+                    (path.to_string_lossy().to_string(),),
+                )
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+                if known > 0 {
+                    continue;
+                }
+                let stamp = file_stamp(&path).unwrap_or_else(now_secs);
+                match insert_session(&conn, &path, stamp).await {
+                    Ok(()) => imported += 1,
+                    Err(e) => warn!(
+                        "cannot record session file: path={} error={e}",
+                        path.display()
+                    ),
+                }
+            }
+        });
+        if imported > 0 {
+            info!(
+                "recorded {imported} session files from {}",
+                self.sessions_root.display()
+            );
         }
     }
 }
 
-fn store_error(action: &str, path: &Path, error: impl std::fmt::Display) -> TgpiError {
-    TgpiError::Store(format!(
-        "{action}: path={} error={error}",
-        path.display()
-    ))
+/// Legacy `state.toml`, read once for the import.
+#[derive(Deserialize)]
+struct LegacyFile {
+    #[serde(default, rename = "chat")]
+    chats: Vec<LegacyChat>,
 }
 
-/// Write the state file atomically: temp file in the same directory, then rename.
-async fn save(path: &Path, file: &StoreFile) -> Result<()> {
-    let text = toml::to_string_pretty(file)
-        .map_err(|e| store_error("cannot serialize chat state", path, e))?;
-    if let Some(parent) = path.parent() {
-        smol::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| store_error("cannot create state directory", parent, e))?;
+#[derive(Deserialize)]
+struct LegacyChat {
+    key: String,
+    #[serde(default)]
+    session_path: Option<PathBuf>,
+    #[serde(default)]
+    status_message_id: Option<i64>,
+    #[serde(default)]
+    topic_name: Option<String>,
+}
+
+/// Unix seconds, the unit of every timestamp in the database.
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn file_stamp(path: &Path) -> Option<i64> {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+}
+
+/// The session id of a session file, in either layout.
+fn session_id(path: &Path) -> String {
+    let stem = path
+        .file_stem()
+        .map(|stem| stem.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let id = if stem == "session" {
+        path.parent()
+            .and_then(|dir| dir.file_name())
+            .map(|name| name.to_string_lossy().to_string())
+            .unwrap_or_default()
+    } else {
+        stem.rsplit_once('_')
+            .map(|(_, id)| id.to_string())
+            .unwrap_or(stem)
+    };
+    if id.is_empty() {
+        path.to_string_lossy().to_string()
+    } else {
+        id
     }
-    let temp = path.with_extension("toml.tmp");
-    smol::fs::write(&temp, &text)
+}
+
+fn session_origin(path: &Path) -> &'static str {
+    if path.to_string_lossy().contains("/telepi/") {
+        "telepi"
+    } else {
+        "tgpi"
+    }
+}
+
+fn store_error(action: &str, error: impl std::fmt::Display) -> TgpiError {
+    TgpiError::Store(format!("{action}: {error}"))
+}
+
+/// Run a one-column, one-row query.
+async fn scalar<P: turso::IntoParams>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+) -> Result<Option<i64>> {
+    let mut stmt = conn
+        .prepare(sql)
         .await
-        .map_err(|e| store_error("cannot write state file", &temp, e))?;
-    smol::fs::rename(&temp, path)
+        .map_err(|e| store_error("cannot prepare a state query", e))?;
+    let mut rows = stmt
+        .query(params)
         .await
-        .map_err(|e| store_error("cannot replace state file", path, e))?;
+        .map_err(|e| store_error("cannot run a state query", e))?;
+    match rows
+        .next()
+        .await
+        .map_err(|e| store_error("cannot read a state row", e))?
+    {
+        Some(row) => Ok(int_at(&row, 0)?),
+        None => Ok(None),
+    }
+}
+
+fn int_at(row: &Row, index: usize) -> Result<Option<i64>> {
+    match row
+        .get_value(index)
+        .map_err(|e| store_error("cannot read a state column", e))?
+    {
+        Value::Null => Ok(None),
+        Value::Integer(value) => Ok(Some(value)),
+        other => Err(store_error(
+            "unexpected state column type",
+            format!("{other:?}"),
+        )),
+    }
+}
+
+fn text_at(row: &Row, index: usize) -> Result<Option<String>> {
+    match row
+        .get_value(index)
+        .map_err(|e| store_error("cannot read a state column", e))?
+    {
+        Value::Null => Ok(None),
+        Value::Text(value) => Ok(Some(value)),
+        Value::Integer(value) => Ok(Some(value.to_string())),
+        other => Err(store_error(
+            "unexpected state column type",
+            format!("{other:?}"),
+        )),
+    }
+}
+
+async fn text_scalar<P: turso::IntoParams>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+) -> Result<Option<String>> {
+    let mut stmt = conn
+        .prepare(sql)
+        .await
+        .map_err(|e| store_error("cannot prepare a state query", e))?;
+    let mut rows = stmt
+        .query(params)
+        .await
+        .map_err(|e| store_error("cannot run a state query", e))?;
+    match rows
+        .next()
+        .await
+        .map_err(|e| store_error("cannot read a state row", e))?
+    {
+        Some(row) => text_at(&row, 0),
+        None => Ok(None),
+    }
+}
+
+async fn chat_by_key(conn: &Connection, key: &str) -> Result<Option<ChatState>> {
+    let mut stmt = conn
+        .prepare("SELECT session_path, status_message_id, topic_name FROM chats WHERE key = ?1")
+        .await
+        .map_err(|e| store_error("cannot prepare the chat query", e))?;
+    let mut rows = stmt
+        .query((key,))
+        .await
+        .map_err(|e| store_error("cannot run the chat query", e))?;
+    let Some(row) = rows
+        .next()
+        .await
+        .map_err(|e| store_error("cannot read the chat row", e))?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(ChatState {
+        key: key.to_string(),
+        session_path: text_at(&row, 0)?.map(PathBuf::from),
+        status_message_id: int_at(&row, 1)?,
+        topic_name: text_at(&row, 2)?,
+    }))
+}
+
+async fn save_chat(conn: &Connection, state: &ChatState, now: i64) -> Result<()> {
+    let path = state
+        .session_path
+        .as_ref()
+        .map(|path| path.to_string_lossy().to_string());
+    let updated = conn
+        .execute(
+            "UPDATE chats SET session_path = ?2, status_message_id = ?3, \
+             topic_name = ?4, updated_at = ?5 WHERE key = ?1",
+            (
+                state.key.clone(),
+                path.clone(),
+                state.status_message_id,
+                state.topic_name.clone(),
+                now,
+            ),
+        )
+        .await
+        .map_err(|e| store_error("cannot update a chat row", e))?;
+    if updated > 0 {
+        return Ok(());
+    }
+    conn.execute(
+        "INSERT INTO chats (key, session_path, status_message_id, topic_name, updated_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        (
+            state.key.clone(),
+            path,
+            state.status_message_id,
+            state.topic_name.clone(),
+            now,
+        ),
+    )
+    .await
+    .map_err(|e| store_error("cannot insert a chat row", e))?;
+    Ok(())
+}
+
+/// Record a session file, or refresh its last-use stamp.
+async fn record_session(conn: &Connection, path: &Path, now: i64) -> Result<()> {
+    let text = path.to_string_lossy().to_string();
+    let known = scalar(
+        conn,
+        "SELECT last_used_at FROM sessions WHERE path = ?1",
+        (text.clone(),),
+    )
+    .await?;
+    match known {
+        Some(last_used) if last_used >= now => Ok(()),
+        Some(_) => {
+            conn.execute(
+                "UPDATE sessions SET last_used_at = ?2 WHERE path = ?1",
+                (text, now),
+            )
+            .await
+            .map_err(|e| store_error("cannot touch a session row", e))?;
+            Ok(())
+        }
+        None => insert_session(conn, path, now).await,
+    }
+}
+
+async fn insert_session(conn: &Connection, path: &Path, stamp: i64) -> Result<()> {
+    conn.execute(
+        "INSERT INTO sessions (path, id, origin, created_at, last_used_at) \
+         VALUES (?1, ?2, ?3, ?4, ?4)",
+        (
+            path.to_string_lossy().to_string(),
+            session_id(path),
+            session_origin(path),
+            stamp,
+        ),
+    )
+    .await
+    .map_err(|e| store_error("cannot insert a session row", e))?;
+    Ok(())
+}
+
+async fn disable_session(conn: &Connection, path: &Path, now: i64) -> Result<()> {
+    conn.execute(
+        "UPDATE sessions SET disabled_at = ?2 WHERE path = ?1",
+        (path.to_string_lossy().to_string(), now),
+    )
+    .await
+    .map_err(|e| store_error("cannot disable a session row", e))?;
     Ok(())
 }
 
@@ -193,145 +632,158 @@ mod tests {
     use super::*;
 
     fn store_in_dir(dir: &tempfile::TempDir) -> ChatStore {
-        ChatStore::load(dir.path().join("state.toml"))
+        ChatStore::load(dir.path().join("state.db"))
     }
 
     #[test]
-    fn test_round_trip() {
-        let dir = tempfile::TempDir::new().expect("temp dir");
+    fn chat_state_round_trips_through_the_database() {
         smol::block_on(async {
+            let dir = tempfile::TempDir::new().expect("temp dir");
             let store = store_in_dir(&dir);
-            assert!(store.get("101").await.is_none());
+            let session = dir
+                .path()
+                .join("sessions")
+                .join("abc")
+                .join("session.jsonl");
             store
-                .update("101::5", |chat| {
-                    chat.session_path = Some(PathBuf::from("/tmp/s.jsonl"));
+                .update("10::20", |chat| {
+                    chat.session_path = Some(session.clone());
                     chat.status_message_id = Some(42);
-                    chat.topic_name = Some("Fix the status line".to_string());
+                    chat.topic_name = Some("Build".to_string());
                 })
                 .await
-                .expect("save chat state");
-            let reloaded = ChatStore::load(dir.path().join("state.toml"));
-            let chat = reloaded.get("101::5").await.expect("stored chat");
-            assert_eq!(chat.session_path, Some(PathBuf::from("/tmp/s.jsonl")));
-            assert_eq!(chat.status_message_id, Some(42));
-            assert_eq!(chat.topic_name.as_deref(), Some("Fix the status line"));
-            assert_eq!(reloaded.status_owner(42).await.map(|chat| chat.key), Some("101::5".to_string()));
-        });
-    }
+                .expect("save chat");
 
-    #[test]
-    fn test_update_keeps_other_fields() {
-        let dir = tempfile::TempDir::new().expect("temp dir");
-        smol::block_on(async {
-            let store = store_in_dir(&dir);
-            store
-                .update("c", |chat| chat.status_message_id = Some(7))
-                .await
-                .expect("save status message ID");
-            store
-                .update("c", |chat| chat.session_path = Some(PathBuf::from("/s")))
-                .await
-                .expect("save session path");
-            let chat = store.get("c").await.expect("chat");
-            assert_eq!(chat.status_message_id, Some(7));
-            assert_eq!(chat.session_path, Some(PathBuf::from("/s")));
-        });
-    }
-
-    #[test]
-    fn test_concurrent_updates_keep_every_chat() {
-        let dir = tempfile::TempDir::new().expect("temp dir");
-        smol::block_on(async {
-            let store = std::sync::Arc::new(store_in_dir(&dir));
-            let mut tasks = Vec::new();
-            for index in 0..32_i64 {
-                let store = store.clone();
-                tasks.push(smol::spawn(async move {
-                    let key = format!("chat-{index}");
-                    store
-                        .update(&key, |chat| {
-                            chat.status_message_id = Some(index);
-                        })
-                        .await
-                }));
-            }
-            for task in tasks {
-                task.await.expect("concurrent chat update");
-            }
-
-            let reloaded = ChatStore::load(dir.path().join("state.toml"));
-            for index in 0..32_i64 {
-                let key = format!("chat-{index}");
-                let chat = reloaded
-                    .get(&key)
-                    .await
-                    .unwrap_or_else(|| panic!("missing {key}"));
-                assert_eq!(chat.status_message_id, Some(index));
-            }
-        });
-    }
-
-    #[test]
-    fn test_update_reports_save_failure() {
-        let dir = tempfile::TempDir::new().expect("temp dir");
-        let parent = dir.path().join("not-a-directory");
-        std::fs::write(&parent, "file").expect("write blocking file");
-        let store = ChatStore::load(parent.join("state.toml"));
-
-        let result = smol::block_on(store.update("c", |chat| {
-            chat.session_path = Some(PathBuf::from("/s"));
-        }));
-
-        assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_corrupt_file_starts_empty() {
-        let dir = tempfile::TempDir::new().expect("temp dir");
-        std::fs::write(dir.path().join("state.toml"), "not toml [[[").expect("write");
-        let store = ChatStore::load(dir.path().join("state.toml"));
-        assert!(smol::block_on(store.get("x")).is_none());
-    }
-
-    #[test]
-    fn test_remove_drops_chat() {
-        let dir = tempfile::TempDir::new().expect("temp dir");
-        smol::block_on(async {
-            let store = store_in_dir(&dir);
-            store
-                .update("c", |chat| chat.status_message_id = Some(1))
-                .await
-                .expect("save chat state");
-            store.remove("c").await;
-            assert!(store.get("c").await.is_none());
-            assert!(
-                ChatStore::load(dir.path().join("state.toml"))
-                    .get("c")
-                    .await
-                    .is_none()
+            let loaded = store.get("10::20").await.expect("stored chat");
+            assert_eq!(loaded.session_path, Some(session.clone()));
+            assert_eq!(loaded.status_message_id, Some(42));
+            assert_eq!(loaded.topic_name.as_deref(), Some("Build"));
+            assert_eq!(
+                store.status_owner(42).await.map(|chat| chat.key),
+                Some("10::20".to_string())
             );
+            assert!(store.session_path_conflict(&session, "10::21").await);
+            assert!(!store.session_path_conflict(&session, "10::20").await);
+            assert_eq!(store.session_count(), 1);
         });
     }
 
     #[test]
-    fn test_file_is_human_readable_toml() {
-        let dir = tempfile::TempDir::new().expect("temp dir");
+    fn chat_state_survives_a_reopen() {
         smol::block_on(async {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let session = dir
+                .path()
+                .join("sessions")
+                .join("abc")
+                .join("session.jsonl");
+            {
+                let store = store_in_dir(&dir);
+                store
+                    .update("10::20", |chat| {
+                        chat.session_path = Some(session.clone());
+                        chat.status_message_id = Some(7);
+                    })
+                    .await
+                    .expect("save chat");
+            }
+            let reopened = store_in_dir(&dir);
+            let loaded = reopened.get("10::20").await.expect("stored chat");
+            assert_eq!(loaded.session_path, Some(session));
+            assert_eq!(loaded.status_message_id, Some(7));
+        });
+    }
+
+    #[test]
+    fn removal_forgets_only_that_chat() {
+        smol::block_on(async {
+            let dir = tempfile::TempDir::new().expect("temp dir");
             let store = store_in_dir(&dir);
             store
-                .update("101::5", |chat| chat.status_message_id = Some(42))
+                .update("a", |chat| {
+                    chat.session_path = Some(PathBuf::from("/s/a.jsonl"))
+                })
                 .await
-                .expect("save chat state");
+                .expect("save a");
+            store
+                .update("b", |chat| {
+                    chat.session_path = Some(PathBuf::from("/s/b.jsonl"))
+                })
+                .await
+                .expect("save b");
+            store.remove("a").await;
+            assert!(store.get("a").await.is_none());
+            assert!(store.get("b").await.is_some());
         });
-        let text = std::fs::read_to_string(dir.path().join("state.toml")).expect("read");
-        assert!(text.contains("[[chat]]"), "footer table: {text}");
-        assert!(
-            text.contains("key = \"101::5\""),
-            "quoted key with a colon: {text}"
-        );
-        assert!(
-            text.contains("status_message_id = 42"),
-            "message id: {text}"
-        );
+    }
+
+    #[test]
+    fn legacy_state_toml_is_imported_once_and_renamed() {
+        smol::block_on(async {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let legacy = dir.path().join("state.toml");
+            std::fs::write(
+                &legacy,
+                "[[chat]]\nkey = \"10::20\"\nsession_path = \"/s/session.jsonl\"\n\
+                 status_message_id = 5\ntopic_name = \"Work\"\n\n\
+                 [[chat]]\nkey = \"10\"\nsession_path = \"/s/general.jsonl\"\n\
+                 status_message_id = 6\n",
+            )
+            .expect("write legacy state");
+
+            let store = store_in_dir(&dir);
+            let imported = store.get("10::20").await.expect("imported chat");
+            assert_eq!(
+                imported.session_path,
+                Some(PathBuf::from("/s/session.jsonl"))
+            );
+            assert_eq!(imported.status_message_id, Some(5));
+            assert_eq!(imported.topic_name.as_deref(), Some("Work"));
+            // The control topic keeps no live binding, but loses nothing on disk.
+            assert!(store.get("10").await.is_none());
+            assert!(store.status_owner(6).await.is_none());
+            assert!(!legacy.exists(), "legacy file must be renamed");
+            assert!(dir.path().join("state.toml.migrated").exists());
+        });
+    }
+
+    #[test]
+    fn prune_skips_bound_and_recent_sessions() {
+        smol::block_on(async {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let sessions = dir.path().join("sessions");
+            let old = sessions.join("old");
+            let bound = sessions.join("bound");
+            let recent = sessions.join("recent");
+            for path in [&old, &bound, &recent] {
+                std::fs::create_dir_all(path).expect("session dir");
+                std::fs::write(path.join("session.jsonl"), "").expect("session file");
+            }
+            let store = store_in_dir(&dir);
+            store
+                .update("10::20", |chat| {
+                    chat.session_path = Some(bound.join("session.jsonl"));
+                })
+                .await
+                .expect("bind a session");
+            // Backdate the unbound ones far enough to expire, keep the bound one older still.
+            {
+                let conn = smol::block_on(store.conn.lock());
+                let long_ago = now_secs() - 400 * 86_400;
+                for path in [&old, &bound] {
+                    let text = path.join("session.jsonl").to_string_lossy().to_string();
+                    smol::block_on(conn.execute(
+                        "UPDATE sessions SET last_used_at = ?2 WHERE path = ?1",
+                        (text, long_ago),
+                    ))
+                    .expect("backdate");
+                }
+            }
+
+            let removed = store.prune_sessions(365).await;
+            assert_eq!(removed, 1, "only the unbound old session goes");
+            let left = store.session_count();
+            assert_eq!(left, 2, "the bound and the recent session stay");
+        });
     }
 }

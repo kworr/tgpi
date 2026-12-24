@@ -26,6 +26,7 @@ fn test_session(dir: &Path) -> CliSession {
             status_enabled: false,
             status_update_every: 0,
             status_pin: false,
+            session_retention_days: 365,
             config_source: crate::config::ConfigSource::Missing,
         }),
         ctx: SessionContext {

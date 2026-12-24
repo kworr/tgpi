@@ -40,6 +40,10 @@ thiserror = "2"
 dotenvy = "0.15"
 toml = "1.2"
 
+# Durable state: turso is a pure-Rust SQLite-compatible engine, so no C build.
+# Default features pull mimalloc and a global allocator; the bot does not need them.
+turso = { version = "0.9.0-pre.10", default-features = false }
+
 # Utilities
 uuid = { version = "1", features = ["v4"] }
 regex = "1"

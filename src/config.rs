@@ -51,6 +51,7 @@ pub struct TomlConfig {
     pub pi: PiSection,
     pub voice: VoiceSection,
     pub status: StatusSection,
+    pub state: StateSection,
     pub proxy: Option<String>,
     pub log_level: Option<String>,
 }
@@ -77,6 +78,14 @@ pub struct VoiceSection {
     pub openai_api_key: Option<String>,
     pub sherpa_onnx_model_dir: Option<PathBuf>,
     pub sherpa_onnx_num_threads: Option<u32>,
+}
+
+/// Retention of the durable state.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct StateSection {
+    /// Forget sessions unused for this many days. 0 keeps them forever.
+    pub retention_days: Option<u32>,
 }
 
 /// The pinned status message each chat keeps on top.
@@ -121,6 +130,8 @@ pub struct TgpiConfig {
     pub status_update_every: u64,
     /// Pin the status message when it is created.
     pub status_pin: bool,
+    /// Days after which an unused, unbound session is forgotten. 0 keeps it.
+    pub session_retention_days: u32,
     pub config_source: ConfigSource,
 }
 
@@ -223,6 +234,11 @@ pub fn load_config() -> Result<TgpiConfig> {
         .or(toml_config.status.pin)
         .unwrap_or(true);
 
+    let session_retention_days = env_override("TGPI_SESSION_RETENTION_DAYS")
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .or(toml_config.state.retention_days)
+        .unwrap_or(DEFAULT_SESSION_RETENTION_DAYS);
+
     Ok(TgpiConfig {
         telegram_bot_token,
         telegram_allowed_user_ids,
@@ -238,12 +254,16 @@ pub fn load_config() -> Result<TgpiConfig> {
         status_enabled,
         status_update_every,
         status_pin,
+        session_retention_days,
         config_source,
     })
 }
 
 /// Tool steps between two status updates when the config does not say.
 pub const DEFAULT_STATUS_UPDATE_EVERY: u64 = 8;
+
+/// Unused, unbound sessions age out after a year unless the config says otherwise.
+pub const DEFAULT_SESSION_RETENTION_DAYS: u32 = 365;
 
 /// Timeout for one pi turn, from `[pi] timeout_secs`; thirty minutes otherwise.
 fn resolve_pi_timeout(toml_config: &TomlConfig) -> u64 {

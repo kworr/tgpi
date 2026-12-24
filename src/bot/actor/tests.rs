@@ -159,9 +159,10 @@ pub(super) fn handler_state(dir: &std::path::Path) -> HandlerState {
         status_enabled: false,
         status_update_every: 0,
         status_pin: false,
+        session_retention_days: 365,
         config_source: crate::config::ConfigSource::Missing,
     });
-    let store = Arc::new(ChatStore::load(dir.join("state.toml")));
+    let store = Arc::new(ChatStore::load(dir.join("state.db")));
     HandlerState {
         sessions: SessionRegistry::new(config.clone(), store.clone()),
         chat_state: BotChatState::new(),

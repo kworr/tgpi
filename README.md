@@ -106,6 +106,11 @@ backend = "openai-whisper"  # openai-whisper, parakeet, sherpa-onnx
 enabled = true
 # Pin the message when it is created (needs admin rights in groups).
 pin = true
+
+[state]
+# Forget sessions unused for this many days and no longer bound to a chat.
+# Only the database row goes; the session files stay on disk. 0 keeps them.
+retention_days = 365
 ```
 
 ### Status message
@@ -126,8 +131,11 @@ separate confirmation. A session that has not answered yet still renders its cou
 (`💤 ↑0 ↓0 $0.000 ?/?`); before the session file names a model, pi's default model from
 `settings.json` is shown.
 
-Chat bindings and status message ids live in `state.toml` (in the platform data
-directory, e.g. `~/.local/share/tgpi/state.toml`).
+Chat bindings, topic names, and status message ids live in a SQLite database,
+`state.db`, in the platform data directory (e.g. `~/.local/share/tgpi/state.db`).
+One table lists every session tgpi knows with its last use, another binds chat keys
+to sessions. An old `state.toml` is imported once at startup and renamed to
+`state.toml.migrated`.
 
 ## Architecture
 

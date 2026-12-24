@@ -386,6 +386,7 @@ mod tests {
             status_enabled: false,
             status_update_every: 0,
             status_pin: false,
+            session_retention_days: 365,
             config_source: crate::config::ConfigSource::Missing,
         })
     }
@@ -423,7 +424,7 @@ mod tests {
         let calls = CallLog::default();
         let registry = SessionRegistry::with_factory(
             test_config(dir.path()),
-            Arc::new(ChatStore::load(dir.path().join("state.toml"))),
+            Arc::new(ChatStore::load(dir.path().join("state.db"))),
             recording_factory(dir.path(), calls.clone(), true),
         )
         .control_only();
@@ -464,7 +465,7 @@ mod tests {
         let calls = CallLog::default();
         let prototype = SessionRegistry::with_factory(
             config,
-            Arc::new(ChatStore::load(dir.path().join("state.toml"))),
+            Arc::new(ChatStore::load(dir.path().join("state.db"))),
             recording_factory(dir.path(), calls.clone(), true),
         );
         let first = prototype.fork();
@@ -507,7 +508,7 @@ mod tests {
         let calls = CallLog::default();
         let prototype = SessionRegistry::with_factory(
             config,
-            Arc::new(ChatStore::load(dir.path().join("state.toml"))),
+            Arc::new(ChatStore::load(dir.path().join("state.db"))),
             recording_factory(dir.path(), calls.clone(), false),
         );
         let first = prototype.fork();
@@ -550,7 +551,7 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let shared = dir.path().join("shared.jsonl");
         std::fs::write(&shared, "").expect("write shared session");
-        let store = Arc::new(ChatStore::load(dir.path().join("state.toml")));
+        let store = Arc::new(ChatStore::load(dir.path().join("state.db")));
         let calls = CallLog::default();
         let registry = SessionRegistry::with_factory(
             test_config(dir.path()),
@@ -586,7 +587,7 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let session_path = dir.path().join("session.jsonl");
         std::fs::write(&session_path, "").expect("write session");
-        let store = Arc::new(ChatStore::load(dir.path().join("state.toml")));
+        let store = Arc::new(ChatStore::load(dir.path().join("state.db")));
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let factory_calls = calls.clone();
         let factory: Arc<SessionFactory> = Arc::new(move |_, _, _| {
@@ -640,7 +641,7 @@ mod tests {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let session_path = dir.path().join("session.jsonl");
         std::fs::write(&session_path, "").expect("write session");
-        let store = Arc::new(ChatStore::load(dir.path().join("state.toml")));
+        let store = Arc::new(ChatStore::load(dir.path().join("state.db")));
         let bootstraps = Arc::new(std::sync::Mutex::new(Vec::new()));
         let factory_bootstraps = bootstraps.clone();
         let factory: Arc<SessionFactory> = Arc::new(move |config, ctx, bootstrap| {
@@ -696,7 +697,7 @@ mod tests {
     fn session_creation_does_not_block_another_chat() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let dir = dir.path().to_path_buf();
-        let store = Arc::new(ChatStore::load(dir.join("state.toml")));
+        let store = Arc::new(ChatStore::load(dir.join("state.db")));
         let (entered_tx, entered_rx) = smol::channel::bounded(1);
         let (release_tx, release_rx) = smol::channel::bounded(1);
         let factory_dir = dir.clone();

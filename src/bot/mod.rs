@@ -149,6 +149,11 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
     };
 
     let store = Arc::new(ChatStore::load(ChatStore::default_path()));
+    // Forget sessions nobody has used for the configured retention period. Only the
+    // database rows go; the session files stay on disk.
+    store
+        .prune_sessions(config.session_retention_days)
+        .await;
     let sessions = SessionRegistry::new(config.clone(), store.clone());
     let chat_state = state::BotChatState::new();
     let tool_state = tool_state::ToolStateStore::with_ttl(tool_state::tool_state_ttl(

@@ -20,7 +20,7 @@ tgpi is a Rust binary that bridges Telegram messages to the Pi coding agent CLI.
 
 ## Architecture Overview
 
-Three-layer design: CLI entry (`main.rs`, `cli.rs`) → Bot layer (`bot/`) → Session layer (`pi/`). Bot layer handles Telegram updates, serializes each conversation through its actor, streams the answer, the reasoning and each tool call, and keeps one pinned status message per chat. Session layer abstracts Pi agent interactions via `PiSession` trait (backed by persistent RPC sessions; one-shot CLI remains for model catalog operations). Support modules provide TOML + env config loading, platform-aware path resolution, error handling, durable chat state in `state.toml`, the pi status line, and platform-specific service installation.
+Three-layer design: CLI entry (`main.rs`, `cli.rs`) → Bot layer (`bot/`) → Session layer (`pi/`). Bot layer handles Telegram updates, serializes each conversation through its actor, streams the answer, the reasoning and each tool call, and keeps one pinned status message per chat. Session layer abstracts Pi agent interactions via `PiSession` trait (backed by persistent RPC sessions; one-shot CLI remains for model catalog operations). Support modules provide TOML + env config loading, platform-aware path resolution, error handling, durable chat and session state in a Turso (pure-Rust SQLite) database, the pi status line, and platform-specific service installation.
 
 ## Key Modules
 
@@ -32,7 +32,7 @@ Three-layer design: CLI entry (`main.rs`, `cli.rs`) → Bot layer (`bot/`) → S
 | `voice/` | `src/voice/` | Voice message transcription (3 backends, only OpenAI wired) |
 | `cli.rs` | `src/cli.rs` | CLI argument parsing (clap) |
 | `config.rs` | `src/config.rs` | TOML + env config loading, validation |
-| `store.rs` | `src/store.rs` | Durable per-chat state in `state.toml`: session path, status message id, topic title |
+| `store.rs` | `src/store.rs` | Durable state in `state.db` (Turso): `sessions` rows with last-use stamps and retention, `chats` rows binding a chat key to a session path, status message id, and topic title; one-time `state.toml` import |
 | `status.rs` | `src/status.rs` | The pi status line from a session file: token totals, cache hit, cost, context use |
 | `title.rs` | `src/title.rs` | Names a session after its first prompt (`session_info` entry) |
 | `version.rs` | `src/version.rs` | Version plus git commit, stamped by `build.rs` |
