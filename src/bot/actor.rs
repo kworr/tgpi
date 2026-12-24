@@ -171,11 +171,16 @@ fn running_action(
 impl Actor {
     async fn event_loop(self, rx: mpsc::Receiver<ActorUpdate<BotUpdate>>) -> u64 {
         let mut latest_seq = 0;
-        let mut pending = VecDeque::new();
+        let mut pending: VecDeque<ActorUpdate<BotUpdate>> = VecDeque::new();
         let mut running = None;
         loop {
             if running.is_none() {
                 if let Some(update) = pending.pop_front() {
+                    info!(
+                        "starting queued update: key={:?} seq={}",
+                        self.ctx.key(),
+                        update.seq
+                    );
                     running = Some(self.work(update));
                     continue;
                 }
@@ -428,12 +433,26 @@ impl Actor {
         running: &mut RunningWork,
     ) {
         match action {
-            RunningAction::Queue => pending.push_back(update),
+            RunningAction::Queue => {
+                // This waits for the whole running update, not just the current Pi request:
+                // log it, because that gap is what chat latency is made of.
+                info!(
+                    "queued update behind running work: key={:?} seq={}",
+                    self.ctx.key(),
+                    update.seq
+                );
+                pending.push_back(update)
+            }
             RunningAction::Steer => {
                 let Some(session) = session else {
                     pending.push_front(update);
                     return;
                 };
+                info!(
+                    "steering update into the running prompt: key={:?} seq={}",
+                    self.ctx.key(),
+                    update.seq
+                );
                 if let Err(error) = steering::steer(&self.bot, &self.state, &update.payload, session).await {
                     warn!("actor steering failed: error={error}");
                     if !self.ctx.is_stopped()
