@@ -117,6 +117,16 @@ pub(super) fn text_message_with_id(message_id: i64, text: &str) -> Message {
     .expect("valid message")
 }
 
+fn callback_query() -> tgbot::types::CallbackQuery {
+    serde_json::from_value(serde_json::json!({
+        "id": "1",
+        "from": {"id": 5, "is_bot": false, "first_name": "A"},
+        "chat_instance": "instance",
+        "data": "model:page:1",
+    }))
+    .expect("valid callback query")
+}
+
 fn topic_name_message(name: &str) -> Message {
     serde_json::from_value(serde_json::json!({
         "message_id": 3,
@@ -1239,6 +1249,11 @@ fn session_startup_skips_control_updates_that_do_not_need_a_session() {
     assert_eq!(
         session_startup(&command(Command::Model)),
         SessionStartup::Restore
+    );
+    // A picker callback has to answer expiry and validation without a session.
+    assert_eq!(
+        session_startup(&BotUpdate::Callback(callback_query())),
+        SessionStartup::Skip
     );
     assert_eq!(
         session_startup(&BotUpdate::InitializeSession),

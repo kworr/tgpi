@@ -685,7 +685,9 @@ fn session_startup(update: &BotUpdate) -> SessionStartup {
             SessionStartup::Restore
         }
         BotUpdate::Text(_) | BotUpdate::Voice(_) | BotUpdate::Photo(_) => SessionStartup::Skip,
-        BotUpdate::Callback(_) => SessionStartup::Restore,
+        // Picker validation, expiry answers, and model listing need no RPC session, and
+        // a failing restore must not block them. Selection creates the session it needs.
+        BotUpdate::Callback(_) => SessionStartup::Skip,
     }
 }
 
@@ -740,38 +742,37 @@ async fn dispatch_work(
     update: BotUpdate,
     prompt_gate: Arc<PromptGate>,
 ) -> Result<()> {
+    // A pending filter reply is consumed before any session work: answering it needs no
+    // RPC session, and a failed restore must not leave the wait behind to swallow the
+    // next ordinary prompt.
+    let filter_message = match &update {
+        BotUpdate::Command { message, .. }
+        | BotUpdate::Text(message)
+        | BotUpdate::Voice(message)
+        | BotUpdate::Photo(message)
+        | BotUpdate::Other(message) => Some(message),
+        BotUpdate::Callback(_) | BotUpdate::TopicName(_) | BotUpdate::InitializeSession => None,
+    };
+    if let Some(message) = filter_message
+        && commands::model::consume_filter_reply(bot, message, state).await
+    {
+        return Ok(());
+    }
     ensure_session(bot, state, key, &update).await?;
     match update {
         BotUpdate::Command { message, command } => {
-            if commands::model::consume_filter_reply(bot, &message, state).await {
-                return Ok(());
-            }
             commands::dispatch(bot, &message, command, state, prompt_gate).await
         }
         BotUpdate::Text(message) => {
-            if commands::model::consume_filter_reply(bot, &message, state).await {
-                return Ok(());
-            }
             handler::text_handler(bot, &message, state, prompt_gate).await
         }
         BotUpdate::Voice(message) => {
-            if commands::model::consume_filter_reply(bot, &message, state).await {
-                return Ok(());
-            }
             handler::voice_handler(bot, &message, state, prompt_gate).await
         }
         BotUpdate::Photo(message) => {
-            if commands::model::consume_filter_reply(bot, &message, state).await {
-                return Ok(());
-            }
             handler::photo_handler(bot, &message, state, prompt_gate).await
         }
-        BotUpdate::Other(message) => {
-            if commands::model::consume_filter_reply(bot, &message, state).await {
-                return Ok(());
-            }
-            Ok(())
-        }
+        BotUpdate::Other(_) => Ok(()),
         BotUpdate::Callback(query) => {
             commands::model::handle_model_callback(bot, &query, state).await
         }
