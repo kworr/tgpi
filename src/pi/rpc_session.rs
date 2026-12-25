@@ -20,6 +20,8 @@ mod mapper;
 use mapper::EventMapper;
 
 const ABORT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
+/// A summary of a large context takes longer than one turn's request.
+const COMPACTION_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Persistent RPC-backed Pi session used by the production registry.
 pub struct RpcSession {
@@ -27,6 +29,8 @@ pub struct RpcSession {
     ctx: SessionContext,
     info: Arc<Mutex<SessionInfo>>,
     timeout: Duration,
+    /// Compact after a turn above this many context tokens; 0 disables it.
+    compact_threshold_tokens: u64,
 }
 
 impl std::fmt::Debug for RpcSession {
@@ -80,6 +84,7 @@ impl RpcSession {
             ctx,
             config.workspace.clone(),
             Duration::from_secs(config.pi_timeout_secs),
+            config.pi_compact_threshold_tokens,
         )
         .await
     }
@@ -89,6 +94,7 @@ impl RpcSession {
         ctx: SessionContext,
         workspace: PathBuf,
         timeout: Duration,
+        compact_threshold_tokens: u64,
     ) -> Result<Self> {
         let requested_path = options.session_path.clone();
         let client = RpcClient::start(options).await?;
@@ -130,7 +136,14 @@ impl RpcSession {
             ctx,
             info: Arc::new(Mutex::new(info)),
             timeout,
+            compact_threshold_tokens,
         })
+    }
+
+    /// Whether a finished turn leaves enough context to compact. `None` means pi reports no
+    /// fresh usage yet, which is the case right after a compaction, so nothing happens.
+    fn above_compact_threshold(&self, tokens: Option<u64>) -> bool {
+        above_compact_threshold(tokens, self.compact_threshold_tokens)
     }
 
     async fn resolve_model(&self, value: &str) -> Result<(String, String)> {
@@ -262,6 +275,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }
 
+/// A configured threshold is met only by fresh usage above it.
+fn above_compact_threshold(tokens: Option<u64>, threshold: u64) -> bool {
+    threshold > 0 && tokens.is_some_and(|tokens| tokens > threshold)
+}
+
 fn parse_model(value: &str) -> Result<(String, String)> {
     let (provider, model) = value.split_once('/').ok_or_else(|| {
         TgpiError::PiSession(format!("RPC model must be provider/model: {value}"))
@@ -355,6 +373,22 @@ impl PiSession for RpcSession {
                 }
             }
         }
+    }
+
+    /// Compact once the finished turn left the context above the threshold. The turn already
+    /// answered the user, so a failure is logged instead of failing the turn, and a session that
+    /// started another turn meanwhile is left alone because `compact` aborts a run.
+    async fn compact_if_large(&self) -> Result<()> {
+        if !self.above_compact_threshold(self.client.get_context_tokens().await?) {
+            return Ok(());
+        }
+        if self.client.get_state().await?.is_streaming {
+            warn!("automatic compaction skipped: a turn is running");
+            return Ok(());
+        }
+        let tokens_before = self.client.compact(COMPACTION_TIMEOUT).await?;
+        log::info!("automatic compaction summarized {tokens_before} context tokens");
+        Ok(())
     }
 
     async fn prompt(&self, text: &str) -> Result<PromptResponse> {
@@ -557,6 +591,7 @@ mod tests {
                 ctx,
                 dir.path().to_path_buf(),
                 Duration::from_secs(1),
+                0,
             )
             .await
             .expect("RPC session");
@@ -648,6 +683,7 @@ mod tests {
                     },
                     dir.path().to_path_buf(),
                     Duration::from_secs(1),
+                    0,
                 )
                 .await
                 .expect("RPC session"),
@@ -717,6 +753,7 @@ mod tests {
                 },
                 dir.path().to_path_buf(),
                 Duration::from_millis(20),
+                0,
             )
             .await
             .expect("RPC session");
@@ -761,6 +798,7 @@ mod tests {
                 },
                 dir.path().to_path_buf(),
                 Duration::from_secs(1),
+                0,
             )
             .await
             .expect("RPC session");
@@ -798,6 +836,7 @@ mod tests {
                     },
                     dir.path().to_path_buf(),
                     Duration::from_secs(1),
+                    0,
                 )
                 .await
                 .expect("RPC session");
@@ -821,6 +860,53 @@ mod tests {
         assert_eq!(options.session_path, Some(session_path));
         assert_eq!(options.provider, None);
         assert_eq!(options.model, None);
+    }
+
+    #[test]
+    fn compaction_needs_fresh_usage_above_the_threshold() {
+        assert!(above_compact_threshold(Some(400_001), 400_000));
+        assert!(!above_compact_threshold(Some(400_000), 400_000));
+        assert!(!above_compact_threshold(None, 400_000));
+        assert!(!above_compact_threshold(Some(900_000), 0));
+    }
+
+    #[test]
+    fn session_compacts_once_a_turn_left_a_large_context() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let program = adapter_script(dir.path(), "adapter-compact.sh", ADAPTER_AUTOCOMPACT);
+        smol::block_on(async {
+            let session = RpcSession::with_client(
+                RpcClientOptions {
+                    program,
+                    cwd: Some(dir.path().to_path_buf()),
+                    request_timeout: Duration::from_secs(1),
+                    ..RpcClientOptions::default()
+                },
+                SessionContext {
+                    chat_id: 1,
+                    message_thread_id: 20,
+                },
+                dir.path().to_path_buf(),
+                Duration::from_secs(1),
+                1_000,
+            )
+            .await
+            .expect("RPC session");
+            session.compact_if_large().await.expect("first compaction");
+            // The fake reports a small context after the summary: no second compaction.
+            session.compact_if_large().await.expect("second check");
+            session.dispose().await.expect("dispose");
+
+            let log = std::fs::read_to_string(dir.path().join("rpc-commands.jsonl"))
+                .expect("command log");
+            assert_eq!(
+                log.lines()
+                    .filter(|line| line.contains("\"type\":\"compact\""))
+                    .count(),
+                1,
+                "{log}"
+            );
+        });
     }
 
     #[test]
@@ -869,6 +955,28 @@ while IFS= read -r line; do
             printf '{"id":"%s","type":"response","command":"clear_queue","success":true,"data":{"steering":[],"followUp":[]}}\n' "$id" ;;
         *'"type":"abort"'*)
             printf '{"id":"%s","type":"response","command":"abort","success":true}\n' "$id" ;;
+        *)
+            printf '{"id":"%s","type":"response","success":false,"error":"unexpected command"}\n' "$id" ;;
+    esac
+done
+"#;
+
+    const ADAPTER_AUTOCOMPACT: &str = r#"
+context=5000
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> rpc-commands.jsonl
+    rest=${line#*\"id\":\"}
+    id=${rest%%\"*}
+    case "$line" in
+        *'"type":"set_steering_mode"'*)
+            printf '{"id":"%s","type":"response","command":"set_steering_mode","success":true}\n' "$id" ;;
+        *'"type":"get_state"'*)
+            printf '{"id":"%s","type":"response","command":"get_state","success":true,"data":{"sessionId":"s","sessionFile":"/tmp/session.jsonl","isStreaming":false}}\n' "$id" ;;
+        *'"type":"get_session_stats"'*)
+            printf '{"id":"%s","type":"response","command":"get_session_stats","success":true,"data":{"sessionId":"s","totalMessages":1,"tokens":{"input":1,"output":1},"cost":0,"contextUsage":{"tokens":%s,"contextWindow":100000}}}\n' "$id" "$context"
+            context=200 ;;
+        *'"type":"compact"'*)
+            printf '{"id":"%s","type":"response","command":"compact","success":true,"data":{"summary":"s","firstKeptEntryId":"e","tokensBefore":5000}}\n' "$id" ;;
         *)
             printf '{"id":"%s","type":"response","success":false,"error":"unexpected command"}\n' "$id" ;;
     esac

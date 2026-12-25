@@ -387,6 +387,7 @@ pub async fn photo_handler(
     smol::fs::remove_file(&img_path).await.ok();
 
     name_session(&info.session_path).await;
+    compact_large_context(&session).await;
     if let Some(message_id) = status_id {
         status::refresh(
             bot,
@@ -923,9 +924,11 @@ async fn process_prompt(
         }
     }
 
-    // The turn is over: bring the status line up to date, also after a failure.
-    // A fresh session takes its name from the first prompt, which renames its topic.
+    // The turn is over: compact a large context, then bring the status line up to date, also
+    // after a failure. A fresh session takes its name from the first prompt, which renames its
+    // topic.
     name_session(&info.session_path).await;
+    compact_large_context(&session).await;
     if let Some(message_id) = status_id {
         status::refresh(
             bot,
@@ -947,6 +950,14 @@ async fn process_prompt(
     result?;
 
     Ok(())
+}
+
+/// Compact a context that grew past the configured threshold while the turn ran. The answer is
+/// already delivered, so a failure is logged and never fails the turn.
+async fn compact_large_context(session: &Arc<dyn PiSession>) {
+    if let Err(error) = session.compact_if_large().await {
+        warn!("automatic compaction failed: error={error}");
+    }
 }
 
 /// Name the session after its first prompt, unless it already has a name.

@@ -163,6 +163,27 @@ impl RpcClient {
         self.request(json!({"type": "get_session_stats"})).await
     }
 
+    /// Context tokens pi reports for the current branch; `None` while pi has no fresh usage,
+    /// such as right after a compaction.
+    pub async fn get_context_tokens(&self) -> Result<Option<u64>> {
+        let data = self.get_session_stats().await?;
+        Ok(data
+            .get("contextUsage")
+            .and_then(|usage| usage.get("tokens"))
+            .and_then(Value::as_u64))
+    }
+
+    /// Summarize older history (`compact`). Returns the context tokens before the summary.
+    pub async fn compact(&self, timeout: Duration) -> Result<u64> {
+        let data = self
+            .request_with_timeout(json!({"type": "compact"}), timeout)
+            .await?;
+        Ok(data
+            .get("tokensBefore")
+            .and_then(Value::as_u64)
+            .unwrap_or(0))
+    }
+
     pub async fn get_entries(&self, since: Option<&str>) -> Result<Value> {
         self.request(json!({"type": "get_entries", "since": since}))
             .await

@@ -105,6 +105,9 @@ allowed_user_ids = [123456789]
 #   errors-only failed calls only
 #   none        no tool lines at all
 tool_verbosity = "summary"
+# Compact the session after a turn once its context passes this many tokens.
+# 0 disables it; Pi keeps its own emergency compaction near the model window.
+compact_threshold_tokens = 400000
 
 [voice]
 backend = "openai-whisper"  # openai-whisper, parakeet, sherpa-onnx

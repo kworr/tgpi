@@ -166,6 +166,7 @@ pub(super) fn handler_state(dir: &std::path::Path) -> HandlerState {
         sherpa_onnx_num_threads: 1,
         pi_session_path: None,
         pi_timeout_secs: 1,
+        pi_compact_threshold_tokens: 0,
         status_enabled: false,
         status_update_every: 0,
         status_pin: false,

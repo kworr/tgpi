@@ -70,6 +70,8 @@ pub struct PiSection {
     pub session_path: Option<PathBuf>,
     pub tool_verbosity: Option<ToolVerbosity>,
     pub timeout_secs: Option<u64>,
+    /// Context tokens above which a finished turn compacts the session. 0 disables it.
+    pub compact_threshold_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -124,6 +126,8 @@ pub struct TgpiConfig {
     pub pi_session_path: Option<PathBuf>,
     /// How long one pi turn may run before tgpi kills it.
     pub pi_timeout_secs: u64,
+    /// Context tokens above which tgpi compacts the session after a turn. 0 disables it.
+    pub pi_compact_threshold_tokens: u64,
     /// Keep a status message per chat, mirroring pi's status line.
     pub status_enabled: bool,
     /// Deprecated compatibility setting; refreshes follow Pi LLM events.
@@ -159,6 +163,9 @@ pub fn load_config() -> Result<TgpiConfig> {
     let pi_timeout_secs = env_override("PI_TIMEOUT_SECS")
         .and_then(|s| s.parse::<u64>().ok())
         .unwrap_or_else(|| resolve_pi_timeout(&toml_config));
+    let pi_compact_threshold_tokens = env_override("PI_COMPACT_THRESHOLD_TOKENS")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or_else(|| resolve_pi_compact_threshold(&toml_config));
     let telegram_bot_token = env_override("TELEGRAM_BOT_TOKEN")
         .or(toml_config.telegram.bot_token)
         .ok_or(TgpiError::InvalidConfig("missing required field: telegram.bot_token".into()))?;
@@ -251,6 +258,7 @@ pub fn load_config() -> Result<TgpiConfig> {
         sherpa_onnx_num_threads,
         pi_session_path,
         pi_timeout_secs,
+        pi_compact_threshold_tokens,
         status_enabled,
         status_update_every,
         status_pin,
@@ -268,6 +276,17 @@ pub const DEFAULT_SESSION_RETENTION_DAYS: u32 = 365;
 /// Timeout for one pi turn, from `[pi] timeout_secs`; thirty minutes otherwise.
 fn resolve_pi_timeout(toml_config: &TomlConfig) -> u64 {
     toml_config.pi.timeout_secs.unwrap_or(1800)
+}
+
+/// Context tokens above which a finished turn compacts the session.
+pub const DEFAULT_PI_COMPACT_THRESHOLD_TOKENS: u64 = 400_000;
+
+/// Low compaction threshold, from `[pi] compact_threshold_tokens`; 400k otherwise.
+fn resolve_pi_compact_threshold(toml_config: &TomlConfig) -> u64 {
+    toml_config
+        .pi
+        .compact_threshold_tokens
+        .unwrap_or(DEFAULT_PI_COMPACT_THRESHOLD_TOKENS)
 }
 
 // ─── TOML File Resolution ────────────────────────────────────────────────────
@@ -401,6 +420,28 @@ timeout_secs = 900
 "#;
         let config: TomlConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(config.pi.timeout_secs, Some(900));
+    }
+
+    #[test]
+    fn test_toml_parse_compact_threshold() {
+        let toml_str = r#"
+[pi]
+compact_threshold_tokens = 250000
+"#;
+        let config: TomlConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.pi.compact_threshold_tokens, Some(250_000));
+        assert_eq!(resolve_pi_compact_threshold(&config), 250_000);
+    }
+
+    #[test]
+    fn test_compact_threshold_defaults_to_400k() {
+        let config: TomlConfig = toml::from_str("").unwrap();
+        assert_eq!(config.pi.compact_threshold_tokens, None);
+        assert_eq!(
+            resolve_pi_compact_threshold(&config),
+            DEFAULT_PI_COMPACT_THRESHOLD_TOKENS
+        );
+        assert_eq!(DEFAULT_PI_COMPACT_THRESHOLD_TOKENS, 400_000);
     }
 
     #[test]

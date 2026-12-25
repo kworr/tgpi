@@ -224,6 +224,13 @@ pub trait PiSession: Send + Sync {
     /// Get session statistics.
     async fn stats(&self) -> SessionStats;
 
+    /// Compact the session when its context is above the configured threshold. Called after a
+    /// turn so a long working cycle is never interrupted; sessions that cannot compact keep the
+    /// default no-op.
+    async fn compact_if_large(&self) -> crate::error::Result<()> {
+        Ok(())
+    }
+
     /// Send a text prompt and get a response (wait for completion).
     async fn prompt(&self, text: &str) -> crate::error::Result<PromptResponse>;
 
