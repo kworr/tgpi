@@ -95,7 +95,15 @@ impl BotHandler {
         if key.is_general() {
             let chat_key = crate::bot::state::chat_key(key.chat_id(), key.thread_id());
             if command.is_some() {
-                self.state.chat_state.cancel_search_reply(&chat_key).await;
+                // Leave search mode, but only in the ordered outbound queue: a filter
+                // reply that arrived first must still be consumed and answered, and
+                // cancelling inline would drop it before the queued consumer runs.
+                let state = self.state.clone();
+                self.outgoing(None, async move {
+                    state.chat_state.cancel_search_reply(&chat_key).await;
+                    Ok::<Value, String>(Value::Null)
+                })
+                .await;
             } else if should_consume_general_search(
                 &key,
                 command,
