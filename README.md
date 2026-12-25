@@ -30,6 +30,16 @@ EOF
 tgpi start
 ```
 
+### Telegram setup
+
+tgpi answers only in a **forum supergroup** (Topics enabled); private chats are ignored.
+A group without Topics gets a reply naming both requirements.
+
+1. Create or convert a group to a supergroup and enable **Topics**.
+2. Add the bot and grant it **Manage topics** (`can_manage_topics`).
+3. Send `/new` in **General**: General is control-only, a plain prompt there is ignored.
+4. Send prompts in the topic that `/new` created.
+
 Or run as a background service:
 
 ```bash
