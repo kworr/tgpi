@@ -32,12 +32,14 @@ impl ControllableSession {
         &self,
         _tx: mpsc::Sender<crate::pi::session::PiEvent>,
     ) -> Result<PromptResponse> {
-        if let Some(started) = &self.prompt_started {
-            started.send(()).await.ok();
-        }
+        // The idle run state must be visible before the prompt is reported as started: the
+        // test asserts it as soon as it wakes on that signal.
         if self.idle_after_submit {
             self.running
                 .store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        if let Some(started) = &self.prompt_started {
+            started.send(()).await.ok();
         }
         if let Some(release) = &self.release_prompt {
             release.recv().await.ok();
