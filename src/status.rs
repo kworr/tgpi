@@ -105,9 +105,18 @@ pub fn read_session_status(session_path: &Path) -> StatusSnapshot {
                     snapshot.model = Some(model);
                 }
             }
-            // Every entry that carries usage at the top level: tool results recorded as
-            // usage entries, compactions and branch summaries.
-            "usage" | "compaction" | "branch_summary" => {
+            // A compaction summarizes older history and replaces the context, so the
+            // estimate from the last assistant response is stale. Pi reports no fresh usage
+            // until the next response; the renderer shows an unknown percentage meanwhile.
+            "compaction" => {
+                if let Some(usage) = object.get("usage").and_then(parse_usage) {
+                    add_usage(&mut snapshot, usage);
+                }
+                snapshot.context_tokens = None;
+            }
+            // Every other entry that carries usage at the top level: tool results recorded as
+            // usage entries and branch summaries.
+            "usage" | "branch_summary" => {
                 if let Some(usage) = object.get("usage").and_then(parse_usage) {
                     add_usage(&mut snapshot, usage);
                 }
@@ -363,6 +372,18 @@ mod tests {
         assert!((snapshot.cost - 0.0013).abs() < 1e-9);
         assert_eq!(snapshot.model.as_deref(), Some("m1"));
         assert_eq!(snapshot.provider.as_deref(), Some("mistral"));
+    }
+
+    #[test]
+    fn test_compaction_clears_the_context_estimate() {
+        let file = write_session(&[
+            r#"{"type":"message","message":{"role":"assistant","usage":{"input":1000,"output":200,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.001}}}}"#,
+            r#"{"type":"compaction","usage":{"input":100,"output":50,"cacheRead":0,"cacheWrite":0,"cost":{"total":0.0002}}}"#,
+        ]);
+        let snapshot = read_session_status(file.path());
+        assert_eq!(snapshot.context_tokens, None);
+        assert_eq!(snapshot.input, 1100);
+        assert_eq!(snapshot.output, 250);
     }
 
     #[test]
