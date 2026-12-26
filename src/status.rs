@@ -130,7 +130,7 @@ pub fn read_session_status(session_path: &Path) -> StatusSnapshot {
                 // The latest response decides the cache hit rate and the context estimate.
                 let prompt = usage.prompt();
                 snapshot.cache_hit_rate =
-                    (prompt > 0).then(|| usage.cache_read as f64 / prompt as f64 * 100.0);
+                    (prompt > 0).then_some(usage.cache_read as f64 / prompt as f64 * 100.0);
                 snapshot.context_tokens = Some(prompt + usage.output);
                 if let Some(model) = string_field(message, "model") {
                     snapshot.model = Some(model);
