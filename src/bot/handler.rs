@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -15,7 +16,7 @@ use crate::bot::status;
 use crate::bot::temp_file::TempFile;
 use crate::bot::tg;
 use crate::bot::tool_state::{self, ToolStateGuard, ToolStateStore};
-use crate::bot::transport;
+use crate::bot::transport::{self, ChatId, MessageId, ThreadId};
 use crate::config::TgpiConfig;
 use crate::error::to_friendly_error;
 use crate::format::escape_html;
@@ -386,34 +387,8 @@ pub async fn photo_handler(
     // Cleanup temp file
     smol::fs::remove_file(&img_path).await.ok();
 
-    name_session(&info.session_path).await;
-    compact_large_context(&session).await;
-    if let Some(message_id) = status_id {
-        status::refresh(
-            bot,
-            state,
-            status::StatusRefreshArgs {
-                key: &key,
-                chat: tg::chat_id(msg),
-                thread: tg::thread_id(msg),
-                message_id,
-                session_path: &info.session_path,
-                active: false,
-            },
-        )
-        .await;
-    } else {
-        status::sync_topic(
-            bot,
-            state,
-            &key,
-            tg::chat_id(msg),
-            tg::thread_id(msg),
-            &info.session_path,
-        )
-        .await;
-    }
-
+    // The answer goes out before the post-turn housekeeping: compaction may wait minutes, and
+    // the user would keep reading "Processing image" for a response that already exists.
     match result {
         Ok(response) => {
             let formatted = progress::answer_body(&response.text);
@@ -438,6 +413,17 @@ pub async fn photo_handler(
             .ok();
         }
     }
+
+    finish_turn(
+        bot,
+        state,
+        &key,
+        tg::chat_id(msg),
+        tg::thread_id(msg),
+        &session,
+        status_id,
+    )
+    .await;
 
     Ok(())
 }
@@ -924,46 +910,59 @@ async fn process_prompt(
         }
     }
 
-    // The turn is over: compact a large context, then bring the status line up to date, also
-    // after a failure. A fresh session takes its name from the first prompt, which renames its
-    // topic.
-    name_session(&info.session_path).await;
-    compact_large_context(&session).await;
-    if let Some(message_id) = status_id {
-        status::refresh(
-            bot,
-            state,
-            status::StatusRefreshArgs {
-                key,
-                chat: chat_id,
-                thread: thread_id,
-                message_id,
-                session_path: &info.session_path,
-                active: false,
-            },
-        )
-        .await;
-    } else {
-        status::sync_topic(bot, state, key, chat_id, thread_id, &info.session_path).await;
-    }
+    // The turn is over: the answer is out, so compact a large context and bring the status
+    // line up to date, also after a failure.
+    finish_turn(bot, state, key, chat_id, thread_id, &session, status_id).await;
 
     result?;
 
     Ok(())
 }
 
-/// Compact a context that grew past the configured threshold while the turn ran. The answer is
-/// already delivered, so a failure is logged and never fails the turn.
-async fn compact_large_context(session: &Arc<dyn PiSession>) {
+/// Post-turn housekeeping for every prompt path, run only once the answer is delivered.
+///
+/// The answer must not wait for it: compaction is a model call with a ten-minute timeout, so
+/// delivering afterwards would stall a finished turn. A fresh session takes its name from the
+/// first prompt here, which renames its topic. A compaction failure is logged and never fails
+/// the turn.
+async fn finish_turn(
+    bot: &Client,
+    state: &HandlerState,
+    key: &ChatKey,
+    chat: ChatId,
+    thread: Option<ThreadId>,
+    session: &Arc<dyn PiSession>,
+    status_id: Option<MessageId>,
+) {
+    let info = session.info();
+    let session_path = info.session_path.as_path();
+    name_session(session_path).await;
     if let Err(error) = session.compact_if_large().await {
         warn!("automatic compaction failed: error={error}");
+    }
+    if let Some(message_id) = status_id {
+        status::refresh(
+            bot,
+            state,
+            status::StatusRefreshArgs {
+                key,
+                chat,
+                thread,
+                message_id,
+                session_path,
+                active: false,
+            },
+        )
+        .await;
+    } else {
+        status::sync_topic(bot, state, key, chat, thread, session_path).await;
     }
 }
 
 /// Name the session after its first prompt, unless it already has a name.
 ///
 /// pi does that only in ACP mode; in `--mode json` the topic would stay untitled.
-async fn name_session(session_path: &std::path::Path) {
+async fn name_session(session_path: &Path) {
     let path = session_path.to_path_buf();
     smol::unblock(move || crate::title::auto_title(&path)).await;
 }
