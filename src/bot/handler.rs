@@ -414,6 +414,11 @@ pub async fn photo_handler(
         }
     }
 
+    // The progress message has done its job: the answer or the failure is in the chat now.
+    if let Err(e) = transport::delete_message(bot, tg::chat_id(msg), status_msg.id).await {
+        warn!("failed to delete photo progress message: error={e}");
+    }
+
     finish_turn(
         bot,
         state,
