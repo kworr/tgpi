@@ -1,0 +1,691 @@
+use std::future::Future;
+
+use async_compat::Compat;
+use log::warn;
+use serde_json::Value;
+use tgbot::api::Client;
+use tgbot::handler::UpdateHandler;
+use tgbot::types::{
+    CallbackQuery, Chat, CreateForumTopic, MaybeInaccessibleMessage, Message, Update, UpdateType,
+};
+
+use crate::conversation::GENERAL_THREAD_ID;
+
+use super::actor::BotUpdate;
+use super::handler::HandlerState;
+use super::router::{ConversationKey, OutgoingAction, RouterHandle, UpdateError};
+use super::{commands, status, tg, transport};
+
+#[derive(Debug, PartialEq, Eq)]
+enum ChatRejection {
+    Private,
+    Unsupported(&'static str),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ControlAction {
+    Route,
+    Ignore,
+    GeneralStart,
+    GeneralHelp,
+    GeneralModel,
+    GeneralReject,
+    CreateTopic,
+}
+
+const FORUM_REQUIRED: &str =
+    "❌ tgpi requires a forum supergroup. Enable Topics in group settings and grant the bot can_manage_topics.";
+
+#[derive(Clone)]
+pub(crate) struct BotHandler {
+    tg: Client,
+    state: HandlerState,
+    router: RouterHandle<BotUpdate>,
+}
+
+impl BotHandler {
+    pub(crate) fn new(
+        tg: Client,
+        state: HandlerState,
+        router: RouterHandle<BotUpdate>,
+    ) -> Self {
+        Self { tg, state, router }
+    }
+
+    async fn dispatch(&self, update: Update) {
+        match update.update_type {
+            UpdateType::Message(message) => self.dispatch_message(*message).await,
+            UpdateType::CallbackQuery(query) => self.dispatch_callback(*query).await,
+            _ => {}
+        }
+    }
+
+    async fn dispatch_message(&self, message: Message) {
+        let service = tg::pinned_message_id(&message).is_some()
+            || tg::topic_name(&message).is_some();
+        if !tg::message_sender_allowed(
+            &message,
+            &self.state.config.telegram_allowed_user_ids,
+            service,
+        ) {
+            self.reject_message(&message).await;
+            return;
+        }
+
+        let key = match conversation_key(&message.chat, tg::thread_id(&message)) {
+            Ok(key) => key,
+            Err(ChatRejection::Private) => return,
+            Err(ChatRejection::Unsupported(reason)) => {
+                self.send_message_error(&message, None, reason).await;
+                return;
+            }
+        };
+
+        if let Some(pinned) = tg::pinned_message_id(&message) {
+            let bot = self.tg.clone();
+            let state = self.state.clone();
+            self.outgoing(Some(key), async move {
+                status::drop_pin_notice(&bot, &state, &message, pinned).await;
+                Ok(Value::Null)
+            })
+            .await;
+            return;
+        }
+        let command = commands::Command::parse(&message, self.state.bot_username.as_deref());
+        if key.is_general() {
+            let chat_key = crate::bot::state::chat_key(key.chat_id(), key.thread_id());
+            if command.is_some() {
+                // Leave search mode, but only in the ordered outbound queue: a filter
+                // reply that arrived first must still be consumed and answered, and
+                // cancelling inline would drop it before the queued consumer runs.
+                let state = self.state.clone();
+                self.outgoing(None, async move {
+                    state.chat_state.cancel_search_reply(&chat_key).await;
+                    Ok::<Value, String>(Value::Null)
+                })
+                .await;
+            } else if should_consume_general_search(
+                &key,
+                command,
+                self.state.chat_state.has_search_reply(&chat_key).await,
+            ) {
+                let bot = self.tg.clone();
+                let state = self.state.clone();
+                self.outgoing(None, async move {
+                    commands::model::consume_filter_reply(&bot, &message, &state).await;
+                    Ok::<Value, String>(Value::Null)
+                })
+                .await;
+                return;
+            }
+        }
+        match control_action(&key, command) {
+            ControlAction::Route => {}
+            ControlAction::Ignore => return,
+            ControlAction::CreateTopic => {
+                self.create_topic(message).await;
+                return;
+            }
+            action => {
+                self.dispatch_general(message, action).await;
+                return;
+            }
+        }
+
+        let update = if tg::topic_name(&message).is_some() {
+            BotUpdate::TopicName(message)
+        } else if let Some(command) = command {
+            BotUpdate::Command { message, command }
+        } else if tg::is_voice(&message) {
+            BotUpdate::Voice(message)
+        } else if tg::is_image(&message) {
+            BotUpdate::Photo(message)
+        } else if tg::text(&message).is_some() {
+            BotUpdate::Text(message)
+        } else {
+            BotUpdate::Other(message)
+        };
+        self.route(key, update).await;
+    }
+
+    async fn create_topic(&self, message: Message) {
+        let bot = self.tg.clone();
+        let router = self.router.clone();
+        self.outgoing(None, async move {
+            let chat_id = tg::chat_id(&message);
+            let result = create_topic_and_route(&bot, &router, chat_id).await;
+
+            if let Err(error) = result {
+                warn!("topic creation failed: chat={chat_id} error={error}");
+                if let Err(report_error) = transport::send_error(
+                    &bot,
+                    chat_id,
+                    None,
+                    &format!("❌ Could not create topic: {error}"),
+                )
+                .await
+                {
+                    warn!("topic error report failed: chat={chat_id} error={report_error}");
+                }
+            }
+            Ok::<Value, String>(Value::Null)
+        })
+        .await;
+    }
+
+    async fn dispatch_general(&self, message: Message, action: ControlAction) {
+        match action {
+            ControlAction::GeneralStart => {
+                let bot = self.tg.clone();
+                self.outgoing(None, async move {
+                    commands::send_general_start(&bot, &message)
+                        .await
+                        .map(|_| Value::Null)
+                        .map_err(|error| error.to_string())
+                })
+                .await;
+            }
+            ControlAction::GeneralHelp => {
+                let bot = self.tg.clone();
+                self.outgoing(None, async move {
+                    commands::send_help(&bot, &message)
+                        .await
+                        .map(|_| Value::Null)
+                        .map_err(|error| error.to_string())
+                })
+                .await;
+            }
+            ControlAction::GeneralModel => {
+                let bot = self.tg.clone();
+                let state = self.state.clone();
+                self.outgoing(None, async move {
+                    commands::model::cmd_model(&bot, &message, &state)
+                        .await
+                        .map(|_| Value::Null)
+                        .map_err(|error| error.to_string())
+                })
+                .await;
+            }
+            ControlAction::GeneralReject => {
+                self.send_message_error(
+                    &message,
+                    None,
+                    "❌ This command is not available in General.",
+                )
+                .await;
+            }
+            ControlAction::Route | ControlAction::Ignore | ControlAction::CreateTopic => {
+                unreachable!("non-General control action")
+            }
+        }
+    }
+
+    async fn dispatch_callback(&self, query: CallbackQuery) {
+        if !tg::callback_sender_allowed(&query, &self.state.config.telegram_allowed_user_ids) {
+            self.reject_callback(query, None, "⛔ You are not authorized.")
+                .await;
+            return;
+        }
+        let key = self.callback_key(&query).await;
+        match key {
+            Ok(Some(key)) if key.is_general() => {
+                let bot = self.tg.clone();
+                let state = self.state.clone();
+                self.outgoing(None, async move {
+                    commands::model::handle_model_callback(&bot, &query, &state)
+                        .await
+                        .map(|_| Value::Null)
+                        .map_err(|error| error.to_string())
+                })
+                .await;
+            }
+            Ok(Some(key)) => self.route(key, BotUpdate::Callback(query)).await,
+            Ok(None) => {
+                let bot = self.tg.clone();
+                let state = self.state.clone();
+                self.outgoing(None, async move {
+                    commands::model::handle_model_callback(&bot, &query, &state)
+                        .await
+                        .map(|_| Value::Null)
+                        .map_err(|error| error.to_string())
+                })
+                .await;
+            }
+            Err(ChatRejection::Private) => {
+                self.reject_callback(query, None, "❌ Private chats are not supported.")
+                    .await;
+            }
+            Err(ChatRejection::Unsupported(reason)) => {
+                self.reject_callback(query, None, reason).await;
+            }
+        }
+    }
+
+    async fn callback_key(
+        &self,
+        query: &CallbackQuery,
+    ) -> Result<Option<ConversationKey>, ChatRejection> {
+        let Some(message) = query.message.as_ref() else {
+            return Ok(None);
+        };
+        match message {
+            MaybeInaccessibleMessage::Message(message) => {
+                conversation_key(&message.chat, tg::thread_id(message)).map(Some)
+            }
+            MaybeInaccessibleMessage::InaccessibleMessage(message) => {
+                let chat_id = i64::from(message.chat.get_id());
+                let cached = self
+                    .state
+                    .picker_cache
+                    .get(chat_id, message.message_id)
+                    .await;
+                let thread_id = cached.as_ref().and_then(|picker| picker.thread_id);
+                conversation_key(&message.chat, thread_id).map(Some)
+            }
+        }
+    }
+
+    async fn route(&self, key: ConversationKey, update: BotUpdate) {
+        match self.router.try_update(key.clone(), update) {
+            Ok(receipt) => {
+                let handler = self.clone();
+                smol::spawn(Compat::new(async move {
+                    if let Err(error) = receipt.wait().await {
+                        handler.route_error(key, error).await;
+                    }
+                }))
+                .detach();
+            }
+            Err(error) => self.route_error(key, error).await,
+        }
+    }
+
+    async fn route_error(&self, key: ConversationKey, error: UpdateError<BotUpdate>) {
+        warn!("update routing failed: key={key:?} error={}", error.reason);
+        let callback = match error.payload.as_ref() {
+            Some(BotUpdate::Callback(query)) => Some(query.clone()),
+            _ => None,
+        };
+        let reason = format!("❌ Update delivery failed: {}", error.reason);
+        if let Some(query) = callback {
+            self.reject_callback(query, Some(key), &reason).await;
+            return;
+        }
+        let ConversationKey::Telegram {
+            chat_id,
+            message_thread_id,
+        } = &key;
+        let bot = self.tg.clone();
+        let chat_id = *chat_id;
+        let thread_id = transport::thread_field(*message_thread_id);
+        self.outgoing(Some(key), async move {
+            transport::send_error(&bot, chat_id, thread_id, &reason)
+                .await
+                .map(|_| Value::Null)
+                .map_err(|error| error.to_string())
+        })
+        .await;
+    }
+
+    async fn reject_message(&self, message: &Message) {
+        let key = conversation_key(&message.chat, tg::thread_id(message)).ok();
+        let bot = self.tg.clone();
+        let chat_id = tg::chat_id(message);
+        let thread_id = tg::thread_id(message);
+        self.outgoing(key, async move {
+            transport::send_in(&bot, chat_id, thread_id, "⛔ You are not authorized.")
+                .await
+                .map(|_| Value::Null)
+                .map_err(|error| error.to_string())
+        })
+        .await;
+    }
+
+    async fn reject_callback(
+        &self,
+        query: CallbackQuery,
+        key: Option<ConversationKey>,
+        text: &str,
+    ) {
+        let bot = self.tg.clone();
+        let text = text.to_string();
+        self.outgoing(key, async move {
+            commands::model::answer(&bot, &query, &text)
+                .await
+                .map(|_| Value::Null)
+                .map_err(|error| error.to_string())
+        })
+        .await;
+    }
+
+    async fn send_message_error(
+        &self,
+        message: &Message,
+        key: Option<ConversationKey>,
+        reason: &str,
+    ) {
+        let bot = self.tg.clone();
+        let chat_id = tg::chat_id(message);
+        let thread_id = tg::thread_id(message);
+        let reason = reason.to_string();
+        self.outgoing(key, async move {
+            transport::send_error(&bot, chat_id, thread_id, &reason)
+                .await
+                .map(|_| Value::Null)
+                .map_err(|error| error.to_string())
+        })
+        .await;
+    }
+
+    async fn outgoing<F>(&self, key: Option<ConversationKey>, future: F)
+    where
+        F: Future<Output = Result<Value, String>> + Send + 'static,
+    {
+        let (action, _result) = match key {
+            Some(key) => OutgoingAction::unfenced(key, future),
+            None => OutgoingAction::global(future),
+        };
+        if let Err(error) = self.router.send_outgoing(action).await {
+            warn!("cannot queue outbound handler action: error={error:?}");
+        }
+    }
+}
+
+impl UpdateHandler for BotHandler {
+    async fn handle(&self, update: Update) {
+        self.dispatch(update).await;
+    }
+}
+
+fn should_consume_general_search(
+    key: &ConversationKey,
+    command: Option<commands::Command>,
+    search_waiting: bool,
+) -> bool {
+    key.is_general() && command.is_none() && search_waiting
+}
+
+fn control_action(key: &ConversationKey, command: Option<commands::Command>) -> ControlAction {
+    if command == Some(commands::Command::New) {
+        return ControlAction::CreateTopic;
+    }
+    if key.is_general() {
+        return match command {
+            Some(commands::Command::Start) => ControlAction::GeneralStart,
+            Some(commands::Command::Help) => ControlAction::GeneralHelp,
+            Some(commands::Command::Model) => ControlAction::GeneralModel,
+            Some(_) => ControlAction::GeneralReject,
+            None => ControlAction::Ignore,
+        };
+    }
+    if command == Some(commands::Command::Start) {
+        return ControlAction::Ignore;
+    }
+    ControlAction::Route
+}
+
+async fn create_topic_and_route(
+    bot: &Client,
+    router: &RouterHandle<BotUpdate>,
+    chat_id: i64,
+) -> Result<(), String> {
+    let topic = bot
+        .execute(CreateForumTopic::new(chat_id, "New session"))
+        .await
+        .map_err(|error| error.to_string())?;
+    let key = topic_conversation_key(chat_id, topic.message_thread_id)?;
+    router
+        .update(key, BotUpdate::InitializeSession)
+        .await
+        .map_err(|error| error.reason)?;
+    Ok(())
+}
+
+fn topic_conversation_key(
+    chat_id: i64,
+    thread_id: i64,
+) -> Result<ConversationKey, String> {
+    if thread_id <= GENERAL_THREAD_ID {
+        return Err(format!("Telegram returned invalid new topic ID: {thread_id}"));
+    }
+    Ok(ConversationKey::Telegram {
+        chat_id,
+        message_thread_id: thread_id,
+    })
+}
+
+fn conversation_key(
+    chat: &Chat,
+    thread_id: Option<i64>,
+) -> Result<ConversationKey, ChatRejection> {
+    let chat_id = i64::from(chat.get_id());
+    match chat {
+        Chat::Private(_) => Err(ChatRejection::Private),
+        Chat::Supergroup(group) if group.is_forum == Some(true) => {
+            let message_thread_id = thread_id.unwrap_or(GENERAL_THREAD_ID);
+            if message_thread_id <= 0 {
+                return Err(ChatRejection::Unsupported("❌ Invalid Telegram thread ID."));
+            }
+            Ok(ConversationKey::Telegram {
+                chat_id,
+                message_thread_id,
+            })
+        }
+        Chat::Channel(_) | Chat::Group(_) | Chat::Supergroup(_) => {
+            Err(ChatRejection::Unsupported(FORUM_REQUIRED))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::bot::actor::tests::{
+        loopback_client, read_json_request, write_json_response,
+    };
+
+    fn message(chat: serde_json::Value, thread_id: Option<i64>) -> Message {
+        let mut value = json!({
+            "message_id": 1,
+            "date": 1_700_000_000,
+            "chat": chat,
+            "from": {"id": 5, "is_bot": false, "first_name": "A"},
+            "text": "hello"
+        });
+        if let Some(thread_id) = thread_id {
+            value["message_thread_id"] = json!(thread_id);
+        }
+        serde_json::from_value(value).expect("valid message")
+    }
+
+    fn supergroup(is_forum: bool) -> serde_json::Value {
+        json!({"id": -1001, "type": "supergroup", "title": "T", "is_forum": is_forum})
+    }
+
+    #[test]
+    fn forum_general_and_topics_use_canonical_thread_ids() {
+        let general = message(supergroup(true), None);
+        assert_eq!(
+            conversation_key(&general.chat, tg::thread_id(&general)),
+            Ok(ConversationKey::Telegram {
+                chat_id: -1001,
+                message_thread_id: GENERAL_THREAD_ID,
+            })
+        );
+
+        let topic = message(supergroup(true), Some(20));
+        assert_eq!(
+            conversation_key(&topic.chat, tg::thread_id(&topic)),
+            Ok(ConversationKey::Telegram {
+                chat_id: -1001,
+                message_thread_id: 20,
+            })
+        );
+    }
+
+    #[test]
+    fn private_and_non_forum_chats_never_create_conversation_keys() {
+        let private = message(
+            json!({"id": 10, "type": "private", "first_name": "A"}),
+            None,
+        );
+        assert_eq!(
+            conversation_key(&private.chat, tg::thread_id(&private)),
+            Err(ChatRejection::Private)
+        );
+
+        let non_forum = message(supergroup(false), None);
+        assert!(matches!(
+            conversation_key(&non_forum.chat, tg::thread_id(&non_forum)),
+            Err(ChatRejection::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn general_control_actions_never_route_to_an_actor() {
+        let general = ConversationKey::Telegram {
+            chat_id: 10,
+            message_thread_id: GENERAL_THREAD_ID,
+        };
+        let topic = ConversationKey::Telegram {
+            chat_id: 10,
+            message_thread_id: 20,
+        };
+
+        assert_eq!(
+            control_action(&general, Some(commands::Command::Start)),
+            ControlAction::GeneralStart
+        );
+        assert_eq!(
+            control_action(&general, Some(commands::Command::Help)),
+            ControlAction::GeneralHelp
+        );
+        assert_eq!(
+            control_action(&general, Some(commands::Command::New)),
+            ControlAction::CreateTopic
+        );
+        assert_eq!(
+            control_action(&topic, Some(commands::Command::New)),
+            ControlAction::CreateTopic
+        );
+        assert_eq!(
+            control_action(&general, Some(commands::Command::Clear)),
+            ControlAction::GeneralReject
+        );
+        assert_eq!(
+            control_action(&topic, Some(commands::Command::Clear)),
+            ControlAction::Route
+        );
+        assert_eq!(
+            control_action(&general, Some(commands::Command::Model)),
+            ControlAction::GeneralModel
+        );
+        assert_eq!(control_action(&general, None), ControlAction::Ignore);
+        assert_eq!(
+            control_action(&topic, Some(commands::Command::Start)),
+            ControlAction::Ignore
+        );
+        assert_eq!(control_action(&topic, None), ControlAction::Route);
+    }
+
+    #[test]
+    fn general_search_replies_use_control_path_only_while_waiting() {
+        let general = ConversationKey::Telegram {
+            chat_id: 10,
+            message_thread_id: GENERAL_THREAD_ID,
+        };
+        let topic = ConversationKey::Telegram {
+            chat_id: 10,
+            message_thread_id: 20,
+        };
+        assert!(should_consume_general_search(&general, None, true));
+        assert!(!should_consume_general_search(&general, None, false));
+        assert!(!should_consume_general_search(
+            &general,
+            Some(commands::Command::Help),
+            true
+        ));
+        assert!(!should_consume_general_search(&topic, None, true));
+    }
+
+    #[test]
+    fn create_topic_routes_initialize_to_the_new_actor() {
+        smol::block_on(async_compat::Compat::new(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind loopback listener");
+            let address = listener.local_addr().expect("loopback address");
+            let server = smol::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("accept createTopic");
+                let request = read_json_request(&mut stream).await;
+                write_json_response(
+                    &mut stream,
+                    r#"{"ok":true,"result":{"message_thread_id":20,"name":"New session","icon_color":7322096}}"#,
+                )
+                .await
+                .expect("write createTopic response");
+                request
+            });
+            let bot = loopback_client(address);
+            let (initialized_tx, initialized_rx) = smol::channel::bounded(1);
+            let router = crate::bot::router::Router::spawn(
+                move |ctx, rx| {
+                    let initialized_tx = initialized_tx.clone();
+                    async move {
+                        while let Ok(update) = rx.recv().await {
+                            if matches!(update.payload, BotUpdate::InitializeSession) {
+                                initialized_tx.send(ctx.key().clone()).await.ok();
+                            }
+                        }
+                    }
+                },
+                std::time::Duration::from_secs(60),
+            );
+
+            create_topic_and_route(&bot, &router.handle(), 10)
+                .await
+                .expect("create and route topic");
+
+            let key = smol::future::or(
+                async { initialized_rx.recv().await.ok() },
+                async {
+                    smol::Timer::after(std::time::Duration::from_secs(1)).await;
+                    None
+                },
+            )
+            .await
+            .expect("InitializeSession reached new actor");
+            assert_eq!(key.chat_id(), 10);
+            assert_eq!(key.thread_id(), 20);
+
+            let request = server.await;
+            assert_eq!(request["chat_id"], 10);
+            assert_eq!(request["name"], "New session");
+            router.shutdown().await;
+        }));
+    }
+
+    #[test]
+    fn new_topic_ids_must_be_concrete_and_not_general() {
+        assert_eq!(
+            topic_conversation_key(10, 20).expect("new topic key"),
+            ConversationKey::Telegram {
+                chat_id: 10,
+                message_thread_id: 20,
+            }
+        );
+        assert!(topic_conversation_key(10, GENERAL_THREAD_ID).is_err());
+        assert!(topic_conversation_key(10, 0).is_err());
+    }
+
+    #[test]
+    fn invalid_forum_thread_ids_are_rejected() {
+        let invalid = message(supergroup(true), Some(0));
+        assert!(matches!(
+            conversation_key(&invalid.chat, tg::thread_id(&invalid)),
+            Err(ChatRejection::Unsupported(_))
+        ));
+    }
+}

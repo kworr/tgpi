@@ -2,25 +2,20 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 
-use crate::error::{Result, TelePiError};
+use crate::error::{Result, TgpiError};
 use crate::paths;
 
 // ─── Tool Verbosity ──────────────────────────────────────────────────────────
 
 /// Tool output verbosity level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ToolVerbosity {
     All,
+    #[default]
     Summary,
     ErrorsOnly,
     None,
-}
-
-impl Default for ToolVerbosity {
-    fn default() -> Self {
-        Self::Summary
-    }
 }
 
 impl ToolVerbosity {
@@ -54,8 +49,9 @@ impl std::fmt::Display for ToolVerbosity {
 pub struct TomlConfig {
     pub telegram: TelegramSection,
     pub pi: PiSection,
-    pub prompt_inbox: PromptInboxSection,
     pub voice: VoiceSection,
+    pub status: StatusSection,
+    pub state: StateSection,
     pub proxy: Option<String>,
     pub log_level: Option<String>,
 }
@@ -71,16 +67,11 @@ pub struct TelegramSection {
 #[serde(default)]
 pub struct PiSection {
     pub workspace: Option<PathBuf>,
-    pub model: Option<String>,
     pub session_path: Option<PathBuf>,
     pub tool_verbosity: Option<ToolVerbosity>,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-#[serde(default)]
-pub struct PromptInboxSection {
-    pub dir: Option<PathBuf>,
-    pub interval_ms: Option<u64>,
+    pub timeout_secs: Option<u64>,
+    /// Context tokens above which a finished turn compacts the session. 0 disables it.
+    pub compact_threshold_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -89,6 +80,25 @@ pub struct VoiceSection {
     pub openai_api_key: Option<String>,
     pub sherpa_onnx_model_dir: Option<PathBuf>,
     pub sherpa_onnx_num_threads: Option<u32>,
+}
+
+/// Retention of the durable state.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct StateSection {
+    /// Forget sessions unused for this many days, files included. 0 keeps them.
+    pub retention_days: Option<u32>,
+}
+
+/// The pinned status message each chat keeps on top.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct StatusSection {
+    pub enabled: Option<bool>,
+    /// Deprecated compatibility setting; refreshes follow Pi LLM events.
+    pub update_every: Option<u64>,
+    /// Pin the status message on creation.
+    pub pin: Option<bool>,
 }
 
 // ─── Resolved Config ─────────────────────────────────────────────────────────
@@ -101,26 +111,35 @@ pub enum ConfigSource {
     Missing,
 }
 
-/// Fully resolved TelePi configuration.
+/// Fully resolved tgpi configuration.
 #[derive(Debug, Clone)]
-pub struct TelePiConfig {
+pub struct TgpiConfig {
     pub telegram_bot_token: String,
     pub telegram_allowed_user_ids: Vec<u64>,
     pub workspace: PathBuf,
     pub proxy: Option<String>,
     pub log_level: String,
     pub tool_verbosity: ToolVerbosity,
-    pub prompt_inbox_dir: Option<PathBuf>,
-    pub prompt_inbox_interval_ms: u64,
     pub openai_api_key: Option<String>,
     pub sherpa_onnx_model_dir: Option<PathBuf>,
     pub sherpa_onnx_num_threads: u32,
     pub pi_session_path: Option<PathBuf>,
-    pub pi_model: Option<String>,
+    /// How long one pi turn may run before tgpi kills it.
+    pub pi_timeout_secs: u64,
+    /// Context tokens above which tgpi compacts the session after a turn. 0 disables it.
+    pub pi_compact_threshold_tokens: u64,
+    /// Keep a status message per chat, mirroring pi's status line.
+    pub status_enabled: bool,
+    /// Deprecated compatibility setting; refreshes follow Pi LLM events.
+    pub status_update_every: u64,
+    /// Pin the status message when it is created.
+    pub status_pin: bool,
+    /// Days after which an unused, unbound session is forgotten. 0 keeps it.
+    pub session_retention_days: u32,
     pub config_source: ConfigSource,
 }
 
-impl TelePiConfig {
+impl TgpiConfig {
     /// Whether a given Telegram user ID is allowed.
     pub fn is_allowed_user(&self, user_id: u64) -> bool {
         self.telegram_allowed_user_ids.contains(&user_id)
@@ -132,18 +151,24 @@ impl TelePiConfig {
 /// Load configuration from a TOML config file with optional env var overrides.
 ///
 /// Resolution order for config file:
-///   1. `TELEPI_CONFIG` env var (explicit path to `.toml` file)
-///   2. `./telepi.toml` in current working directory
-///   3. `~/.pi/telepi/config.toml` (default)
+///   1. `TGPI_CONFIG` env var (explicit path to `.toml` file)
+///   2. `./tgpi.toml` in current working directory
+///   3. `~/.pi/tgpi/config.toml` (default)
 ///
 /// After loading the TOML file, specific fields can be overridden by env vars.
-pub fn load_config() -> Result<TelePiConfig> {
+pub fn load_config() -> Result<TgpiConfig> {
     let (toml_config, config_source) = load_toml_config()?;
 
     // Build resolved config, with env vars overriding TOML values
+    let pi_timeout_secs = env_override("PI_TIMEOUT_SECS")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or_else(|| resolve_pi_timeout(&toml_config));
+    let pi_compact_threshold_tokens = env_override("PI_COMPACT_THRESHOLD_TOKENS")
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or_else(|| resolve_pi_compact_threshold(&toml_config));
     let telegram_bot_token = env_override("TELEGRAM_BOT_TOKEN")
         .or(toml_config.telegram.bot_token)
-        .ok_or(TelePiError::InvalidConfig("missing required field: telegram.bot_token".into()))?;
+        .ok_or(TgpiError::InvalidConfig("missing required field: telegram.bot_token".into()))?;
 
     let telegram_allowed_user_ids = {
         let raw = env_override("TELEGRAM_ALLOWED_USER_IDS");
@@ -152,13 +177,13 @@ pub fn load_config() -> Result<TelePiConfig> {
         } else if !toml_config.telegram.allowed_user_ids.is_empty() {
             toml_config.telegram.allowed_user_ids
         } else {
-            return Err(TelePiError::InvalidConfig(
+            return Err(TgpiError::InvalidConfig(
                 "missing required field: telegram.allowed_user_ids".into(),
             ));
         }
     };
 
-    let workspace = env_override("TELEPI_WORKSPACE")
+    let workspace = env_override("TGPI_WORKSPACE")
         .map(PathBuf::from)
         .or(toml_config.pi.workspace)
         .or_else(|| {
@@ -172,19 +197,11 @@ pub fn load_config() -> Result<TelePiConfig> {
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
 
+
     let tool_verbosity = env_override("TOOL_VERBOSITY")
         .map(|s| ToolVerbosity::from_str_loose(&s))
         .or(toml_config.pi.tool_verbosity)
         .unwrap_or_default();
-
-    let prompt_inbox_dir = env_override("TELEPI_PROMPT_INBOX_DIR")
-        .map(PathBuf::from)
-        .or(toml_config.prompt_inbox.dir);
-
-    let prompt_inbox_interval_ms = env_override("TELEPI_PROMPT_INBOX_INTERVAL_MS")
-        .and_then(|s| s.parse::<u64>().ok())
-        .or(toml_config.prompt_inbox.interval_ms)
-        .unwrap_or(60_000);
 
     let openai_api_key = env_override("OPENAI_API_KEY")
         .or(toml_config.voice.openai_api_key);
@@ -202,9 +219,6 @@ pub fn load_config() -> Result<TelePiConfig> {
         .map(PathBuf::from)
         .or(toml_config.pi.session_path);
 
-    let pi_model = env_override("PI_MODEL")
-        .or(toml_config.pi.model);
-
     let proxy = env_override("HTTP_PROXY")
         .or(env_override("HTTPS_PROXY"))
         .or(env_override("ALL_PROXY"))
@@ -214,22 +228,65 @@ pub fn load_config() -> Result<TelePiConfig> {
         .or(toml_config.log_level)
         .unwrap_or_else(|| "info".to_string());
 
-    Ok(TelePiConfig {
+    let status_enabled = env_bool("TGPI_STATUS_ENABLED")
+        .or(toml_config.status.enabled)
+        .unwrap_or(true);
+
+    let status_update_every = env_override("TGPI_STATUS_EVERY")
+        .and_then(|raw| raw.parse::<u64>().ok())
+        .or(toml_config.status.update_every)
+        .unwrap_or(DEFAULT_STATUS_UPDATE_EVERY);
+
+    let status_pin = env_bool("TGPI_STATUS_PIN")
+        .or(toml_config.status.pin)
+        .unwrap_or(true);
+
+    let session_retention_days = env_override("TGPI_SESSION_RETENTION_DAYS")
+        .and_then(|raw| raw.parse::<u32>().ok())
+        .or(toml_config.state.retention_days)
+        .unwrap_or(DEFAULT_SESSION_RETENTION_DAYS);
+
+    Ok(TgpiConfig {
         telegram_bot_token,
         telegram_allowed_user_ids,
         workspace,
         proxy,
         log_level,
         tool_verbosity,
-        prompt_inbox_dir,
-        prompt_inbox_interval_ms,
         openai_api_key,
         sherpa_onnx_model_dir,
         sherpa_onnx_num_threads,
         pi_session_path,
-        pi_model,
+        pi_timeout_secs,
+        pi_compact_threshold_tokens,
+        status_enabled,
+        status_update_every,
+        status_pin,
+        session_retention_days,
         config_source,
     })
+}
+
+/// Tool steps between two status updates when the config does not say.
+pub const DEFAULT_STATUS_UPDATE_EVERY: u64 = 8;
+
+/// Unused, unbound sessions age out after a year unless the config says otherwise.
+pub const DEFAULT_SESSION_RETENTION_DAYS: u32 = 365;
+
+/// Timeout for one pi turn, from `[pi] timeout_secs`; thirty minutes otherwise.
+fn resolve_pi_timeout(toml_config: &TomlConfig) -> u64 {
+    toml_config.pi.timeout_secs.unwrap_or(1800)
+}
+
+/// Context tokens above which a finished turn compacts the session.
+pub const DEFAULT_PI_COMPACT_THRESHOLD_TOKENS: u64 = 400_000;
+
+/// Low compaction threshold, from `[pi] compact_threshold_tokens`; 400k otherwise.
+fn resolve_pi_compact_threshold(toml_config: &TomlConfig) -> u64 {
+    toml_config
+        .pi
+        .compact_threshold_tokens
+        .unwrap_or(DEFAULT_PI_COMPACT_THRESHOLD_TOKENS)
 }
 
 // ─── TOML File Resolution ────────────────────────────────────────────────────
@@ -241,13 +298,13 @@ fn load_toml_config() -> Result<(TomlConfig, ConfigSource)> {
     match config_path {
         Some(path) => {
             let content = std::fs::read_to_string(&path).map_err(|e| {
-                TelePiError::InvalidConfig(format!(
+                TgpiError::InvalidConfig(format!(
                     "failed to read config file {}: {e}",
                     path.display()
                 ))
             })?;
             let config: TomlConfig = toml::from_str(&content).map_err(|e| {
-                TelePiError::InvalidConfig(format!(
+                TgpiError::InvalidConfig(format!(
                     "failed to parse config file {}: {e}",
                     path.display()
                 ))
@@ -265,22 +322,22 @@ fn load_toml_config() -> Result<(TomlConfig, ConfigSource)> {
 /// Resolve which TOML config file to use.
 fn resolve_toml_path() -> Option<PathBuf> {
     // 1. Explicit env var
-    if let Some(explicit) = std::env::var("TELEPI_CONFIG").ok().filter(|s| !s.trim().is_empty()) {
+    if let Some(explicit) = std::env::var("TGPI_CONFIG").ok().filter(|s| !s.trim().is_empty()) {
         let p = paths::resolve_from_cwd(&explicit);
         if p.exists() {
             return Some(p);
         }
     }
 
-    // 2. ./telepi.toml in cwd
+    // 2. ./tgpi.toml in cwd
     let cwd_toml = std::env::current_dir()
         .unwrap_or_default()
-        .join("telepi.toml");
+        .join("tgpi.toml");
     if cwd_toml.exists() {
         return Some(cwd_toml);
     }
 
-    // 3. ~/.pi/telepi/config.toml
+    // 3. ~/.pi/tgpi/config.toml
     let default = paths::default_config_path();
     if default.exists() {
         return Some(default);
@@ -299,6 +356,15 @@ fn env_override(name: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Read an optional boolean environment variable.
+fn env_bool(name: &str) -> Option<bool> {
+    match env_override(name)?.to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Some(true),
+        "0" | "false" | "no" | "off" => Some(false),
+        _ => None,
+    }
+}
+
 /// Parse comma-separated Telegram user IDs.
 fn parse_allowed_user_ids(raw: &str) -> Result<Vec<u64>> {
     raw.split(',')
@@ -306,7 +372,7 @@ fn parse_allowed_user_ids(raw: &str) -> Result<Vec<u64>> {
         .filter(|s| !s.is_empty())
         .map(|s| {
             s.parse::<u64>().map_err(|_| {
-                TelePiError::InvalidConfig(format!(
+                TgpiError::InvalidConfig(format!(
                     "invalid Telegram user id: {s}"
                 ))
             })
@@ -347,6 +413,46 @@ mod tests {
     }
 
     #[test]
+    fn test_toml_parse_timeout() {
+        let toml_str = r#"
+[pi]
+timeout_secs = 900
+"#;
+        let config: TomlConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.pi.timeout_secs, Some(900));
+    }
+
+    #[test]
+    fn test_toml_parse_compact_threshold() {
+        let toml_str = r#"
+[pi]
+compact_threshold_tokens = 250000
+"#;
+        let config: TomlConfig = toml::from_str(toml_str).unwrap();
+        assert_eq!(config.pi.compact_threshold_tokens, Some(250_000));
+        assert_eq!(resolve_pi_compact_threshold(&config), 250_000);
+    }
+
+    #[test]
+    fn test_compact_threshold_defaults_to_400k() {
+        let config: TomlConfig = toml::from_str("").unwrap();
+        assert_eq!(config.pi.compact_threshold_tokens, None);
+        assert_eq!(
+            resolve_pi_compact_threshold(&config),
+            DEFAULT_PI_COMPACT_THRESHOLD_TOKENS
+        );
+        assert_eq!(DEFAULT_PI_COMPACT_THRESHOLD_TOKENS, 400_000);
+    }
+
+    #[test]
+    fn test_timeout_defaults_to_thirty_minutes() {
+        let config: TomlConfig = toml::from_str("").unwrap();
+        assert_eq!(config.pi.timeout_secs, None);
+        let resolved = resolve_pi_timeout(&config);
+        assert_eq!(resolved, 1800);
+    }
+
+    #[test]
     fn test_toml_parse() {
         let toml_str = r#"
 [telegram]
@@ -360,7 +466,7 @@ tool_verbosity = "all"
         let config: TomlConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(config.telegram.bot_token.as_deref(), Some("test-token"));
         assert_eq!(config.telegram.allowed_user_ids, vec![123, 456]);
-        assert_eq!(config.pi.model.as_deref(), Some("test-model"));
+        // Legacy pi.model is ignored; Pi global settings own the default model.
         assert_eq!(config.pi.tool_verbosity, Some(ToolVerbosity::All));
     }
 
@@ -373,9 +479,7 @@ bot_token = "test-token"
         let config: TomlConfig = toml::from_str(toml_str).unwrap();
         assert_eq!(config.telegram.bot_token.as_deref(), Some("test-token"));
         assert!(config.telegram.allowed_user_ids.is_empty());
-        assert!(config.pi.model.is_none());
         assert!(config.pi.tool_verbosity.is_none());
-        assert!(config.prompt_inbox.dir.is_none());
     }
 
     #[test]
@@ -383,5 +487,30 @@ bot_token = "test-token"
         let config: TomlConfig = toml::from_str("").unwrap();
         assert!(config.telegram.bot_token.is_none());
         assert!(config.telegram.allowed_user_ids.is_empty());
+    }
+
+    #[test]
+    fn test_toml_parse_status_section() {
+        let config: TomlConfig = toml::from_str(
+            r#"
+[status]
+enabled = false
+update_every = 3
+pin = false
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.status.enabled, Some(false));
+        assert_eq!(config.status.update_every, Some(3));
+        assert_eq!(config.status.pin, Some(false));
+    }
+
+    #[test]
+    fn test_status_defaults() {
+        let config: TomlConfig = toml::from_str("").unwrap();
+        assert_eq!(config.status.enabled, None);
+        assert_eq!(config.status.update_every, None);
+        assert_eq!(config.status.pin, None);
+        assert_eq!(DEFAULT_STATUS_UPDATE_EVERY, 8);
     }
 }
