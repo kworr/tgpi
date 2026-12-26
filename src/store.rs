@@ -245,7 +245,19 @@ impl ChatStore {
         };
         let mut removed = 0;
         for path in expired {
-            if let Err(e) = remove_session_files(Path::new(&path)) {
+            let session_path = Path::new(&path);
+            // Every prompt appends to the session file, so its modification time is the
+            // real last use. A row stamped before the file was written (for example while
+            // status updates were off) must not authorize deleting a live transcript.
+            if let Some(stamp) = file_stamp(session_path)
+                && stamp >= cutoff
+            {
+                if let Err(e) = record_session(&conn, session_path, stamp).await {
+                    warn!("cannot refresh an active session: path={path} error={e}");
+                }
+                continue;
+            }
+            if let Err(e) = remove_session_files(session_path) {
                 warn!("cannot delete an expired session: path={path} error={e}");
                 continue;
             }
@@ -805,6 +817,48 @@ mod tests {
     }
 
     #[test]
+    fn prune_trusts_a_fresh_session_file_over_a_stale_row() {
+        smol::block_on(async {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let session_dir = dir.path().join("sessions").join("used");
+            std::fs::create_dir_all(&session_dir).expect("session dir");
+            let file = session_dir.join("session.jsonl");
+            std::fs::write(&file, "").expect("session file");
+            let store = store_in_dir(&dir);
+            let text = file.to_string_lossy().to_string();
+            {
+                let conn = smol::block_on(store.conn.lock());
+                let long_ago = now_secs() - 400 * 86_400;
+                smol::block_on(conn.execute(
+                    "UPDATE sessions SET last_used_at = ?2 WHERE path = ?1",
+                    (text.clone(), long_ago),
+                ))
+                .expect("backdate");
+            }
+
+            assert_eq!(
+                store.prune_sessions(365).await,
+                0,
+                "a recently used file stays"
+            );
+            assert!(file.exists(), "the transcript must not be deleted");
+            let stamp = {
+                let conn = smol::block_on(store.conn.lock());
+                smol::block_on(scalar(
+                    &conn,
+                    "SELECT last_used_at FROM sessions WHERE path = ?1",
+                    (text,),
+                ))
+                .expect("read stamp")
+            };
+            assert!(
+                stamp.is_some_and(|stamp| stamp > now_secs() - 86_400),
+                "the row takes the file's stamp"
+            );
+        });
+    }
+
+    #[test]
     fn prune_skips_bound_and_recent_sessions() {
         smol::block_on(async {
             let dir = tempfile::TempDir::new().expect("temp dir");
@@ -813,9 +867,22 @@ mod tests {
             let bound = sessions.join("bound");
             let recent = sessions.join("recent");
             let shared = sessions.join("shared");
+            let long_ago = now_secs() - 400 * 86_400;
             for path in [&old, &bound, &recent, &shared] {
                 std::fs::create_dir_all(path).expect("session dir");
-                std::fs::write(path.join("session.jsonl"), "").expect("session file");
+                let file = path.join("session.jsonl");
+                std::fs::write(&file, "").expect("session file");
+                if path != &recent {
+                    // An old session is old on disk too, not only in its row.
+                    let stamp =
+                        std::time::UNIX_EPOCH + std::time::Duration::from_secs(long_ago as u64);
+                    std::fs::File::options()
+                        .write(true)
+                        .open(&file)
+                        .expect("open session file")
+                        .set_modified(stamp)
+                        .expect("backdate session file");
+                }
             }
             // A session that shares its directory with anything else keeps the directory.
             let shared_extra = shared.join("notes.txt");
@@ -830,7 +897,6 @@ mod tests {
             // Backdate the unbound ones far enough to expire, keep the bound one older still.
             {
                 let conn = smol::block_on(store.conn.lock());
-                let long_ago = now_secs() - 400 * 86_400;
                 for path in [&old, &bound, &shared] {
                     let text = path.join("session.jsonl").to_string_lossy().to_string();
                     smol::block_on(conn.execute(
