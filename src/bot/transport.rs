@@ -78,8 +78,8 @@ pub(crate) fn is_message_too_long(err: &ExecuteError) -> bool {
     let ExecuteError::Response(error) = err else {
         return false;
     };
-    let description = error.description().to_ascii_lowercase();
-    description.contains("message_too_long")
+    let description = error.description().to_ascii_lowercase().replace('_', " ");
+    description.contains("message too long")
         || description.contains("message is too long")
         || description.contains("too long")
         || description.contains("too many blocks")
@@ -764,6 +764,17 @@ mod tests {
             let _ = server.await;
             assert!(is_message_too_long(&error));
             assert_eq!(retry_after(&error), None);
+
+            let (address, server) = spawn_rich_error_server(
+                r#"{"ok":false,"description":"Bad Request: RICH_MESSAGE_TEXT_TOO_LONG","error_code":400}"#,
+            )
+            .await;
+            let bot = edit_client(address);
+            let error = send_rich(&bot, 1, None, "hi", &[])
+                .await
+                .expect_err("rich size error must propagate");
+            let _ = server.await;
+            assert!(is_message_too_long(&error));
         }));
     }
 
