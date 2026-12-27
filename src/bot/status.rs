@@ -229,7 +229,7 @@ pub async fn drop_pin_notice(bot: &Client, state: &HandlerState, msg: &Message, 
         return;
     }
     let chat = tg::chat_id(msg);
-    match bot.execute(DeleteMessage::new(chat, msg.id)).await {
+    match transport::execute_retrying(bot, || DeleteMessage::new(chat, msg.id)).await {
         Ok(_) => info!(
             "deleted the status pin notice: chat={} notice_id={} pinned_id={}",
             chat, msg.id, pinned
@@ -243,8 +243,10 @@ pub async fn drop_pin_notice(bot: &Client, state: &HandlerState, msg: &Message, 
 
 /// Pin a message without notifying the chat members.
 pub async fn pin(bot: &Client, chat: ChatId, message_id: MessageId) -> Result<(), ExecuteError> {
-    bot.execute(PinChatMessage::new(chat, message_id).with_disable_notification(true))
-        .await?;
+    transport::execute_retrying(bot, || {
+        PinChatMessage::new(chat, message_id).with_disable_notification(true)
+    })
+    .await?;
     Ok(())
 }
 

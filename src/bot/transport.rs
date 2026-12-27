@@ -4,7 +4,8 @@
 //! `message_thread_id` Telegram delivers it to the General topic.
 
 use log::warn;
-use tgbot::api::{Client, ExecuteError};
+use serde::de::DeserializeOwned;
+use tgbot::api::{Client, ExecuteError, Method};
 use tgbot::types::{
     ChatAction, ChatPeerId, DeleteMessage, EditMessageText, InlineKeyboardMarkup, InputFile,
     InputMediaPhoto, InputRichMessage, InputText, Integer, Message, ParseMode, ReactionType,
@@ -42,6 +43,33 @@ pub(crate) fn retry_after(err: &ExecuteError) -> Option<u64> {
             .retry_after()
             .or_else(|| (error.error_code() == Some(429)).then_some(1)),
         _ => None,
+    }
+}
+
+/// Execute one Bot API request, waiting and retrying whenever Telegram returns `retry_after`.
+///
+/// Rich turn messages are excluded: `TurnPrinter` owns their rate-limit scheduling so it can
+/// keep buffering updates while the chat is blocked.
+pub(crate) async fn execute_retrying<M, F>(
+    bot: &Client,
+    mut make_request: F,
+) -> Result<M::Response, ExecuteError>
+where
+    M: Method,
+    M::Response: DeserializeOwned + Send + 'static,
+    F: FnMut() -> M,
+{
+    loop {
+        match bot.execute(make_request()).await {
+            Ok(response) => return Ok(response),
+            Err(error) => {
+                let Some(seconds) = retry_after(&error) else {
+                    return Err(error);
+                };
+                warn!("telegram rate limit: retrying after {seconds}s: error={error}");
+                smol::Timer::after(std::time::Duration::from_secs(seconds)).await;
+            }
+        }
     }
 }
 
@@ -193,12 +221,17 @@ pub async fn send_in_with_markup(
     text: impl Into<String>,
     markup: ReplyMarkup,
 ) -> Result<Message, ExecuteError> {
-    let text = InputText::from(text.into()).with_format(ParseMode::Html);
-    let mut request = SendMessage::new(ChatPeerId::from(chat), text).with_reply_markup(markup);
-    if let Some(thread) = thread {
-        request = request.with_message_thread_id(thread);
-    }
-    bot.execute(request).await
+    let text = text.into();
+    execute_retrying(bot, || {
+        let input = InputText::from(text.clone()).with_format(ParseMode::Html);
+        let mut request =
+            SendMessage::new(ChatPeerId::from(chat), input).with_reply_markup(markup.clone());
+        if let Some(thread) = thread {
+            request = request.with_message_thread_id(thread);
+        }
+        request
+    })
+    .await
 }
 
 async fn send_input(
@@ -207,11 +240,14 @@ async fn send_input(
     thread: Option<ThreadId>,
     text: InputText,
 ) -> Result<Message, ExecuteError> {
-    let mut request = SendMessage::new(ChatPeerId::from(chat), text);
-    if let Some(thread) = thread {
-        request = request.with_message_thread_id(thread);
-    }
-    bot.execute(request).await
+    execute_retrying(bot, || {
+        let mut request = SendMessage::new(ChatPeerId::from(chat), text.clone());
+        if let Some(thread) = thread {
+            request = request.with_message_thread_id(thread);
+        }
+        request
+    })
+    .await
 }
 
 /// Send a reply to a message, splitting it so each part fits Telegram's limit.
@@ -226,16 +262,21 @@ pub async fn send_text(
     let mut last = None;
 
     for (i, chunk) in chunks.iter().enumerate() {
-        let input = InputText::from(chunk.clone()).with_format(ParseMode::Html);
-        let mut request = SendMessage::new(ChatPeerId::from(chat), input);
-        if let Some(thread) = thread {
-            request = request.with_message_thread_id(thread);
-        }
-        if i == 0 && let Some(msg_id) = reply_to {
-			request = request
-				.with_reply_parameters(ReplyParameters::default().with_message_id(msg_id));
-		}
-        last = Some(bot.execute(request).await?);
+        let reply = (i == 0).then_some(reply_to).flatten();
+        let message = execute_retrying(bot, || {
+            let input = InputText::from(chunk.clone()).with_format(ParseMode::Html);
+            let mut request = SendMessage::new(ChatPeerId::from(chat), input);
+            if let Some(thread) = thread {
+                request = request.with_message_thread_id(thread);
+            }
+            if let Some(msg_id) = reply {
+                request = request
+                    .with_reply_parameters(ReplyParameters::default().with_message_id(msg_id));
+            }
+            request
+        })
+        .await?;
+        last = Some(message);
     }
 
     Ok(last.expect("at least one chunk"))
@@ -243,9 +284,9 @@ pub async fn send_text(
 
 /// Edit an existing message's text.
 ///
-/// tgbot's client retries rate limits itself. A rejected HTML payload is
-/// resent as plain text, and "message is not modified" means the chat already
-/// shows the wanted text, so neither may fail the turn.
+/// Telegram `retry_after` responses are waited out and retried. A rejected HTML
+/// payload is resent as plain text, and "message is not modified" means the
+/// chat already shows the wanted text, so neither may fail the turn.
 pub async fn edit_text(
     bot: &Client,
     chat: ChatId,
@@ -287,7 +328,7 @@ async fn edit_text_and_markup(
     };
 
     let html = InputText::from(first.clone()).with_format(ParseMode::Html);
-    match bot.execute(request(html)).await {
+    match execute_retrying(bot, || request(html.clone())).await {
         Ok(_) => Ok(()),
         Err(e) if is_not_modified(&e) => Ok(()),
         Err(e) if is_parse_error(&e) => {
@@ -298,7 +339,7 @@ async fn edit_text_and_markup(
                 return Ok(());
             };
             let plain = InputText::from(first.clone());
-            match bot.execute(request(plain)).await {
+            match execute_retrying(bot, || request(plain.clone())).await {
                 Ok(_) => Ok(()),
                 Err(e) if is_not_modified(&e) => Ok(()),
                 Err(e) => Err(e),
@@ -314,7 +355,7 @@ pub async fn delete_message(
     chat: ChatId,
     message_id: MessageId,
 ) -> Result<(), ExecuteError> {
-    bot.execute(DeleteMessage::new(chat, message_id)).await?;
+    execute_retrying(bot, || DeleteMessage::new(chat, message_id)).await?;
     Ok(())
 }
 
@@ -337,8 +378,7 @@ pub async fn react(
     message_id: MessageId,
     emoji: &str,
 ) -> Result<(), ExecuteError> {
-    bot.execute(reaction_request(chat, message_id, Some(emoji)))
-        .await?;
+    execute_retrying(bot, || reaction_request(chat, message_id, Some(emoji))).await?;
     Ok(())
 }
 
@@ -348,8 +388,7 @@ pub async fn clear_reaction(
     chat: ChatId,
     message_id: MessageId,
 ) -> Result<(), ExecuteError> {
-    bot.execute(reaction_request(chat, message_id, None))
-        .await?;
+    execute_retrying(bot, || reaction_request(chat, message_id, None)).await?;
     Ok(())
 }
 
@@ -359,11 +398,14 @@ pub async fn send_typing(
     chat: ChatId,
     thread: Option<ThreadId>,
 ) -> Result<(), ExecuteError> {
-    let mut request = SendChatAction::new(ChatPeerId::from(chat), ChatAction::Typing);
-    if let Some(thread) = thread {
-        request = request.with_message_thread_id(thread);
-    }
-    bot.execute(request).await?;
+    execute_retrying(bot, || {
+        let mut request = SendChatAction::new(ChatPeerId::from(chat), ChatAction::Typing);
+        if let Some(thread) = thread {
+            request = request.with_message_thread_id(thread);
+        }
+        request
+    })
+    .await?;
     Ok(())
 }
 
@@ -450,8 +492,7 @@ mod tests {
             let read = stream.read(&mut buffer).await.expect("read request");
             assert!(read > 0, "connection closed before headers");
             request.extend_from_slice(&buffer[..read]);
-            if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n")
-            {
+            if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n") {
                 break position + 4;
             }
         };
@@ -610,6 +651,42 @@ mod tests {
             let requests = server.await;
             assert_eq!(requests.len(), 2);
             assert_eq!(requests[1]["text"], format!("{prefix}<"));
+        }));
+    }
+
+    #[test]
+    fn edit_text_waits_out_retry_after_and_retries() {
+        smol::block_on(async_compat::Compat::new(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("retry listener");
+            let address = listener.local_addr().expect("retry address");
+            let server = smol::spawn(async move {
+                let mut requests = Vec::new();
+                for index in 0..2 {
+                    let (mut stream, _) = listener.accept().await.expect("retry connection");
+                    requests.push(read_json_request(&mut stream).await);
+                    let body = if index == 0 {
+                        r#"{"ok":false,"description":"Too Many Requests: retry after 1","error_code":429,"parameters":{"retry_after":1}}"#
+                    } else {
+                        r#"{"ok":true,"result":true}"#
+                    };
+                    write_json_response(&mut stream, body).await;
+                }
+                requests
+            });
+            let bot = edit_client(address);
+            let started = std::time::Instant::now();
+
+            edit_text(&bot, 1, 10, "retry me")
+                .await
+                .expect("edit retry");
+
+            assert!(started.elapsed() >= std::time::Duration::from_millis(900));
+            let requests = server.await;
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0]["text"], "retry me");
+            assert_eq!(requests[1]["text"], "retry me");
         }));
     }
 

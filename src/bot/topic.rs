@@ -11,7 +11,7 @@ use tgbot::types::EditForumTopic;
 
 use crate::bot::handler::HandlerState;
 use crate::bot::state::ChatKey;
-use crate::bot::transport::{ChatId, ThreadId};
+use crate::bot::transport::{self, ChatId, ThreadId};
 
 /// Longest topic title Telegram accepts.
 const TITLE_LIMIT: usize = 128;
@@ -39,9 +39,10 @@ pub async fn sync(
         return;
     }
 
-    match bot
-        .execute(EditForumTopic::new(chat, thread).with_name(name.clone()))
-        .await
+    match transport::execute_retrying(bot, || {
+        EditForumTopic::new(chat, thread).with_name(name.clone())
+    })
+    .await
     {
         Ok(_) => {
             info!("renamed forum topic: key={} name={}", key, name);
