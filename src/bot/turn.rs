@@ -704,7 +704,26 @@ struct PartEntry {
     chunks: Vec<u64>,
 }
 
+/// Answers are sent as their own rich messages, never mixed with progress parts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MessageKind {
+    Activity,
+    Answer,
+    Error,
+}
+
+fn part_kind(part: &TurnPart) -> MessageKind {
+    match part {
+        TurnPart::Thinking(_) | TurnPart::Tool { .. } | TurnPart::Photo { .. } => {
+            MessageKind::Activity
+        }
+        TurnPart::Text(_) => MessageKind::Answer,
+        TurnPart::Error(_) => MessageKind::Error,
+    }
+}
+
 struct TrackedMessage {
+    kind: MessageKind,
     id: Option<MessageId>,
     chunks: Vec<u64>,
     dirty: bool,
@@ -757,9 +776,14 @@ impl TurnState {
         id
     }
 
-    fn ensure_tail(&mut self) -> usize {
-        if self.messages.is_empty() {
+    fn ensure_tail(&mut self, kind: MessageKind) -> usize {
+        if self
+            .messages
+            .last()
+            .is_none_or(|message| message.kind != kind)
+        {
             self.messages.push(TrackedMessage {
+                kind,
                 id: None,
                 chunks: Vec::new(),
                 dirty: false,
@@ -769,29 +793,41 @@ impl TurnState {
         self.messages.len() - 1
     }
 
-    fn append_chunks_to_tail(&mut self, ids: &[u64]) {
+    fn append_chunks_to_tail(&mut self, kind: MessageKind, ids: &[u64]) {
         if ids.is_empty() {
             return;
         }
-        let tail = self.ensure_tail();
+        let tail = self.ensure_tail(kind);
         let message = &mut self.messages[tail];
         message.chunks.extend_from_slice(ids);
         message.dirty = true;
         message.sealed = false;
     }
 
-    fn append_new_message(&mut self, chunks: Vec<u64>) {
-        self.messages.push(TrackedMessage {
-            id: None,
-            chunks,
-            dirty: true,
-            sealed: false,
-        });
+    fn insert_new_message(&mut self, index: usize, kind: MessageKind, chunks: Vec<u64>) {
+        let dirty = !chunks.is_empty();
+        self.messages.insert(
+            index,
+            TrackedMessage {
+                kind,
+                id: None,
+                chunks,
+                dirty,
+                sealed: false,
+            },
+        );
+    }
+
+    #[cfg(test)]
+    fn append_new_message(&mut self, kind: MessageKind, chunks: Vec<u64>) {
+        let index = self.messages.len();
+        self.insert_new_message(index, kind, chunks);
     }
 
     fn add_part(&mut self, part: TurnPart) -> u64 {
         let part_id = self.next_part_id;
         self.next_part_id += 1;
+        let kind = part_kind(&part);
         let texts = self.part_chunks(&part);
         let chunk_ids: Vec<u64> = texts
             .into_iter()
@@ -802,12 +838,13 @@ impl TurnState {
             part,
             chunks: chunk_ids.clone(),
         });
-        self.append_chunks_to_tail(&chunk_ids);
+        self.append_chunks_to_tail(kind, &chunk_ids);
         part_id
     }
 
     fn replace_part_chunks(&mut self, part_idx: usize, texts: Vec<String>) {
         let part_id = self.parts[part_idx].id;
+        let kind = part_kind(&self.parts[part_idx].part);
         let old_ids = self.parts[part_idx].chunks.clone();
         let new_ids: Vec<u64> = texts
             .into_iter()
@@ -815,7 +852,7 @@ impl TurnState {
             .collect();
         self.parts[part_idx].chunks = new_ids.clone();
         if old_ids.is_empty() {
-            self.append_chunks_to_tail(&new_ids);
+            self.append_chunks_to_tail(kind, &new_ids);
             return;
         }
         let mut first_location = None;
@@ -841,7 +878,7 @@ impl TurnState {
                 message.dirty = true;
                 message.sealed = false;
             }
-            None => self.append_chunks_to_tail(&new_ids),
+            None => self.append_chunks_to_tail(kind, &new_ids),
         }
     }
 
@@ -971,6 +1008,23 @@ impl TurnState {
     fn add_photo(&mut self, id: &str, file_id: &str) {
         self.media.insert(id.to_string(), file_id.to_string());
         self.add_part(TurnPart::Photo { id: id.to_string() });
+    }
+
+    fn spill_suffix(&mut self, index: usize, suffix: Vec<u64>) {
+        let kind = self.messages[index].kind;
+        if index + 1 < self.messages.len()
+            && !self.messages[index + 1].sealed
+            && self.messages[index + 1].kind == kind
+        {
+            let next = &mut self.messages[index + 1];
+            let mut combined = suffix;
+            combined.extend(next.chunks.iter().copied());
+            next.chunks = combined;
+            next.dirty = true;
+            next.sealed = false;
+        } else {
+            self.insert_new_message(index + 1, kind, suffix);
+        }
     }
 
     fn has_dirty(&self) -> bool {
@@ -1288,7 +1342,8 @@ impl TurnPrinter {
         self.state.messages[index].dirty = false;
         let suffix = chunks[best..].to_vec();
         if !suffix.is_empty() {
-            self.state.append_new_message(suffix);
+            let kind = self.state.messages[index].kind;
+            self.state.insert_new_message(index + 1, kind, suffix);
         }
         Ok(())
     }
@@ -1306,10 +1361,11 @@ impl TurnPrinter {
             Err(CallError::TooLong) => {
                 // Not even one chunk fits the old message: post its whole
                 // content as a new message instead.
+                let kind = self.state.messages[index].kind;
                 self.state.messages[index].chunks.clear();
                 self.state.messages[index].dirty = false;
                 self.state.messages[index].sealed = true;
-                self.state.append_new_message(chunks);
+                self.state.insert_new_message(index + 1, kind, chunks);
                 return Ok(());
             }
             Err(CallError::RetryAfter(delay)) => return Err(FlushError::RetryAfter(delay)),
@@ -1320,22 +1376,9 @@ impl TurnPrinter {
         self.state.messages[index].dirty = false;
         let suffix = chunks[best..].to_vec();
         if !suffix.is_empty() {
-            self.spill_suffix(index, suffix);
+            self.state.spill_suffix(index, suffix);
         }
         Ok(())
-    }
-
-    fn spill_suffix(&mut self, index: usize, suffix: Vec<u64>) {
-        if index + 1 < self.state.messages.len() && !self.state.messages[index + 1].sealed {
-            let next = &mut self.state.messages[index + 1];
-            let mut combined = suffix;
-            combined.extend(next.chunks.iter().copied());
-            next.chunks = combined;
-            next.dirty = true;
-            next.sealed = false;
-        } else {
-            self.state.append_new_message(suffix);
-        }
     }
 
     /// Run the printer until the turn is finished and fully delivered.
@@ -1507,7 +1550,7 @@ mod tests {
         let mut state = TurnState::new(ToolVerbosity::Summary);
         state.tool_start("c1", "bash", Some("ls".to_string()));
         let old_chunks = state.messages[0].chunks.clone();
-        state.append_new_message(Vec::new());
+        state.append_new_message(MessageKind::Answer, Vec::new());
         state.add_text("answer");
         assert_eq!(state.messages.len(), 2);
         assert!(state.message_has_pending_tools(&state.messages[0]));
@@ -1629,6 +1672,83 @@ mod tests {
             );
             server.cancel().await;
         }));
+    }
+
+    #[test]
+    fn answers_are_sent_in_their_own_rich_messages() {
+        let mut state = TurnState::new(ToolVerbosity::Summary);
+        state.add_thinking("plan");
+        state.tool_start("c1", "bash", Some("ls".to_string()));
+        state.tool_end("c1", Some(false), Some(10));
+        state.add_text("the answer");
+
+        assert_eq!(state.messages.len(), 2);
+        assert_eq!(state.messages[0].kind, MessageKind::Activity);
+        assert_eq!(state.messages[1].kind, MessageKind::Answer);
+        let activity = state.render_chunks(&state.messages[0].chunks);
+        let answer = state.render_chunks(&state.messages[1].chunks);
+        assert!(activity.contains("<details>"));
+        assert_eq!(answer, "the answer");
+        assert!(!answer.contains("bash"));
+    }
+
+    #[test]
+    fn answer_after_more_activity_gets_a_new_message() {
+        let mut state = TurnState::new(ToolVerbosity::Summary);
+        state.add_text("first");
+        state.add_thinking("hmm");
+        state.add_text("second");
+
+        let kinds: Vec<MessageKind> = state.messages.iter().map(|m| m.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                MessageKind::Answer,
+                MessageKind::Activity,
+                MessageKind::Answer
+            ]
+        );
+        assert_eq!(state.render_chunks(&state.messages[0].chunks), "first");
+        assert_eq!(state.render_chunks(&state.messages[2].chunks), "second");
+    }
+
+    #[test]
+    fn spilled_activity_stays_before_the_answer_message() {
+        let mut state = TurnState::new(ToolVerbosity::Summary);
+        state.add_thinking("plan");
+        state.add_text("answer");
+        let owner = state.parts[0].id;
+        let chunk = state.alloc_chunk(owner, "more".to_string());
+        state.spill_suffix(0, vec![chunk]);
+
+        let kinds: Vec<MessageKind> = state.messages.iter().map(|m| m.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                MessageKind::Activity,
+                MessageKind::Activity,
+                MessageKind::Answer
+            ]
+        );
+    }
+
+    #[test]
+    fn errors_are_not_mixed_with_answers() {
+        let mut state = TurnState::new(ToolVerbosity::Summary);
+        state.add_thinking("plan");
+        state.add_text("partial answer");
+        state.add_error("boom");
+
+        let kinds: Vec<MessageKind> = state.messages.iter().map(|m| m.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                MessageKind::Activity,
+                MessageKind::Answer,
+                MessageKind::Error
+            ]
+        );
+        assert_eq!(state.render_chunks(&state.messages[2].chunks), "❌ boom");
     }
 
     #[test]
