@@ -1,4 +1,5 @@
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Map, Value};
@@ -155,6 +156,37 @@ pub(crate) async fn read_default() -> Result<Option<(String, String)>> {
     read_default_from(&settings_path()).await
 }
 
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Write `text` to a temporary file in the same directory, then rename it over `path`.
+///
+/// A failed write never truncates the destination: the old file stays intact and the
+/// temporary file is removed.
+async fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "settings.json".to_string());
+    let tmp = parent.join(format!(
+        ".{name}.{}.{}.tmp",
+        std::process::id(),
+        TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    if let Err(error) = smol::fs::write(&tmp, text).await {
+        let _ = smol::fs::remove_file(&tmp).await;
+        return Err(error.into());
+    }
+    if let Err(error) = smol::fs::rename(&tmp, path).await {
+        let _ = smol::fs::remove_file(&tmp).await;
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 pub(crate) async fn write_default_to(
     path: &Path,
     provider: &str,
@@ -173,7 +205,7 @@ pub(crate) async fn write_default_to(
     );
     map.insert("defaultModel".to_string(), Value::String(model.to_string()));
     let text = serde_json::to_string_pretty(&Value::Object(map))?;
-    smol::fs::write(path, text).await?;
+    write_atomic(path, &text).await?;
 
     let saved = read_default_from(path).await?;
     if saved.as_ref() != Some(&(provider.to_string(), model.to_string())) {
@@ -232,6 +264,85 @@ mod tests {
                 Some(("provider".to_string(), "new-model".to_string()))
             );
             assert!(!lock_dir(&path).exists());
+            let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+                .expect("list dir")
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".tmp"))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "no temporary file may remain: {leftovers:?}"
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_default_replaces_the_settings_file_instead_of_truncating_it() {
+        smol::block_on(async {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let target = dir.path().join("target.json");
+            let path = dir.path().join("settings.json");
+            let original = r#"{"theme":"dark"}"#;
+            std::fs::write(&target, original).expect("seed target");
+            std::os::unix::fs::symlink(&target, &path).expect("symlink settings");
+
+            write_default_to(&path, "provider", "new-model")
+                .await
+                .expect("write global default");
+
+            assert_eq!(
+                std::fs::read_to_string(&target).expect("read target"),
+                original,
+                "the old destination must not be truncated in place"
+            );
+            assert!(
+                !std::fs::symlink_metadata(&path)
+                    .expect("stat settings")
+                    .file_type()
+                    .is_symlink(),
+                "the destination is replaced by a fresh file"
+            );
+            assert_eq!(
+                read_default_from(&path).await.expect("read default"),
+                Some(("provider".to_string(), "new-model".to_string()))
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_write_keeps_existing_settings_intact() {
+        use std::os::unix::fs::PermissionsExt;
+        smol::block_on(async {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let path = dir.path().join("settings.json");
+            let original = r#"{"theme":"dark"}"#;
+            std::fs::write(&path, original).expect("seed settings");
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555))
+                .expect("lock dir");
+
+            let result = write_atomic(&path, "{\"theme\":\"broken").await;
+
+            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
+                .expect("unlock dir");
+            assert!(result.is_err(), "a read-only directory must reject the write");
+            assert_eq!(
+                std::fs::read_to_string(&path).expect("read settings"),
+                original,
+                "the existing settings file must stay intact"
+            );
+            let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+                .expect("list dir")
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.ends_with(".tmp"))
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "no temporary file may remain: {leftovers:?}"
+            );
         });
     }
 
