@@ -5,14 +5,17 @@
 //! rich message limits, the open message is closed and a new one starts. The
 //! final answer, an abort or an error closes the active message.
 
+use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use log::warn;
-use tgbot::api::Client;
+use smol::channel as mpsc;
+use tgbot::api::{Client, ExecuteError};
 
 use crate::bot::progress::{self, ToolCall};
 use crate::bot::transport::{self, ChatId, MessageId, RichMedia, ThreadId};
 use crate::config::ToolVerbosity;
+use crate::error::{Result, TgpiError};
 
 /// Telegram rich message text limit (UTF-8 characters).
 pub(crate) const RICH_CHAR_LIMIT: usize = 32_768;
@@ -25,16 +28,10 @@ pub(crate) const RICH_EDIT_INTERVAL: Duration = Duration::from_millis(1000);
 #[derive(Debug, Clone)]
 pub(crate) enum TurnPart {
     Thinking(String),
-    Tool {
-        id: String,
-        call: ToolCall,
-        tail: Vec<String>,
-    },
+    Tool { call: ToolCall, tail: Vec<String> },
     Text(String),
     Error(String),
-    Photo {
-        id: String,
-    },
+    Photo { id: String },
 }
 
 fn fence(content: &str) -> String {
@@ -56,24 +53,30 @@ fn render_tool(call: &ToolCall, tail: &[String], verbosity: ToolVerbosity) -> St
         Some(true) => "❌",
         Some(false) => "✅",
     };
-    let mut out = format!("{icon} **{}**", call.name);
+    let mut summary = format!("{icon} {}", call.name);
     if let Some(duration_ms) = call.duration_ms {
-        out.push_str(&format!(" · {:.1}s", duration_ms as f64 / 1000.0));
+        summary.push_str(&format!(" · {:.1}s", duration_ms as f64 / 1000.0));
     }
-    if let Some(summary) = call
+    let mut body = String::new();
+    if let Some(command) = call
         .summary
         .as_deref()
         .map(str::trim)
         .filter(|text| !text.is_empty())
     {
-        out.push_str("\n\n");
-        out.push_str(&fence(summary));
+        body.push_str(&fence(command));
     }
     if !tail.is_empty() && (verbosity == ToolVerbosity::All || call.is_error == Some(true)) {
-        out.push_str("\n\n");
-        out.push_str(&fence(&tail.join("\n")));
+        if !body.is_empty() {
+            body.push_str("\n\n");
+        }
+        body.push_str(&fence(&tail.join("\n")));
     }
-    out
+    if body.is_empty() {
+        summary
+    } else {
+        format!("<details>\n<summary>{summary}</summary>\n\n{body}\n\n</details>")
+    }
 }
 
 fn render_part(part: &TurnPart, verbosity: ToolVerbosity) -> String {
@@ -86,7 +89,7 @@ fn render_part(part: &TurnPart, verbosity: ToolVerbosity) -> String {
                 format!("<details>\n<summary>💭 Thinking</summary>\n\n{text}\n\n</details>")
             }
         }
-        TurnPart::Tool { call, tail, .. } => render_tool(call, tail, verbosity),
+        TurnPart::Tool { call, tail } => render_tool(call, tail, verbosity),
         TurnPart::Text(text) => text.trim_matches('\n').to_string(),
         TurnPart::Error(message) => format!("❌ {}", message.trim()),
         TurnPart::Photo { id } => format!("![](tg://photo?id={id})"),
@@ -94,6 +97,7 @@ fn render_part(part: &TurnPart, verbosity: ToolVerbosity) -> String {
 }
 
 /// Render turn parts into one rich Markdown document.
+#[cfg(test)]
 pub(crate) fn render_parts(parts: &[TurnPart], verbosity: ToolVerbosity) -> String {
     let mut rendered = Vec::new();
     for part in parts {
@@ -103,15 +107,6 @@ pub(crate) fn render_parts(parts: &[TurnPart], verbosity: ToolVerbosity) -> Stri
         }
     }
     rendered.join("\n\n")
-}
-
-fn join_base(base: &str, rendered: &str) -> String {
-    match (base.trim().is_empty(), rendered.trim().is_empty()) {
-        (true, true) => String::new(),
-        (true, false) => rendered.to_string(),
-        (false, true) => base.to_string(),
-        (false, false) => format!("{}\n\n{rendered}", base.trim_end()),
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -640,13 +635,10 @@ fn pack_groups(units: Vec<Unit>, char_limit: usize, block_limit: usize) -> Vec<V
 }
 
 /// Count top-level rich blocks conservatively (table rows and list items count).
+#[cfg(test)]
 pub(crate) fn count_blocks(markdown: &str) -> usize {
     let lines: Vec<String> = markdown.lines().map(str::to_string).collect();
     parse_units(&lines).iter().map(unit_blocks).sum()
-}
-
-fn fits(markdown: &str) -> bool {
-    markdown.chars().count() <= RICH_CHAR_LIMIT && count_blocks(markdown) <= RICH_BLOCK_LIMIT
 }
 
 /// Split Markdown into chunks that fit the rich message limits.
@@ -668,43 +660,371 @@ pub(crate) fn split_markdown(markdown: &str, char_limit: usize, block_limit: usi
 }
 
 // ---------------------------------------------------------------------------
-// Async turn poster
+// Turn model and Telegram printer
 // ---------------------------------------------------------------------------
 
-struct OpenMessage {
-    id: Option<MessageId>,
-    base: String,
-    parts: Vec<TurnPart>,
-    plain: bool,
+/// One event from the session side to the printer task.
+#[derive(Debug, Clone)]
+pub(crate) enum TurnUpdate {
+    Thinking(String),
+    ToolStart {
+        id: String,
+        name: String,
+        summary: Option<String>,
+    },
+    ToolOutput {
+        id: String,
+        output: String,
+    },
+    ToolEnd {
+        id: String,
+        is_error: Option<bool>,
+        duration_ms: Option<u64>,
+    },
+    Text(String),
+    Error(String),
+    Photo {
+        id: String,
+        file_id: String,
+    },
+    Finish {
+        fallback_text: String,
+    },
 }
 
-impl OpenMessage {
-    fn new() -> Self {
+#[derive(Debug, Clone)]
+struct Chunk {
+    owner: u64,
+    text: String,
+}
+
+struct PartEntry {
+    id: u64,
+    part: TurnPart,
+    chunks: Vec<u64>,
+}
+
+struct TrackedMessage {
+    id: Option<MessageId>,
+    chunks: Vec<u64>,
+    dirty: bool,
+    sealed: bool,
+}
+
+struct TurnState {
+    verbosity: ToolVerbosity,
+    parts: Vec<PartEntry>,
+    chunks: HashMap<u64, Chunk>,
+    messages: Vec<TrackedMessage>,
+    next_part_id: u64,
+    next_chunk_id: u64,
+    tool_parts: HashMap<String, u64>,
+    pending_tools: HashSet<u64>,
+    media: HashMap<String, String>,
+    text_seen: bool,
+    no_more_content: bool,
+}
+
+impl TurnState {
+    fn new(verbosity: ToolVerbosity) -> Self {
         Self {
-            id: None,
-            base: String::new(),
+            verbosity,
             parts: Vec::new(),
-            plain: false,
+            chunks: HashMap::new(),
+            messages: Vec::new(),
+            next_part_id: 1,
+            next_chunk_id: 1,
+            tool_parts: HashMap::new(),
+            pending_tools: HashSet::new(),
+            media: HashMap::new(),
+            text_seen: false,
+            no_more_content: false,
         }
+    }
+
+    fn part_chunks(&self, part: &TurnPart) -> Vec<String> {
+        let markdown = render_part(part, self.verbosity);
+        if markdown.trim().is_empty() {
+            return Vec::new();
+        }
+        split_markdown(&markdown, RICH_CHAR_LIMIT, RICH_BLOCK_LIMIT)
+    }
+
+    fn alloc_chunk(&mut self, owner: u64, text: String) -> u64 {
+        let id = self.next_chunk_id;
+        self.next_chunk_id += 1;
+        self.chunks.insert(id, Chunk { owner, text });
+        id
+    }
+
+    fn ensure_tail(&mut self) -> usize {
+        if self.messages.is_empty() {
+            self.messages.push(TrackedMessage {
+                id: None,
+                chunks: Vec::new(),
+                dirty: false,
+                sealed: false,
+            });
+        }
+        self.messages.len() - 1
+    }
+
+    fn append_chunks_to_tail(&mut self, ids: &[u64]) {
+        if ids.is_empty() {
+            return;
+        }
+        let tail = self.ensure_tail();
+        let message = &mut self.messages[tail];
+        message.chunks.extend_from_slice(ids);
+        message.dirty = true;
+        message.sealed = false;
+    }
+
+    fn append_new_message(&mut self, chunks: Vec<u64>) {
+        self.messages.push(TrackedMessage {
+            id: None,
+            chunks,
+            dirty: true,
+            sealed: false,
+        });
+    }
+
+    fn add_part(&mut self, part: TurnPart) -> u64 {
+        let part_id = self.next_part_id;
+        self.next_part_id += 1;
+        let texts = self.part_chunks(&part);
+        let chunk_ids: Vec<u64> = texts
+            .into_iter()
+            .map(|text| self.alloc_chunk(part_id, text))
+            .collect();
+        self.parts.push(PartEntry {
+            id: part_id,
+            part,
+            chunks: chunk_ids.clone(),
+        });
+        self.append_chunks_to_tail(&chunk_ids);
+        part_id
+    }
+
+    fn replace_part_chunks(&mut self, part_idx: usize, texts: Vec<String>) {
+        let part_id = self.parts[part_idx].id;
+        let old_ids = self.parts[part_idx].chunks.clone();
+        let new_ids: Vec<u64> = texts
+            .into_iter()
+            .map(|text| self.alloc_chunk(part_id, text))
+            .collect();
+        self.parts[part_idx].chunks = new_ids.clone();
+        if old_ids.is_empty() {
+            self.append_chunks_to_tail(&new_ids);
+            return;
+        }
+        let mut first_location = None;
+        for (message_index, message) in self.messages.iter().enumerate() {
+            if let Some(position) = message.chunks.iter().position(|id| old_ids.contains(id)) {
+                first_location = Some((message_index, position));
+                break;
+            }
+        }
+        for message in &mut self.messages {
+            let before = message.chunks.len();
+            message.chunks.retain(|id| !old_ids.contains(id));
+            if message.chunks.len() != before {
+                message.dirty = true;
+                message.sealed = false;
+            }
+        }
+        match first_location {
+            Some((message_index, position)) => {
+                let message = &mut self.messages[message_index];
+                let position = position.min(message.chunks.len());
+                message.chunks.splice(position..position, new_ids);
+                message.dirty = true;
+                message.sealed = false;
+            }
+            None => self.append_chunks_to_tail(&new_ids),
+        }
+    }
+
+    fn render_chunks(&self, ids: &[u64]) -> String {
+        let mut out = String::new();
+        for id in ids {
+            let Some(chunk) = self.chunks.get(id) else {
+                continue;
+            };
+            let text = chunk.text.trim();
+            if text.is_empty() {
+                continue;
+            }
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(text);
+        }
+        out
+    }
+
+    fn media_for(&self, markdown: &str) -> Vec<RichMedia> {
+        self.media
+            .iter()
+            .filter(|(id, _)| markdown.contains(&format!("tg://photo?id={id}")))
+            .map(|(id, file_id)| RichMedia {
+                id: id.clone(),
+                file_id: file_id.clone(),
+            })
+            .collect()
+    }
+
+    fn message_has_pending_tools(&self, message: &TrackedMessage) -> bool {
+        message.chunks.iter().any(|id| {
+            self.chunks
+                .get(id)
+                .is_some_and(|chunk| self.pending_tools.contains(&chunk.owner))
+        })
+    }
+
+    fn find_tool_part(&self, tool_id: &str) -> Option<usize> {
+        let part_id = *self.tool_parts.get(tool_id)?;
+        self.parts.iter().position(|part| part.id == part_id)
+    }
+
+    fn update_tool_part(&mut self, tool_id: &str, update: impl FnOnce(&mut TurnPart)) -> bool {
+        let Some(index) = self.find_tool_part(tool_id) else {
+            return false;
+        };
+        update(&mut self.parts[index].part);
+        let part = self.parts[index].part.clone();
+        let texts = self.part_chunks(&part);
+        self.replace_part_chunks(index, texts);
+        true
+    }
+
+    fn add_thinking(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.add_part(TurnPart::Thinking(text.to_string()));
+    }
+
+    fn tool_start(&mut self, id: &str, name: &str, summary: Option<String>) {
+        if let Some(&part_id) = self.tool_parts.get(id) {
+            if let Some(index) = self.parts.iter().position(|part| part.id == part_id)
+                && let TurnPart::Tool { call, .. } = &mut self.parts[index].part
+            {
+                if summary.is_some() {
+                    call.summary = summary;
+                }
+                let part = self.parts[index].part.clone();
+                let texts = self.part_chunks(&part);
+                self.replace_part_chunks(index, texts);
+            }
+            self.pending_tools.insert(part_id);
+            return;
+        }
+        let part = TurnPart::Tool {
+            call: ToolCall::new(id.to_string(), name.to_string(), summary),
+            tail: Vec::new(),
+        };
+        let part_id = self.add_part(part);
+        self.tool_parts.insert(id.to_string(), part_id);
+        self.pending_tools.insert(part_id);
+    }
+
+    fn tool_output(&mut self, id: &str, output: &str) {
+        self.update_tool_part(id, |part| {
+            if let TurnPart::Tool { tail, .. } = part {
+                progress::push_tail(tail, output);
+            }
+        });
+    }
+
+    fn tool_end(&mut self, id: &str, is_error: Option<bool>, duration_ms: Option<u64>) {
+        let Some(part_id) = self.tool_parts.get(id).copied() else {
+            return;
+        };
+        self.update_tool_part(id, |part| {
+            if let TurnPart::Tool { call, .. } = part {
+                call.is_error = is_error;
+                call.duration_ms = duration_ms;
+            }
+        });
+        if is_error.is_some() {
+            self.pending_tools.remove(&part_id);
+        }
+    }
+
+    fn add_text(&mut self, text: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        self.text_seen = true;
+        self.add_part(TurnPart::Text(text.to_string()));
+    }
+
+    fn add_error(&mut self, message: &str) {
+        if message.trim().is_empty() {
+            return;
+        }
+        self.add_part(TurnPart::Error(message.to_string()));
+        self.no_more_content = true;
+    }
+
+    fn add_photo(&mut self, id: &str, file_id: &str) {
+        self.media.insert(id.to_string(), file_id.to_string());
+        self.add_part(TurnPart::Photo { id: id.to_string() });
+    }
+
+    fn has_dirty(&self) -> bool {
+        self.messages
+            .iter()
+            .any(|message| message.dirty && !message.sealed)
+    }
+
+    fn tail_unsent(&self) -> bool {
+        self.messages
+            .last()
+            .is_some_and(|message| message.id.is_none() && !message.chunks.is_empty())
     }
 }
 
-/// Owns the open rich message of one prompt turn.
-pub(crate) struct TurnPoster {
+enum CallError {
+    RetryAfter(Duration),
+    TooLong,
+    Fatal(TgpiError),
+}
+
+fn classify(error: ExecuteError) -> CallError {
+    if let Some(seconds) = transport::retry_after(&error) {
+        return CallError::RetryAfter(Duration::from_secs(seconds.max(1)));
+    }
+    if transport::is_message_too_long(&error) {
+        return CallError::TooLong;
+    }
+    CallError::Fatal(error.into())
+}
+
+enum FlushError {
+    RetryAfter(Duration),
+    Fatal(TgpiError),
+}
+
+/// Prints one turn's updates as rich Telegram messages.
+///
+/// The printer owns all Telegram I/O for the turn: it buffers updates while
+/// throttled, drains them in one batch after the deadline, retries 429
+/// indefinitely, and splits overflowing messages by binary search over whole
+/// chunks. It tracks earlier messages while they contain unfinished tools.
+pub(crate) struct TurnPrinter {
     bot: Client,
     chat: ChatId,
     thread: Option<ThreadId>,
-    verbosity: ToolVerbosity,
-    media: Vec<RichMedia>,
-    open: OpenMessage,
-    last_edit: Option<Instant>,
-    dirty: bool,
-    posted: bool,
-    text_seen: bool,
-    closed: bool,
+    state: TurnState,
+    blocked_until: Option<Instant>,
+    next_edit: Option<Instant>,
+    force: bool,
+    finish_requested: bool,
 }
 
-impl TurnPoster {
+impl TurnPrinter {
     pub(crate) fn new(
         bot: Client,
         chat: ChatId,
@@ -715,327 +1035,353 @@ impl TurnPoster {
             bot,
             chat,
             thread,
-            verbosity,
-            media: Vec::new(),
-            open: OpenMessage::new(),
-            last_edit: None,
-            dirty: false,
-            posted: false,
-            text_seen: false,
-            closed: false,
+            state: TurnState::new(verbosity),
+            blocked_until: None,
+            next_edit: None,
+            force: false,
+            finish_requested: false,
         }
     }
 
-    fn render_open(&self) -> String {
-        let rendered = render_parts(&self.open.parts, self.verbosity);
-        join_base(&self.open.base, &rendered)
-    }
-
-    fn media_for(&self, markdown: &str) -> Vec<RichMedia> {
-        self.media
-            .iter()
-            .filter(|media| markdown.contains(&format!("tg://photo?id={}", media.id)))
-            .cloned()
-            .collect()
-    }
-
-    pub(crate) fn has_text(&self) -> bool {
-        self.text_seen
-    }
-
-    pub(crate) fn add_photo(&mut self, id: &str, file_id: &str) {
-        if self.closed {
-            return;
-        }
-        self.media.push(RichMedia {
-            id: id.to_string(),
-            file_id: file_id.to_string(),
-        });
-        self.open.parts.push(TurnPart::Photo { id: id.to_string() });
-        self.dirty = true;
-    }
-
-    async fn send_open(&mut self) {
-        let markdown = self.render_open();
-        if markdown.trim().is_empty() {
-            return;
-        }
-        let media = self.media_for(&markdown);
-        match transport::send_rich(&self.bot, self.chat, self.thread, &markdown, &media).await {
-            Ok(sent) => {
-                self.open.id = Some(sent.message.id);
-                self.open.plain = sent.plain;
-                self.posted = true;
-                self.dirty = false;
-                self.last_edit = Some(Instant::now());
-            }
-            Err(error) => {
-                warn!("failed to send rich turn message: error={error}");
-            }
-        }
-    }
-
-    async fn edit_open(&mut self, force: bool) {
-        let Some(id) = self.open.id else {
-            return;
-        };
-        if !self.dirty {
-            return;
-        }
-        if !force
-            && self
-                .last_edit
-                .is_some_and(|time| time.elapsed() < RICH_EDIT_INTERVAL)
-        {
-            return;
-        }
-        let markdown = self.render_open();
-        let media = self.media_for(&markdown);
-        if self.open.plain {
-            match transport::edit_plain(&self.bot, self.chat, id, &markdown).await {
-                Ok(()) => {
-                    self.dirty = false;
-                    self.last_edit = Some(Instant::now());
+    fn apply(&mut self, update: TurnUpdate) {
+        match update {
+            TurnUpdate::Thinking(text) => {
+                if !self.state.no_more_content {
+                    self.state.add_thinking(&text);
                 }
-                Err(error) => warn!("failed to edit plain turn message: error={error}"),
             }
-            return;
-        }
-        match transport::edit_rich(&self.bot, self.chat, id, &markdown, &media).await {
-            Ok(plain) => {
-                self.open.plain = plain;
-                self.dirty = false;
-                self.last_edit = Some(Instant::now());
+            TurnUpdate::ToolStart { id, name, summary } => {
+                if !self.state.no_more_content {
+                    self.state.tool_start(&id, &name, summary);
+                }
             }
-            Err(error) => warn!("failed to edit rich turn message: error={error}"),
-        }
-    }
-
-    async fn close_with(&mut self, markdown: &str) {
-        let media = self.media_for(markdown);
-        match self.open.id {
-            Some(id) => {
-                if self.open.plain {
-                    if let Err(error) =
-                        transport::edit_plain(&self.bot, self.chat, id, markdown).await
-                    {
-                        warn!("failed to close plain turn message: error={error}");
-                    }
-                } else if let Err(error) =
-                    transport::edit_rich(&self.bot, self.chat, id, markdown, &media).await
+            TurnUpdate::ToolOutput { id, output } => {
+                if !self.state.no_more_content {
+                    self.state.tool_output(&id, &output);
+                }
+            }
+            TurnUpdate::ToolEnd {
+                id,
+                is_error,
+                duration_ms,
+            } => {
+                if !self.state.no_more_content {
+                    self.state.tool_end(&id, is_error, duration_ms);
+                }
+            }
+            TurnUpdate::Text(text) => {
+                if !self.state.no_more_content {
+                    self.state.add_text(&text);
+                }
+            }
+            TurnUpdate::Error(message) => {
+                if !self.state.no_more_content {
+                    self.state.add_error(&message);
+                }
+                self.force = true;
+            }
+            TurnUpdate::Photo { id, file_id } => {
+                if !self.state.no_more_content {
+                    self.state.add_photo(&id, &file_id);
+                }
+            }
+            TurnUpdate::Finish { fallback_text } => {
+                if !self.state.no_more_content
+                    && !self.state.text_seen
+                    && !fallback_text.trim().is_empty()
                 {
-                    warn!("failed to close rich turn message: error={error}");
+                    self.state.add_text(&fallback_text);
                 }
+                self.finish_requested = true;
+                self.force = true;
             }
-            None => match transport::send_rich(&self.bot, self.chat, self.thread, markdown, &media)
-                .await
+        }
+    }
+
+    fn should_flush(&self) -> bool {
+        if !self.state.has_dirty() {
+            return false;
+        }
+        let now = Instant::now();
+        if self.blocked_until.is_some_and(|deadline| now < deadline) {
+            return false;
+        }
+        if self.force || self.state.tail_unsent() {
+            return true;
+        }
+        self.next_edit.is_none_or(|deadline| now >= deadline)
+    }
+
+    fn next_wakeup(&self) -> Option<Instant> {
+        if !self.state.has_dirty() {
+            return None;
+        }
+        let now = Instant::now();
+        let blocked = self.blocked_until.unwrap_or(now);
+        let throttle = if self.force || self.state.tail_unsent() {
+            now
+        } else {
+            self.next_edit.unwrap_or(now)
+        };
+        Some(blocked.max(throttle))
+    }
+
+    async fn flush_batch(&mut self) -> std::result::Result<(), FlushError> {
+        while let Some(index) = self
+            .state
+            .messages
+            .iter()
+            .position(|message| message.dirty && !message.sealed)
+        {
+            self.sync_message(index).await?;
+        }
+        self.seal_finished_messages();
+        self.next_edit = Some(Instant::now() + RICH_EDIT_INTERVAL);
+        Ok(())
+    }
+
+    fn seal_finished_messages(&mut self) {
+        let last = self.state.messages.len().saturating_sub(1);
+        for index in 0..self.state.messages.len() {
+            if index == last {
+                continue;
+            }
+            let message = &self.state.messages[index];
+            if message.id.is_some()
+                && !message.dirty
+                && !self.state.message_has_pending_tools(message)
             {
-                Ok(sent) => {
-                    self.posted = true;
-                    self.open.id = Some(sent.message.id);
+                self.state.messages[index].sealed = true;
+            }
+        }
+    }
+
+    async fn sync_message(&mut self, index: usize) -> std::result::Result<(), FlushError> {
+        let Some(message) = self.state.messages.get(index) else {
+            return Ok(());
+        };
+        if message.sealed {
+            self.state.messages[index].dirty = false;
+            return Ok(());
+        }
+        let chunks = message.chunks.clone();
+        if chunks.is_empty() {
+            self.state.messages[index].dirty = false;
+            self.state.messages[index].sealed = true;
+            return Ok(());
+        }
+        let markdown = self.state.render_chunks(&chunks);
+        if markdown.trim().is_empty() {
+            self.state.messages[index].dirty = false;
+            return Ok(());
+        }
+        let media = self.state.media_for(&markdown);
+        if let Some(id) = self.state.messages[index].id {
+            match transport::edit_rich(&self.bot, self.chat, id, &markdown, &media).await {
+                Ok(()) => {
+                    self.state.messages[index].dirty = false;
+                    Ok(())
                 }
-                Err(error) => warn!("failed to send closed turn message: error={error}"),
+                Err(error) => match classify(error) {
+                    CallError::RetryAfter(delay) => Err(FlushError::RetryAfter(delay)),
+                    CallError::Fatal(error) => Err(FlushError::Fatal(error)),
+                    CallError::TooLong => self.handle_existing_too_long(index, chunks).await,
+                },
+            }
+        } else {
+            match transport::send_rich(&self.bot, self.chat, self.thread, &markdown, &media).await {
+                Ok(message) => {
+                    self.state.messages[index].id = Some(message.id);
+                    self.state.messages[index].dirty = false;
+                    Ok(())
+                }
+                Err(error) => match classify(error) {
+                    CallError::RetryAfter(delay) => Err(FlushError::RetryAfter(delay)),
+                    CallError::Fatal(error) => Err(FlushError::Fatal(error)),
+                    CallError::TooLong => self.handle_new_too_long(index, chunks).await,
+                },
+            }
+        }
+    }
+
+    async fn edit_prefix(
+        &self,
+        id: MessageId,
+        chunks: &[u64],
+        count: usize,
+    ) -> std::result::Result<std::result::Result<(), CallError>, FlushError> {
+        let markdown = self.state.render_chunks(&chunks[..count]);
+        let media = self.state.media_for(&markdown);
+        match transport::edit_rich(&self.bot, self.chat, id, &markdown, &media).await {
+            Ok(()) => Ok(Ok(())),
+            Err(error) => match classify(error) {
+                CallError::RetryAfter(delay) => Err(FlushError::RetryAfter(delay)),
+                CallError::Fatal(error) => Err(FlushError::Fatal(error)),
+                CallError::TooLong => Ok(Err(CallError::TooLong)),
             },
         }
     }
 
-    async fn send_closed_chunk(&mut self, markdown: &str) {
-        let media = self.media_for(markdown);
-        match transport::send_rich(&self.bot, self.chat, self.thread, markdown, &media).await {
-            Ok(sent) => {
-                self.posted = true;
-                self.open.id = Some(sent.message.id);
-            }
-            Err(error) => warn!("failed to send turn message chunk: error={error}"),
+    async fn binary_search_prefix(
+        &self,
+        id: MessageId,
+        chunks: &[u64],
+    ) -> std::result::Result<usize, FlushError> {
+        let mut best = 1usize;
+        if chunks.len() <= 2 {
+            return Ok(best);
         }
-    }
-
-    async fn sync(&mut self, force: bool) {
-        if self.closed {
-            return;
-        }
-        loop {
-            let markdown = self.render_open();
-            if markdown.trim().is_empty() || fits(&markdown) {
-                break;
-            }
-            let chunks = split_markdown(&markdown, RICH_CHAR_LIMIT, RICH_BLOCK_LIMIT);
-            if chunks.len() <= 1 {
-                break;
-            }
-            self.close_with(&chunks[0]).await;
-            for chunk in &chunks[1..chunks.len() - 1] {
-                self.send_closed_chunk(chunk).await;
-            }
-            let last = chunks.last().cloned().unwrap_or_default();
-            self.open = OpenMessage {
-                id: None,
-                base: last,
-                parts: Vec::new(),
-                plain: false,
-            };
-            self.dirty = true;
-            self.last_edit = None;
-        }
-        if self.open.id.is_none() {
-            self.send_open().await;
-        } else {
-            self.edit_open(force).await;
-        }
-    }
-
-    /// Append a part and flush when allowed by the edit throttle.
-    pub(crate) async fn push_part(&mut self, part: TurnPart, force: bool) {
-        if self.closed {
-            return;
-        }
-        self.open.parts.push(part);
-        self.dirty = true;
-        self.sync(force).await;
-    }
-
-    pub(crate) async fn append_thinking(&mut self, text: &str, force: bool) {
-        if text.trim().is_empty() {
-            return;
-        }
-        self.push_part(TurnPart::Thinking(text.to_string()), force)
-            .await;
-    }
-
-    pub(crate) async fn append_text(&mut self, text: &str) {
-        if text.trim().is_empty() || self.closed {
-            return;
-        }
-        self.text_seen = true;
-        self.push_part(TurnPart::Text(text.to_string()), true).await;
-    }
-
-    pub(crate) async fn append_error(&mut self, message: &str) {
-        if message.trim().is_empty() {
-            return;
-        }
-        self.push_part(TurnPart::Error(message.to_string()), true)
-            .await;
-    }
-
-    fn tool_part_mut(&mut self, id: &str) -> Option<(&mut ToolCall, &mut Vec<String>)> {
-        for part in &mut self.open.parts {
-            if let TurnPart::Tool {
-                id: tool_id,
-                call,
-                tail,
-            } = part
-                && tool_id == id
-            {
-                return Some((call, tail));
-            }
-        }
-        None
-    }
-
-    pub(crate) async fn tool_start(
-        &mut self,
-        id: &str,
-        name: &str,
-        summary: Option<String>,
-        force: bool,
-    ) {
-        if self.closed {
-            return;
-        }
-        if let Some((call, _)) = self.tool_part_mut(id) {
-            if summary.is_some() {
-                call.summary = summary;
-            }
-        } else {
-            self.open.parts.push(TurnPart::Tool {
-                id: id.to_string(),
-                call: ToolCall::new(id.to_string(), name.to_string(), summary),
-                tail: Vec::new(),
-            });
-        }
-        self.dirty = true;
-        self.sync(force).await;
-    }
-
-    pub(crate) async fn tool_output(&mut self, id: &str, output: &str) {
-        if self.closed {
-            return;
-        }
-        let Some((_, tail)) = self.tool_part_mut(id) else {
-            return;
-        };
-        progress::push_tail(tail, output);
-        self.dirty = true;
-        self.sync(false).await;
-    }
-
-    pub(crate) async fn tool_end(
-        &mut self,
-        id: &str,
-        is_error: Option<bool>,
-        duration_ms: Option<u64>,
-    ) {
-        if self.closed {
-            return;
-        }
-        let Some((call, _)) = self.tool_part_mut(id) else {
-            return;
-        };
-        call.is_error = is_error;
-        call.duration_ms = duration_ms;
-        self.dirty = true;
-        self.sync(true).await;
-    }
-
-    /// Flush pending edits; a no-op once the turn is closed.
-    pub(crate) async fn flush(&mut self, force: bool) {
-        self.sync(force).await;
-    }
-
-    /// Close the active message: flush and never edit this turn again.
-    pub(crate) async fn close(&mut self) {
-        if self.closed {
-            return;
-        }
-        self.sync(true).await;
-        self.closed = true;
-    }
-}
-
-impl Drop for TurnPoster {
-    fn drop(&mut self) {
-        if self.closed {
-            return;
-        }
-        let markdown = self.render_open();
-        if self.open.id.is_none() && markdown.trim().is_empty() {
-            return;
-        }
-        let bot = self.bot.clone();
-        let chat = self.chat;
-        let thread = self.thread;
-        let id = self.open.id;
-        let plain = self.open.plain;
-        let media = self.media_for(&markdown);
-        smol::spawn(async_compat::Compat::new(async move {
-            if let Some(id) = id {
-                if plain {
-                    if let Err(error) = transport::edit_plain(&bot, chat, id, &markdown).await {
-                        warn!("failed to close dropped plain turn message: error={error}");
-                    }
-                } else if let Err(error) =
-                    transport::edit_rich(&bot, chat, id, &markdown, &media).await
-                {
-                    warn!("failed to close dropped rich turn message: error={error}");
+        let mut low = 2usize;
+        let mut high = chunks.len() - 1;
+        while low <= high {
+            let mid = (low + high) / 2;
+            match self.edit_prefix(id, chunks, mid).await? {
+                Ok(()) => {
+                    best = mid;
+                    low = mid + 1;
                 }
-            } else if let Err(error) =
-                transport::send_rich(&bot, chat, thread, &markdown, &media).await
-            {
-                warn!("failed to send dropped turn message: error={error}");
+                Err(CallError::TooLong) => {
+                    high = mid - 1;
+                }
+                Err(CallError::RetryAfter(delay)) => return Err(FlushError::RetryAfter(delay)),
+                Err(CallError::Fatal(error)) => return Err(FlushError::Fatal(error)),
             }
-        }))
-        .detach();
+        }
+        Ok(best)
+    }
+
+    async fn handle_new_too_long(
+        &mut self,
+        index: usize,
+        chunks: Vec<u64>,
+    ) -> std::result::Result<(), FlushError> {
+        if chunks.len() <= 1 {
+            return Err(FlushError::Fatal(TgpiError::Telegram(
+                "rich message chunk does not fit a new message".to_string(),
+            )));
+        }
+        let first_markdown = self.state.render_chunks(&chunks[..1]);
+        let first_media = self.state.media_for(&first_markdown);
+        let message = match transport::send_rich(
+            &self.bot,
+            self.chat,
+            self.thread,
+            &first_markdown,
+            &first_media,
+        )
+        .await
+        {
+            Ok(message) => message,
+            Err(error) => match classify(error) {
+                CallError::RetryAfter(delay) => return Err(FlushError::RetryAfter(delay)),
+                CallError::Fatal(error) => return Err(FlushError::Fatal(error)),
+                CallError::TooLong => {
+                    return Err(FlushError::Fatal(TgpiError::Telegram(
+                        "rich message chunk does not fit a new message".to_string(),
+                    )));
+                }
+            },
+        };
+        self.state.messages[index].id = Some(message.id);
+        let best = self.binary_search_prefix(message.id, &chunks).await?;
+        self.state.messages[index].chunks = chunks[..best].to_vec();
+        self.state.messages[index].dirty = false;
+        let suffix = chunks[best..].to_vec();
+        if !suffix.is_empty() {
+            self.state.append_new_message(suffix);
+        }
+        Ok(())
+    }
+
+    async fn handle_existing_too_long(
+        &mut self,
+        index: usize,
+        chunks: Vec<u64>,
+    ) -> std::result::Result<(), FlushError> {
+        let Some(id) = self.state.messages[index].id else {
+            return Ok(());
+        };
+        match self.edit_prefix(id, &chunks, 1).await? {
+            Ok(()) => {}
+            Err(CallError::TooLong) => {
+                // Not even one chunk fits the old message: post its whole
+                // content as a new message instead.
+                self.state.messages[index].chunks.clear();
+                self.state.messages[index].dirty = false;
+                self.state.messages[index].sealed = true;
+                self.state.append_new_message(chunks);
+                return Ok(());
+            }
+            Err(CallError::RetryAfter(delay)) => return Err(FlushError::RetryAfter(delay)),
+            Err(CallError::Fatal(error)) => return Err(FlushError::Fatal(error)),
+        }
+        let best = self.binary_search_prefix(id, &chunks).await?;
+        self.state.messages[index].chunks = chunks[..best].to_vec();
+        self.state.messages[index].dirty = false;
+        let suffix = chunks[best..].to_vec();
+        if !suffix.is_empty() {
+            self.spill_suffix(index, suffix);
+        }
+        Ok(())
+    }
+
+    fn spill_suffix(&mut self, index: usize, suffix: Vec<u64>) {
+        if index + 1 < self.state.messages.len() && !self.state.messages[index + 1].sealed {
+            let next = &mut self.state.messages[index + 1];
+            let mut combined = suffix;
+            combined.extend(next.chunks.iter().copied());
+            next.chunks = combined;
+            next.dirty = true;
+            next.sealed = false;
+        } else {
+            self.state.append_new_message(suffix);
+        }
+    }
+
+    /// Run the printer until the turn is finished and fully delivered.
+    pub(crate) async fn run(mut self, rx: mpsc::Receiver<TurnUpdate>) -> Result<()> {
+        loop {
+            while let Ok(update) = rx.try_recv() {
+                self.apply(update);
+            }
+            if self.finish_requested && !self.state.has_dirty() {
+                return Ok(());
+            }
+            if self.should_flush() {
+                match self.flush_batch().await {
+                    Ok(()) => {
+                        self.force = false;
+                    }
+                    Err(FlushError::RetryAfter(delay)) => {
+                        self.blocked_until = Some(Instant::now() + delay);
+                        warn!(
+                            "telegram rate limit: retrying turn update in {}s",
+                            delay.as_secs()
+                        );
+                    }
+                    Err(FlushError::Fatal(error)) => return Err(error),
+                }
+                continue;
+            }
+            let received = match self.next_wakeup() {
+                Some(deadline) => {
+                    smol::future::or(async { Some(rx.recv().await) }, async {
+                        smol::Timer::at(deadline).await;
+                        None
+                    })
+                    .await
+                }
+                None => Some(rx.recv().await),
+            };
+            match received {
+                Some(Ok(update)) => self.apply(update),
+                Some(Err(_)) => {
+                    self.finish_requested = true;
+                    self.force = true;
+                }
+                None => {}
+            }
+        }
     }
 }
 
@@ -1045,7 +1391,6 @@ mod tests {
 
     fn tool(summary: &str) -> TurnPart {
         TurnPart::Tool {
-            id: "c1".to_string(),
             call: ToolCall::new(
                 "c1".to_string(),
                 "bash".to_string(),
@@ -1064,7 +1409,7 @@ mod tests {
         ];
         let rendered = render_parts(&parts, ToolVerbosity::Summary);
         assert!(rendered.contains("<details>\n<summary>💭 Thinking</summary>"));
-        assert!(rendered.contains("🔧 **bash**"));
+        assert!(rendered.contains("<details>\n<summary>🔧 bash</summary>"));
         assert!(rendered.contains("```\ncargo test\n```"));
         assert!(rendered.ends_with("**answer**"));
     }
@@ -1141,5 +1486,161 @@ mod tests {
     fn table_rows_count_as_blocks() {
         let markdown = "| a | b |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |";
         assert_eq!(count_blocks(markdown), 3);
+    }
+
+    #[test]
+    fn tool_chunks_are_collapsible_details() {
+        let mut state = TurnState::new(ToolVerbosity::Summary);
+        state.tool_start("c1", "bash", Some("ls".to_string()));
+        let markdown = state.render_chunks(&state.messages[0].chunks);
+        assert!(markdown.contains("<details>"));
+        assert!(markdown.contains("<summary>🔧 bash</summary>"));
+        assert!(markdown.contains("```\nls\n```"));
+        state.tool_end("c1", Some(false), Some(1200));
+        let markdown = state.render_chunks(&state.messages[0].chunks);
+        assert!(markdown.contains("<summary>✅ bash · 1.2s</summary>"));
+        assert!(!state.message_has_pending_tools(&state.messages[0]));
+    }
+
+    #[test]
+    fn unfinished_tool_keeps_its_old_message_dirty_until_done() {
+        let mut state = TurnState::new(ToolVerbosity::Summary);
+        state.tool_start("c1", "bash", Some("ls".to_string()));
+        let old_chunks = state.messages[0].chunks.clone();
+        state.append_new_message(Vec::new());
+        state.add_text("answer");
+        assert_eq!(state.messages.len(), 2);
+        assert!(state.message_has_pending_tools(&state.messages[0]));
+
+        state.tool_output("c1", "line one");
+        assert_ne!(state.messages[0].chunks, old_chunks);
+        assert!(state.messages[0].dirty);
+        assert!(state.message_has_pending_tools(&state.messages[0]));
+        assert!(state.messages[1].dirty);
+
+        state.tool_end("c1", Some(true), Some(250));
+        assert!(!state.message_has_pending_tools(&state.messages[0]));
+        let markdown = state.render_chunks(&state.messages[0].chunks);
+        assert!(markdown.contains("❌ bash"));
+    }
+
+    async fn read_raw_request(stream: &mut smol::net::TcpStream) -> String {
+        use smol::io::AsyncReadExt;
+        let mut buffer = [0; 4096];
+        let mut request = Vec::new();
+        let header_end = loop {
+            let read = stream.read(&mut buffer).await.expect("read request");
+            assert!(read > 0, "connection closed before headers");
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().expect("content length"))
+            })
+            .unwrap_or(0);
+        while request.len() < header_end + content_length {
+            let read = stream.read(&mut buffer).await.expect("read request body");
+            assert!(read > 0, "connection closed before request body");
+            request.extend_from_slice(&buffer[..read]);
+        }
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    async fn write_json_response(stream: &mut smol::net::TcpStream, body: &str) {
+        use smol::io::AsyncWriteExt;
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream
+            .write_all(response.as_bytes())
+            .await
+            .expect("write response");
+    }
+
+    #[test]
+    fn printer_binary_searches_chunks_on_size_error() {
+        use std::sync::{Arc, Mutex};
+        smol::block_on(async_compat::Compat::new(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener");
+            let address = listener.local_addr().expect("address");
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let seen_server = seen.clone();
+            let server = smol::spawn(async move {
+                let mut next_id = 10;
+                loop {
+                    let (mut stream, _) = listener.accept().await.expect("connection");
+                    let request = read_raw_request(&mut stream).await;
+                    let send = request.contains("sendRichMessage");
+                    let edit = request.contains("editMessageText");
+                    seen_server
+                        .lock()
+                        .unwrap()
+                        .push((send, edit, request.len()));
+                    let body = if request.len() > 40_000 {
+                        r#"{"ok":false,"description":"Bad Request: MESSAGE_TOO_LONG","error_code":400}"#.to_string()
+                    } else if send {
+                        let body = format!(
+                            r#"{{"ok":true,"result":{{"message_id":{next_id},"date":0,"chat":{{"type":"group","id":1,"title":"Test"}}}}}}"#
+                        );
+                        next_id += 1;
+                        body
+                    } else if edit {
+                        r#"{"ok":true,"result":true}"#.to_string()
+                    } else {
+                        r#"{"ok":false,"description":"unexpected method","error_code":400}"#
+                            .to_string()
+                    };
+                    write_json_response(&mut stream, &body).await;
+                }
+            });
+
+            let http = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(1))
+                .build()
+                .expect("HTTP client");
+            let bot = transport::client(http, "token").with_host(format!("http://{address}"));
+            let printer = TurnPrinter::new(bot, 1, None, ToolVerbosity::Summary);
+            let (tx, rx) = mpsc::unbounded();
+            let _ = tx.try_send(TurnUpdate::Text("a".repeat(RICH_CHAR_LIMIT * 2 + 64)));
+            let _ = tx.try_send(TurnUpdate::Finish {
+                fallback_text: String::new(),
+            });
+            drop(tx);
+            printer.run(rx).await.expect("printer");
+
+            let requests = seen.lock().unwrap().clone();
+            assert!(requests.iter().any(|(send, _, _)| *send));
+            assert!(requests.iter().any(|(_, edit, _)| *edit));
+            assert!(
+                requests.len() >= 3,
+                "expected multiple rich messages: {requests:?}"
+            );
+            server.cancel().await;
+        }));
+    }
+
+    #[test]
+    fn a_long_part_is_split_into_atomic_chunks() {
+        let mut state = TurnState::new(ToolVerbosity::Summary);
+        state.add_text(&"word ".repeat(20_000));
+        assert!(state.messages[0].chunks.len() > 1);
+        let total: usize = state.messages[0]
+            .chunks
+            .iter()
+            .map(|id| state.chunks[id].text.chars().count())
+            .sum();
+        assert!(total > RICH_CHAR_LIMIT);
     }
 }

@@ -14,8 +14,9 @@ use crate::bot::temp_file::TempFile;
 use crate::bot::tg;
 use crate::bot::tool_state::{self, ToolStateGuard, ToolStateStore};
 use crate::bot::transport::{self, ChatId, MessageId, ThreadId};
-use crate::bot::turn::TurnPoster;
+use crate::bot::turn::{TurnPrinter, TurnUpdate};
 use crate::config::TgpiConfig;
+use crate::conversation::GENERAL_THREAD_ID;
 use crate::error::to_friendly_error;
 use crate::format::escape_html;
 use crate::pi::registry::SessionRegistry;
@@ -39,6 +40,22 @@ pub struct HandlerState {
     /// This bot's own username from `getMe`, used to ignore commands addressed
     /// to another bot in a shared chat. `None` when `getMe` failed at startup.
     pub bot_username: Option<String>,
+}
+
+/// Report a turn error to #General; if that fails, write it to the log.
+pub(crate) async fn report_error(bot: &Client, chat_id: ChatId, message: &str) {
+    if let Err(error) = transport::send_error(
+        bot,
+        chat_id,
+        transport::thread_field(GENERAL_THREAD_ID),
+        &format!("❌ {message}"),
+    )
+    .await
+    {
+        error!(
+            "failed to report error to General: chat_id={chat_id} error={error} original={message}"
+        );
+    }
 }
 
 /// Teloxide endpoint: handle plain text messages (not commands).
@@ -68,15 +85,9 @@ pub async fn text_handler(
     let result = process_prompt(bot, msg, state, &key, &prompt_text, prompt_gate).await;
 
     if let Err(e) = result {
-        error!("failed to process prompt: error={}", e);
-        transport::send_in(
-            bot,
-            tg::chat_id(msg),
-            tg::thread_id(msg),
-            format!("❌ {}", to_friendly_error(&e)),
-        )
-        .await
-        .ok();
+        let message = to_friendly_error(&e);
+        error!("failed to process prompt: error={e}");
+        report_error(bot, tg::chat_id(msg), &message).await;
     }
 
     Ok(())
@@ -235,15 +246,9 @@ pub async fn voice_handler(
                 process_prompt(bot, msg, state, &key, &transcript.text, prompt_gate).await;
 
             if let Err(e) = result {
-                error!("failed to process voice prompt: error={}", e);
-                transport::send_in(
-                    bot,
-                    tg::chat_id(msg),
-                    tg::thread_id(msg),
-                    format!("❌ {}", to_friendly_error(&e)),
-                )
-                .await
-                .ok();
+                let message = to_friendly_error(&e);
+                error!("failed to process voice prompt: error={e}");
+                report_error(bot, tg::chat_id(msg), &message).await;
             }
         }
         Err(e) => {
@@ -293,105 +298,122 @@ pub async fn photo_handler(
         return Ok(());
     };
 
-    // The photo itself opens the turn message; it stays on Telegram servers, so
-    // the rich media entry only reuses its file_id.
-    let mut poster = TurnPoster::new(
-        bot.clone(),
-        tg::chat_id(msg),
-        tg::thread_id(msg),
-        state.config.tool_verbosity,
-    );
-    poster.add_photo("photo", &file_id);
-    poster.flush(true).await;
+    let chat_id = tg::chat_id(msg);
+    let thread_id = tg::thread_id(msg);
+    let (update_tx, update_rx) = mpsc::unbounded::<TurnUpdate>();
+    let _ = update_tx.try_send(TurnUpdate::Photo {
+        id: "photo".to_string(),
+        file_id: file_id.clone(),
+    });
 
-    // Download from Telegram
+    let printer_bot = bot.clone();
+    let verbosity = state.config.tool_verbosity;
+    let printer = async move {
+        TurnPrinter::new(printer_bot, chat_id, thread_id, verbosity)
+            .run(update_rx)
+            .await
+    };
+
     let temp_file = TempFile::new("photo", "jpg");
     let img_path = temp_file.path().to_path_buf();
-    let resp = match download_telegram_file(bot, state, &file_id).await {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            poster.append_error(&format!("Download failed: {e}")).await;
-            poster.close().await;
-            return Ok(());
+    let work_bot = bot.clone();
+    let work_state = state.clone();
+    let work_key = key.clone();
+    let work_caption = caption.clone();
+    let work_file_id = file_id.clone();
+    let work_gate = prompt_gate.clone();
+    let work = async move {
+        let resp = match download_telegram_file(&work_bot, &work_state, &work_file_id).await {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                let _ = update_tx.try_send(TurnUpdate::Error(format!("Download failed: {e}")));
+                let _ = update_tx.try_send(TurnUpdate::Finish {
+                    fallback_text: String::new(),
+                });
+                return None;
+            }
+        };
+        if let Err(e) = temp_file.write(&resp).await {
+            let _ = update_tx.try_send(TurnUpdate::Error(format!("File write failed: {e}")));
+            let _ = update_tx.try_send(TurnUpdate::Finish {
+                fallback_text: String::new(),
+            });
+            return None;
         }
-    };
-    if let Err(e) = temp_file.write(&resp).await {
-        poster.append_error(&format!("File write failed: {e}")).await;
-        poster.close().await;
-        return Ok(());
-    };
+        info!("photo file downloaded: path={}", img_path.display());
 
-    info!("photo file downloaded: path={}", img_path.display());
+        work_state
+            .chat_state
+            .record_prompt(&work_key, &work_caption)
+            .await;
+        transport::send_typing(&work_bot, chat_id, thread_id)
+            .await
+            .ok();
 
-    state.chat_state.record_prompt(&key, &caption).await;
-    transport::send_typing(bot, tg::chat_id(msg), tg::thread_id(msg))
-        .await
-        .ok();
+        let ctx = state::chat_key_to_context(&work_key);
+        let session = match work_state.sessions.get_or_create(&ctx).await {
+            Ok(session) => session,
+            Err(e) => {
+                let _ = update_tx.try_send(TurnUpdate::Error(format!("Session error: {e}")));
+                let _ = update_tx.try_send(TurnUpdate::Finish {
+                    fallback_text: String::new(),
+                });
+                smol::fs::remove_file(&img_path).await.ok();
+                return None;
+            }
+        };
 
-    // Process with image
-    let ctx = state::chat_key_to_context(&key);
-    let session = match state.sessions.get_or_create(&ctx).await {
-        Ok(session) => session,
-        Err(e) => {
-            poster.append_error(&format!("Session error: {e}")).await;
-            poster.close().await;
-            smol::fs::remove_file(&img_path).await.ok();
-            return Ok(());
-        }
-    };
-
-    let info = session.info();
-    let status_id = status::ensure(
-        bot,
-        state,
-        &key,
-        tg::chat_id(msg),
-        tg::thread_id(msg),
-        &info.session_path,
-        true,
-    )
-    .await;
-
-    let result = session
-        .prompt_with_images_gated(
-            &caption,
-            std::slice::from_ref(&img_path),
-            &prompt_gate,
+        let info = session.info();
+        let status_id = status::ensure(
+            &work_bot,
+            &work_state,
+            &work_key,
+            chat_id,
+            thread_id,
+            &info.session_path,
+            true,
         )
         .await;
 
-    // Cleanup temp file
-    smol::fs::remove_file(&img_path).await.ok();
+        let result = session
+            .prompt_with_images_gated(&work_caption, std::slice::from_ref(&img_path), &work_gate)
+            .await;
 
-    match result {
-        Ok(response) => {
-            if !response.text.trim().is_empty() {
-                poster.append_text(&response.text).await;
+        smol::fs::remove_file(&img_path).await.ok();
+
+        match result {
+            Ok(response) => {
+                if !response.text.trim().is_empty() {
+                    let _ = update_tx.try_send(TurnUpdate::Text(response.text));
+                }
+            }
+            Err(e) => {
+                error!("failed to process image prompt: error={}", e);
+                let _ = update_tx.try_send(TurnUpdate::Error(to_friendly_error(&e)));
             }
         }
-        Err(e) => {
-            error!("failed to process image prompt: error={}", e);
-            poster.append_error(&to_friendly_error(&e)).await;
-        }
-    }
-    poster.close().await;
+        let _ = update_tx.try_send(TurnUpdate::Finish {
+            fallback_text: String::new(),
+        });
+        Some((session, status_id))
+    };
 
-    finish_turn(
-        bot,
-        state,
-        &key,
-        tg::chat_id(msg),
-        tg::thread_id(msg),
-        &session,
-        status_id,
-    )
-    .await;
+    let (work_result, printer_result) = smol::future::zip(work, printer).await;
+    if let Some((session, status_id)) = work_result {
+        finish_turn(bot, state, &key, chat_id, thread_id, &session, status_id).await;
+    }
+    if let Err(error) = printer_result {
+        let message = to_friendly_error(&error);
+        error!("failed to print image prompt: error={error}");
+        report_error(bot, chat_id, &message).await;
+    }
 
     Ok(())
 }
 
 /// Reaction on a prompt while its turn runs.
 const SEEN: &str = "👀";
+
 /// React to a prompt and retain its identity for every cleanup path.
 async fn react(bot: &Client, msg: &Message, state: &HandlerState, key: &ChatKey, emoji: &str) {
     let chat_id = tg::chat_id(msg);
@@ -433,11 +455,6 @@ async fn clear_tracked_reaction_with<F, Fut, E>(
     }
 }
 
-/// Post a tool call and return every published message ID plus the first chunk.
-///
-/// A command too long for one message goes out as several messages, so the
-/// whole command line stays visible. The first message carries the header and
-/// is the one later edited to show the result.
 /// Whether an event marks LLM activity and refreshes counters mid-run.
 fn status_activity_event(event: &PiEvent) -> bool {
     matches!(event, PiEvent::TurnStart | PiEvent::Usage { .. })
@@ -465,9 +482,11 @@ fn apply_turn_event(
     }
 }
 
-async fn flush_thinking(poster: &mut TurnPoster, buffer: &mut String) {
+fn flush_thinking(tx: &mpsc::Sender<TurnUpdate>, buffer: &mut String) {
     let text = std::mem::take(buffer);
-    poster.append_thinking(&text, false).await;
+    if !text.trim().is_empty() {
+        let _ = tx.try_send(TurnUpdate::Thinking(text));
+    }
 }
 
 /// Process a text prompt through the Pi session with streaming.
@@ -498,159 +517,174 @@ async fn process_prompt(
     )
     .await;
 
-    // Create event channel
-    let (tx, rx) = mpsc::bounded::<PiEvent>(256);
-
-    // Build the event consumer in the same owning task as the prompt.
-    let bot_clone = bot.clone();
-    let status_state = state.clone();
-    let status_path = info.session_path.clone();
+    let (update_tx, update_rx) = mpsc::unbounded::<TurnUpdate>();
+    let printer_bot = bot.clone();
     let verbosity = state.config.tool_verbosity;
-    let chat_key = key.clone();
-    let edit_task = async move {
-        // Each Pi turn owns one answer buffer; its text joins the turn transcript.
-        let mut pending = TurnBuffer::default();
-        let mut thinking = String::new();
-        let mut tools = ToolStateGuard::new(status_state.tool_state.clone(), &chat_key);
-        let mut poster = TurnPoster::new(bot_clone.clone(), chat_id, thread_id, verbosity);
-
-        while let Ok(event) = rx.recv().await {
-            if status_activity_event(&event)
-                && let Some(message_id) = status_id
-            {
-                status::refresh(
-                    &bot_clone,
-                    &status_state,
-                    status::StatusRefreshArgs {
-                        key: &chat_key,
-                        chat: chat_id,
-                        thread: thread_id,
-                        message_id,
-                        session_path: &status_path,
-                        active: true,
-                    },
-                )
-                .await;
-            }
-            if matches!(&event, PiEvent::TextDelta { .. }) {
-                // Text closes a reasoning block that came without an end event.
-                flush_thinking(&mut poster, &mut thinking).await;
-            }
-            let event = match apply_turn_event(&mut pending, event) {
-                Ok(None) => continue,
-                Ok(Some(text)) => {
-                    flush_thinking(&mut poster, &mut thinking).await;
-                    if !text.trim().is_empty() {
-                        poster.append_text(&text).await;
-                    }
-                    continue;
-                }
-                Err(event) => event,
-            };
-            match event {
-                PiEvent::ThinkingDelta { delta } => {
-                    thinking.push_str(&delta);
-                }
-                PiEvent::ThinkingEnd => {
-                    flush_thinking(&mut poster, &mut thinking).await;
-                }
-                PiEvent::ToolStart {
-                    tool_name,
-                    tool_call_id,
-                    summary,
-                } => {
-                    flush_thinking(&mut poster, &mut thinking).await;
-                    // The execution start enriches the same call with full arguments.
-                    tool_state::start(
-                        &mut tools,
-                        tool_call_id.clone(),
-                        tool_name.clone(),
-                        summary.clone(),
-                    );
-                    poster
-                        .tool_start(&tool_call_id, &tool_name, summary, true)
-                        .await;
-                }
-                PiEvent::ToolEnd {
-                    tool_call_id,
-                    is_error,
-                    duration_ms,
-                } => {
-                    // A verdict only comes from the execution event; the streaming one
-                    // closes the same call without one.
-                    if is_error.is_none() {
-                        continue;
-                    }
-                    if let Some(tool) = tools.get_mut(&tool_call_id) {
-                        tool.call.is_error = is_error;
-                        tool.call.duration_ms = duration_ms;
-                    }
-                    poster
-                        .tool_end(&tool_call_id, is_error, duration_ms)
-                        .await;
-                    tool_state::finish(&mut tools, &tool_call_id, true);
-                }
-                PiEvent::ToolOutput {
-                    tool_call_id,
-                    output,
-                    ..
-                } => {
-                    tool_state::output(&mut tools, &tool_call_id, &output);
-                    poster.tool_output(&tool_call_id, &output).await;
-                }
-                PiEvent::Usage { .. } => {
-                    // Could store this for /context command
-                }
-                PiEvent::TurnStart | PiEvent::TextDelta { .. } | PiEvent::TurnEnd { .. } => {
-                    unreachable!("answer events are handled before tool dispatch");
-                }
-                PiEvent::Error { message } => {
-                    flush_thinking(&mut poster, &mut thinking).await;
-                    let pending_text = pending.take_partial();
-                    if !pending_text.trim().is_empty() {
-                        poster.append_text(&pending_text).await;
-                    }
-                    poster.append_error(&message).await;
-                    poster.close().await;
-                }
-            }
-        }
-
-        // The channel closed: keep whatever text and reasoning are left for the close.
-        flush_thinking(&mut poster, &mut thinking).await;
-        let pending_text = pending.take_partial();
-        if !pending_text.trim().is_empty() {
-            poster.append_text(&pending_text).await;
-        }
-        poster
+    let printer = async move {
+        TurnPrinter::new(printer_bot, chat_id, thread_id, verbosity)
+            .run(update_rx)
+            .await
     };
 
-    // Poll prompt production and Telegram consumption in the same task. Dropping
-    // this future during recovery therefore drops both sides and cannot leave a
-    // detached sender behind; the poster's drop guard closes the open message.
-    let (result, mut poster) = smol::future::zip(
-        session.prompt_streaming_gated(prompt, tx, &prompt_gate),
-        edit_task,
-    )
-    .await;
+    let session_bot = bot.clone();
+    let status_state = state.clone();
+    let status_path = info.session_path.clone();
+    let chat_key = key.clone();
+    let session_for_prompt = session.clone();
+    let prompt_owned = prompt.to_string();
+    let session_task = async move {
+        let (tx, rx) = mpsc::bounded::<PiEvent>(256);
+        let forward_tx = update_tx.clone();
+        let forward = async move {
+            // Each Pi turn owns one answer buffer; its text joins the turn transcript.
+            let mut pending = TurnBuffer::default();
+            let mut thinking = String::new();
+            let mut tools = ToolStateGuard::new(status_state.tool_state.clone(), &chat_key);
 
-    match result {
-        Ok(response) => {
-            if !poster.has_text() && !response.text.trim().is_empty() {
-                poster.append_text(&response.text).await;
+            while let Ok(event) = rx.recv().await {
+                if status_activity_event(&event)
+                    && let Some(message_id) = status_id
+                {
+                    status::refresh(
+                        &session_bot,
+                        &status_state,
+                        status::StatusRefreshArgs {
+                            key: &chat_key,
+                            chat: chat_id,
+                            thread: thread_id,
+                            message_id,
+                            session_path: &status_path,
+                            active: true,
+                        },
+                    )
+                    .await;
+                }
+                if matches!(&event, PiEvent::TextDelta { .. }) {
+                    // Text closes a reasoning block that came without an end event.
+                    flush_thinking(&forward_tx, &mut thinking);
+                }
+                let event = match apply_turn_event(&mut pending, event) {
+                    Ok(None) => continue,
+                    Ok(Some(text)) => {
+                        flush_thinking(&forward_tx, &mut thinking);
+                        if !text.trim().is_empty() {
+                            let _ = forward_tx.try_send(TurnUpdate::Text(text));
+                        }
+                        continue;
+                    }
+                    Err(event) => event,
+                };
+                match event {
+                    PiEvent::ThinkingDelta { delta } => {
+                        thinking.push_str(&delta);
+                    }
+                    PiEvent::ThinkingEnd => {
+                        flush_thinking(&forward_tx, &mut thinking);
+                    }
+                    PiEvent::ToolStart {
+                        tool_name,
+                        tool_call_id,
+                        summary,
+                    } => {
+                        flush_thinking(&forward_tx, &mut thinking);
+                        // The execution start enriches the same call with full arguments.
+                        tool_state::start(
+                            &mut tools,
+                            tool_call_id.clone(),
+                            tool_name.clone(),
+                            summary.clone(),
+                        );
+                        let _ = forward_tx.try_send(TurnUpdate::ToolStart {
+                            id: tool_call_id,
+                            name: tool_name,
+                            summary,
+                        });
+                    }
+                    PiEvent::ToolEnd {
+                        tool_call_id,
+                        is_error,
+                        duration_ms,
+                    } => {
+                        // A verdict only comes from the execution event; the streaming one
+                        // closes the same call without one.
+                        if is_error.is_none() {
+                            continue;
+                        }
+                        if let Some(tool) = tools.get_mut(&tool_call_id) {
+                            tool.call.is_error = is_error;
+                            tool.call.duration_ms = duration_ms;
+                        }
+                        let _ = forward_tx.try_send(TurnUpdate::ToolEnd {
+                            id: tool_call_id.clone(),
+                            is_error,
+                            duration_ms,
+                        });
+                        tool_state::finish(&mut tools, &tool_call_id, true);
+                    }
+                    PiEvent::ToolOutput {
+                        tool_call_id,
+                        output,
+                        ..
+                    } => {
+                        tool_state::output(&mut tools, &tool_call_id, &output);
+                        let _ = forward_tx.try_send(TurnUpdate::ToolOutput {
+                            id: tool_call_id,
+                            output,
+                        });
+                    }
+                    PiEvent::Usage { .. } => {
+                        // Could store this for /context command
+                    }
+                    PiEvent::TurnStart | PiEvent::TextDelta { .. } | PiEvent::TurnEnd { .. } => {
+                        unreachable!("answer events are handled before tool dispatch");
+                    }
+                    PiEvent::Error { message } => {
+                        flush_thinking(&forward_tx, &mut thinking);
+                        let pending_text = pending.take_partial();
+                        if !pending_text.trim().is_empty() {
+                            let _ = forward_tx.try_send(TurnUpdate::Text(pending_text));
+                        }
+                        let _ = forward_tx.try_send(TurnUpdate::Error(message));
+                    }
+                }
+            }
+
+            // The channel closed: keep whatever text and reasoning are left for the close.
+            flush_thinking(&forward_tx, &mut thinking);
+            let pending_text = pending.take_partial();
+            if !pending_text.trim().is_empty() {
+                let _ = forward_tx.try_send(TurnUpdate::Text(pending_text));
+            }
+        };
+
+        let (result, ()) = smol::future::zip(
+            session_for_prompt.prompt_streaming_gated(&prompt_owned, tx, &prompt_gate),
+            forward,
+        )
+        .await;
+        match result {
+            Ok(response) => {
+                let _ = update_tx.try_send(TurnUpdate::Finish {
+                    fallback_text: response.text,
+                });
+            }
+            Err(e) => {
+                error!("failed to process prompt: error={}", e);
+                let _ = update_tx.try_send(TurnUpdate::Error(to_friendly_error(&e)));
+                let _ = update_tx.try_send(TurnUpdate::Finish {
+                    fallback_text: String::new(),
+                });
             }
         }
-        Err(e) => {
-            error!("failed to process prompt: error={}", e);
-            poster.append_error(&to_friendly_error(&e)).await;
-        }
-    }
-    poster.close().await;
+    };
 
-    // The turn is over: the answer is out, so compact a large context and bring the status
-    // line up to date, also after a failure.
+    // Prompt production and Telegram printing run as two concurrent tasks.
+    let ((), printer_result) = smol::future::zip(session_task, printer).await;
+
+    // The turn is over: compact a large context and bring the status line up to date.
     finish_turn(bot, state, key, chat_id, thread_id, &session, status_id).await;
 
+    printer_result?;
     Ok(())
 }
 
@@ -756,15 +790,9 @@ pub async fn retry_handler(
     let result = process_prompt(bot, msg, state, &key, &last, prompt_gate).await;
 
     if let Err(e) = result {
-        error!("retry failed: error={}", e);
-        transport::send_in(
-            bot,
-            tg::chat_id(msg),
-            tg::thread_id(msg),
-            format!("❌ {}", to_friendly_error(&e)),
-        )
-        .await
-        .ok();
+        let message = to_friendly_error(&e);
+        error!("retry failed: error={e}");
+        report_error(bot, tg::chat_id(msg), &message).await;
     }
 
     Ok(())

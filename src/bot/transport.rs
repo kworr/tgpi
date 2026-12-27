@@ -35,9 +35,34 @@ fn is_parse_error(err: &ExecuteError) -> bool {
     err.to_string().contains("can't parse entities")
 }
 
+/// Seconds Telegram asked us to wait before retrying a rate-limited call.
+pub(crate) fn retry_after(err: &ExecuteError) -> Option<u64> {
+    match err {
+        ExecuteError::Response(error) => error
+            .retry_after()
+            .or_else(|| (error.error_code() == Some(429)).then_some(1)),
+        _ => None,
+    }
+}
+
+/// Whether Telegram rejected the message because its rich payload is too large.
+pub(crate) fn is_message_too_long(err: &ExecuteError) -> bool {
+    let ExecuteError::Response(error) = err else {
+        return false;
+    };
+    let description = error.description().to_ascii_lowercase();
+    description.contains("message_too_long")
+        || description.contains("message is too long")
+        || description.contains("too long")
+        || description.contains("too many blocks")
+        || description.contains("too many media")
+        || description.contains("too many columns")
+}
+
 /// Build a Telegram client with the shared HTTP routing and timeout policy.
 pub fn client(http: reqwest::Client, token: &str) -> Client {
-    Client::with_http_client(http, token)
+    // The turn printer owns rate-limit backoff and must see 429 responses.
+    Client::with_http_client(http, token).with_max_retries(0)
 }
 
 /// Send one message into the chat, landing in the forum topic when one is set.
@@ -58,14 +83,6 @@ pub struct RichMedia {
     pub file_id: String,
 }
 
-/// A rich message that was delivered, and whether Telegram accepted the rich payload.
-#[derive(Debug)]
-pub struct RichSent {
-    pub message: Message,
-    /// True when Telegram rejected the rich Markdown and the text went out plain.
-    pub plain: bool,
-}
-
 fn rich_message(markdown: &str, media: &[RichMedia]) -> InputRichMessage {
     let message = InputRichMessage::markdown(markdown);
     if media.is_empty() {
@@ -79,70 +96,34 @@ fn rich_message(markdown: &str, media: &[RichMedia]) -> InputRichMessage {
     }))
 }
 
-/// Send one rich Markdown message, falling back to plain text when Telegram rejects it.
+/// Send one rich Markdown message. Telegram rejections are returned as errors.
 pub async fn send_rich(
     bot: &Client,
     chat: ChatId,
     thread: Option<ThreadId>,
     markdown: &str,
     media: &[RichMedia],
-) -> Result<RichSent, ExecuteError> {
+) -> Result<Message, ExecuteError> {
     let mut request = SendRichMessage::new(chat, rich_message(markdown, media));
     if let Some(thread) = thread {
         request = request.with_message_thread_id(thread);
     }
-    match bot.execute(request).await {
-        Ok(message) => Ok(RichSent {
-            message,
-            plain: false,
-        }),
-        Err(error) => {
-            warn!("rich message rejected, retrying as plain text: error={error}");
-            let message = send_in(bot, chat, thread, markdown.to_string()).await?;
-            Ok(RichSent {
-                message,
-                plain: true,
-            })
-        }
-    }
+    bot.execute(request).await
 }
 
-/// Edit a message with rich Markdown, falling back to plain text on rejection.
-///
-/// Returns `Ok(true)` when the edit had to fall back to plain text, so later edits
-/// of the same message stay plain.
+/// Edit a message with rich Markdown. A rejected payload is returned as an error.
 pub async fn edit_rich(
     bot: &Client,
     chat: ChatId,
     message_id: MessageId,
     markdown: &str,
     media: &[RichMedia],
-) -> Result<bool, ExecuteError> {
+) -> Result<(), ExecuteError> {
     let request = EditMessageText::for_chat_message_rich(
         ChatPeerId::from(chat),
         message_id,
         rich_message(markdown, media),
     );
-    match bot.execute(request).await {
-        Ok(_) => Ok(false),
-        Err(error) if is_not_modified(&error) => Ok(false),
-        Err(error) => {
-            warn!("rich edit rejected, retrying as plain text: error={error}");
-            edit_plain(bot, chat, message_id, markdown).await?;
-            Ok(true)
-        }
-    }
-}
-
-/// Edit a message with plain text and no parse mode.
-pub async fn edit_plain(
-    bot: &Client,
-    chat: ChatId,
-    message_id: MessageId,
-    text: &str,
-) -> Result<(), ExecuteError> {
-    let input = InputText::from(text.to_string());
-    let request = EditMessageText::for_chat_message(ChatPeerId::from(chat), message_id, input);
     match bot.execute(request).await {
         Ok(_) => Ok(()),
         Err(error) if is_not_modified(&error) => Ok(()),
@@ -491,24 +472,18 @@ mod tests {
         String::from_utf8_lossy(&request).into_owned()
     }
 
-    async fn spawn_rich_fallback_server() -> (std::net::SocketAddr, smol::Task<Vec<String>>) {
+    async fn spawn_rich_error_server(
+        body: &'static str,
+    ) -> (std::net::SocketAddr, smol::Task<String>) {
         let listener = smol::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("rich listener");
         let address = listener.local_addr().expect("rich address");
         let server = smol::spawn(async move {
-            let mut requests = Vec::new();
-            for index in 0..2 {
-                let (mut stream, _) = listener.accept().await.expect("rich connection");
-                requests.push(read_raw_request(&mut stream).await);
-                let body = if index == 0 {
-                    r#"{"ok":false,"description":"Bad Request: can't parse rich message"}"#
-                } else {
-                    r#"{"ok":true,"result":{"message_id":30,"date":0,"chat":{"type":"group","id":1,"title":"Test"}}}"#
-                };
-                write_json_response(&mut stream, body).await;
-            }
-            requests
+            let (mut stream, _) = listener.accept().await.expect("rich connection");
+            let request = read_raw_request(&mut stream).await;
+            write_json_response(&mut stream, body).await;
+            request
         });
         (address, server)
     }
@@ -638,36 +613,80 @@ mod tests {
         }));
     }
 
-
     #[test]
-    fn send_rich_falls_back_to_plain_text() {
+    fn send_rich_propagates_rejection_without_plain_fallback() {
         smol::block_on(async_compat::Compat::new(async {
-            let (address, server) = spawn_rich_fallback_server().await;
+            let (address, server) = spawn_rich_error_server(
+                r#"{"ok":false,"description":"Bad Request: can't parse rich message","error_code":400}"#,
+            )
+            .await;
             let bot = edit_client(address);
 
-            let sent = send_rich(&bot, 1, Some(20), "**hi**", &[]).await.expect("send");
-            let requests = server.await;
-            assert!(sent.plain, "plain fallback must be reported");
-            assert_eq!(sent.message.id, 30);
-            assert!(requests[0].contains("sendRichMessage"), "{}", requests[0]);
-            assert!(requests[1].contains("sendMessage"), "{}", requests[1]);
-            assert!(requests[1].contains("**hi**"), "{}", requests[1]);
-            assert!(!requests[1].contains("parse_mode"), "{}", requests[1]);
+            let error = send_rich(&bot, 1, Some(20), "**hi**", &[])
+                .await
+                .expect_err("rich rejection must propagate");
+            let request = server.await;
+            assert!(request.contains("sendRichMessage"), "{request}");
+            assert!(!request.contains("sendMessage"), "{request}");
+            assert!(!is_message_too_long(&error));
         }));
     }
 
     #[test]
-    fn edit_rich_falls_back_to_plain_text() {
+    fn edit_rich_propagates_rejection_without_plain_fallback() {
         smol::block_on(async_compat::Compat::new(async {
-            let (address, server) = spawn_rich_fallback_server().await;
+            let (address, server) = spawn_rich_error_server(
+                r#"{"ok":false,"description":"Bad Request: can't parse rich message","error_code":400}"#,
+            )
+            .await;
             let bot = edit_client(address);
 
-            let plain = edit_rich(&bot, 1, 10, "**hi**", &[]).await.expect("edit");
-            let requests = server.await;
-            assert!(plain, "plain fallback must be reported");
-            assert!(requests[0].contains("editMessageText"), "{}", requests[0]);
-            assert!(requests[1].contains("**hi**"), "{}", requests[1]);
-            assert!(!requests[1].contains("parse_mode"), "{}", requests[1]);
+            edit_rich(&bot, 1, 10, "**hi**", &[])
+                .await
+                .expect_err("rich rejection must propagate");
+            let request = server.await;
+            assert!(request.contains("editMessageText"), "{request}");
+            assert!(request.contains("rich_message"), "{request}");
+        }));
+    }
+
+    #[test]
+    fn rich_error_classification_recognizes_rate_limit_and_size() {
+        smol::block_on(async_compat::Compat::new(async {
+            let (address, server) = spawn_rich_error_server(
+                r#"{"ok":false,"description":"Too Many Requests: retry after 7","error_code":429,"parameters":{"retry_after":7}}"#,
+            )
+            .await;
+            let bot = edit_client(address);
+            let error = send_rich(&bot, 1, None, "hi", &[])
+                .await
+                .expect_err("rate limit must propagate");
+            let _ = server.await;
+            assert_eq!(retry_after(&error), Some(7));
+            assert!(!is_message_too_long(&error));
+
+            let (address, server) = spawn_rich_error_server(
+                r#"{"ok":false,"description":"Too Many Requests","error_code":429}"#,
+            )
+            .await;
+            let bot = edit_client(address);
+            let error = send_rich(&bot, 1, None, "hi", &[])
+                .await
+                .expect_err("rate limit must propagate");
+            let _ = server.await;
+            assert_eq!(retry_after(&error), Some(1));
+
+            let (address, server) = spawn_rich_error_server(
+                r#"{"ok":false,"description":"Bad Request: MESSAGE_TOO_LONG","error_code":400}"#,
+            )
+            .await;
+            let bot = edit_client(address);
+            let error = send_rich(&bot, 1, None, "hi", &[])
+                .await
+                .expect_err("size error must propagate");
+            let _ = server.await;
+            assert!(is_message_too_long(&error));
+            assert_eq!(retry_after(&error), None);
         }));
     }
 
