@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 use regex::{Regex, RegexBuilder};
 
-use crate::error::TgpiError;
+use crate::error::{Result, fail};
 
 /// Escape HTML special characters for Telegram messages.
 pub fn escape_html(text: &str) -> String {
@@ -30,9 +30,9 @@ pub static RE_CLOSING: LazyLock<Regex> = LazyLock::new(|| {
 /// Closing `pre` and `code` tags are rejected instead of being silently
 /// normalized. Other HTML special characters are escaped so the input remains
 /// literal when it is placed inside a Telegram HTML block.
-pub fn validate<'a>(text: &'a str) -> Result<Cow<'a, str>, TgpiError> {
+pub fn validate<'a>(text: &'a str) -> Result<Cow<'a, str>> {
     if RE_CLOSING.is_match(text) {
-        return Err(TgpiError::InvalidMessage(
+        return Err(fail(
             "Text contains a Telegram closing tag (e.g., </pre>, </code>).".to_string(),
         ));
     }
@@ -48,7 +48,7 @@ pub fn validate<'a>(text: &'a str) -> Result<Cow<'a, str>, TgpiError> {
 ///
 /// Validation happens before adding the `<pre>` wrapper, so a closing tag in
 /// the input is reported as an error rather than hidden by escaping it.
-pub fn preformatted(text: &str) -> Result<String, TgpiError> {
+pub fn preformatted(text: &str) -> Result<String> {
     Ok(format!("<pre>{}</pre>", validate(text)?))
 }
 

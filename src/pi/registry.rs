@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 
 use crate::config::TgpiConfig;
 use crate::conversation::GENERAL_THREAD_ID;
-use crate::error::{Result, TgpiError};
+use crate::error::{Result, pi_session};
 use crate::pi::rpc_session::RpcSession;
 use crate::pi::session::{PiSession, SessionContext, SessionInfo};
 use crate::store::ChatStore;
@@ -20,12 +20,16 @@ pub(crate) type SessionFactory = dyn Fn(
     + Send
     + Sync;
 
-fn general_session_error() -> TgpiError {
-    TgpiError::PiSession("General topic cannot own a session".to_string())
+fn general_session_error() -> stacked_errors::Error {
+    pi_session("General topic cannot own a session")
 }
 
-fn actor_only_error() -> TgpiError {
-    TgpiError::PiSession("Session creation is restricted to the conversation actor".to_string())
+fn is_general_context(ctx: &SessionContext) -> bool {
+    ctx.chat_id < 0 && ctx.message_thread_id == GENERAL_THREAD_ID
+}
+
+fn actor_only_error() -> stacked_errors::Error {
+    pi_session("Session creation is restricted to the conversation actor")
 }
 
 #[derive(Default)]
@@ -97,7 +101,7 @@ async fn ensure_path_available(
     path: &std::path::Path,
 ) -> Result<()> {
     if store.session_path_conflict(path, &ctx.to_string()).await {
-        return Err(TgpiError::PiSession(format!(
+        return Err(pi_session(format!(
             "Session is bound to another topic: {}",
             path.display()
         )));
@@ -207,7 +211,7 @@ impl SessionRegistry {
 
     /// Get an existing session or create a new one for the given context.
     pub async fn get_or_create(&self, ctx: &SessionContext) -> Result<Arc<dyn PiSession>> {
-        if ctx.message_thread_id == GENERAL_THREAD_ID {
+        if is_general_context(ctx) {
             return Err(general_session_error());
         }
         if !self.creation_allowed {
@@ -263,7 +267,7 @@ impl SessionRegistry {
 
     /// Get an existing session without creating one.
     pub async fn get(&self, ctx: &SessionContext) -> Option<Arc<dyn PiSession>> {
-        if ctx.message_thread_id == GENERAL_THREAD_ID || !self.creation_allowed {
+        if is_general_context(ctx) || !self.creation_allowed {
             return None;
         }
         self.inner.read().await.sessions.get(ctx).cloned()
@@ -283,7 +287,7 @@ impl SessionRegistry {
     /// restoring the chat's previous stored session. The per-chat initialization
     /// lock prevents a concurrent lookup from reinserting the old session.
     pub async fn create_new(&self, ctx: &SessionContext) -> Result<Arc<dyn PiSession>> {
-        if ctx.message_thread_id == GENERAL_THREAD_ID {
+        if is_general_context(ctx) {
             return Err(general_session_error());
         }
         if !self.creation_allowed {
@@ -313,7 +317,7 @@ impl SessionRegistry {
 
     /// Dispose and remove a session. Failed disposal retains the owner for retry.
     pub async fn remove(&self, ctx: &SessionContext) -> Result<()> {
-        if ctx.message_thread_id == GENERAL_THREAD_ID || !self.creation_allowed {
+        if is_general_context(ctx) || !self.creation_allowed {
             return Ok(());
         }
         let initializing = self.initialization_lock(ctx).await;
@@ -405,7 +409,7 @@ mod tests {
                     .expect("call log")
                     .push((ctx.chat_id, bootstrap.clone()));
                 if fail {
-                    return Err(crate::error::TgpiError::PiProcess(
+                    return Err(crate::error::pi_process(
                         "recorded factory failure".to_string(),
                     ));
                 }
@@ -473,7 +477,7 @@ mod tests {
         let second = prototype.fork();
 
         smol::block_on(async {
-            first
+            let _ = first
                 .get_or_create(&SessionContext {
                     chat_id: 1,
                     message_thread_id: 20,
@@ -481,7 +485,7 @@ mod tests {
                 .await
                 .err()
                 .expect("first creation must fail");
-            second
+            let _ = second
                 .get_or_create(&SessionContext {
                     chat_id: 2,
                     message_thread_id: 20,
@@ -595,7 +599,7 @@ mod tests {
             let calls = factory_calls.clone();
             Box::pin(async move {
                 calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Err(crate::error::TgpiError::PiProcess(
+                Err(crate::error::pi_process(
                     "unexpected factory call".to_string(),
                 ))
             })
@@ -603,12 +607,12 @@ mod tests {
         let registry =
             SessionRegistry::with_factory(test_config(dir.path()), store.clone(), factory);
         let general = SessionContext {
-            chat_id: 1,
+            chat_id: -1001,
             message_thread_id: crate::conversation::GENERAL_THREAD_ID,
         };
 
         smol::block_on(async {
-            for key in ["1", "1::1"] {
+            for key in ["-1001", "-1001::1"] {
                 store
                     .update(key, |chat| {
                         chat.session_path = Some(session_path.clone());

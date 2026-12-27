@@ -1,3 +1,4 @@
+use stacked_errors::StackableErr;
 use tgbot::api::Client;
 use tgbot::types::Message;
 
@@ -25,7 +26,8 @@ pub async fn cmd_tree(
                 tg::thread_id(msg),
                 format!("❌ Session error: {e}"),
             )
-            .await?;
+            .await
+            .stack()?;
             return Ok(());
         }
     };
@@ -43,7 +45,8 @@ pub async fn cmd_tree(
             tg::thread_id(msg),
             "🌳 No sessions found for this workspace.",
         )
-        .await?;
+        .await
+        .stack()?;
         return Ok(());
     }
 
@@ -65,7 +68,8 @@ pub async fn cmd_tree(
             tg::thread_id(msg),
             "🌳 No session data found.",
         )
-        .await?;
+        .await
+        .stack()?;
         return Ok(());
     }
 
@@ -81,7 +85,8 @@ pub async fn cmd_tree(
         Some(msg.id),
         &text,
     )
-    .await?;
+    .await
+    .stack()?;
 
     Ok(())
 }
@@ -104,7 +109,8 @@ pub async fn cmd_branch(
             tg::thread_id(msg),
             "🌿 Usage: /branch <entry-id>\n\nUse /tree to see available entries.",
         )
-        .await?;
+        .await
+        .stack()?;
         return Ok(());
     }
 
@@ -118,7 +124,8 @@ pub async fn cmd_branch(
         tg::thread_id(msg),
         "🌿 Branch navigation — coming soon.",
     )
-    .await?;
+    .await
+    .stack()?;
 
     Ok(())
 }
@@ -140,7 +147,8 @@ pub async fn cmd_label(
             tg::thread_id(msg),
             "🏷️ Usage: /label <entry-id> <name>\n\nUse /tree to see available entries.",
         )
-        .await?;
+        .await
+        .stack()?;
         return Ok(());
     }
 
@@ -151,7 +159,8 @@ pub async fn cmd_label(
             tg::thread_id(msg),
             "🏷️ Usage: /label <entry-id> <name>",
         )
-        .await?;
+        .await
+        .stack()?;
         return Ok(());
     }
 
@@ -165,7 +174,8 @@ pub async fn cmd_label(
         tg::thread_id(msg),
         "🏷️ Tree labeling — coming soon.",
     )
-    .await?;
+    .await
+    .stack()?;
 
     Ok(())
 }

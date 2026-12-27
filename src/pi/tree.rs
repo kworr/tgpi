@@ -1,9 +1,10 @@
+use stacked_errors::StackableErr;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-use crate::error::{Result, TgpiError};
+use crate::error::Result;
 
 /// A single entry from a session JSONL file.
 #[derive(Debug, Clone, Deserialize)]
@@ -167,8 +168,9 @@ fn truncate(s: &str, max_len: usize) -> String {
 
 /// Parse a session JSONL file into a list of entries.
 pub fn parse_session_jsonl(path: &Path) -> Result<Vec<SessionEntry>> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| TgpiError::PiSession(format!("failed to read session file: {e}")))?;
+    let content = std::fs::read_to_string(path).stack_err(crate::error::PiSessionError(
+        format!("failed to read session file: {}", path.display()),
+    ))?;
 
     let mut entries = Vec::new();
     for line in content.lines() {

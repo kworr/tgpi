@@ -1,3 +1,4 @@
+use stacked_errors::StackableErr;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -16,7 +17,6 @@ use crate::bot::tool_state::{self, ToolStateGuard, ToolStateStore};
 use crate::bot::transport::{self, ChatId, MessageId, ThreadId};
 use crate::bot::turn::{TurnPrinter, TurnUpdate};
 use crate::config::TgpiConfig;
-use crate::conversation::GENERAL_THREAD_ID;
 use crate::error::to_friendly_error;
 use crate::format::escape_html;
 use crate::pi::registry::SessionRegistry;
@@ -42,20 +42,22 @@ pub struct HandlerState {
     pub bot_username: Option<String>,
 }
 
-/// Report a turn error to #General; if that fails, write it to the log.
-pub(crate) async fn report_error(bot: &Client, chat_id: ChatId, message: &str) {
-    if let Err(error) = transport::send_error(
-        bot,
-        chat_id,
-        transport::thread_field(GENERAL_THREAD_ID),
-        &format!("❌ {message}"),
-    )
-    .await
-    {
-        error!(
-            "failed to report error to General: chat_id={chat_id} error={error} original={message}"
-        );
+/// Post an error into its originating thread first, then write the same
+/// stacked_errors report to the log.
+pub(crate) async fn report_error(
+    bot: &Client,
+    chat_id: ChatId,
+    thread: Option<ThreadId>,
+    err: &stacked_errors::Error,
+) -> std::result::Result<(), stacked_errors::Error> {
+    let text = format!("❌ {}", to_friendly_error(err));
+    let sent = transport::send_error(bot, chat_id, thread, &text).await;
+    error!("{text}");
+    if let Err(send_error) = sent {
+        error!("failed to report error to Telegram: chat_id={chat_id} error={send_error}");
+        return Err(send_error);
     }
+    Ok(())
 }
 
 /// Teloxide endpoint: handle plain text messages (not commands).
@@ -85,9 +87,7 @@ pub async fn text_handler(
     let result = process_prompt(bot, msg, state, &key, &prompt_text, prompt_gate).await;
 
     if let Err(e) = result {
-        let message = to_friendly_error(&e);
-        error!("failed to process prompt: error={e}");
-        report_error(bot, tg::chat_id(msg), &message).await;
+        let _ = report_error(bot, tg::chat_id(msg), tg::thread_id(msg), &e).await;
     }
 
     Ok(())
@@ -104,11 +104,11 @@ async fn download_with_retry(client: &reqwest::Client, url: &str) -> crate::erro
             Ok(resp) => match resp.bytes().await {
                 Ok(b) => return Ok(b.to_vec()),
                 Err(e) => {
-                    last_err = Some(e.into());
+                    last_err = Some(stacked_errors::Error::from_err(e));
                 }
             },
             Err(e) => {
-                last_err = Some(e.into());
+                last_err = Some(stacked_errors::Error::from_err(e));
             }
         }
 
@@ -126,13 +126,10 @@ async fn download_with_retry(client: &reqwest::Client, url: &str) -> crate::erro
     Err(last_err.unwrap())
 }
 
-fn telegram_file_url(
-    bot_token: &str,
-    path: Option<String>,
-) -> crate::error::Result<String> {
-    let path = path.ok_or_else(|| {
-        crate::error::TgpiError::Telegram("GetFile returned no file path".to_string())
-    })?;
+fn telegram_file_url(bot_token: &str, path: Option<String>) -> crate::error::Result<String> {
+    let path = path
+        .ok_or_else(|| crate::error::fail("GetFile returned no file path"))
+        .stack()?;
     Ok(format!(
         "https://api.telegram.org/file/bot{bot_token}/{path}"
     ))
@@ -143,7 +140,7 @@ pub(crate) async fn download_telegram_file(
     state: &HandlerState,
     file_id: &str,
 ) -> crate::error::Result<Vec<u8>> {
-    let tg_file = bot.execute(GetFile::new(file_id)).await?;
+    let tg_file = bot.execute(GetFile::new(file_id)).await.stack()?;
     let url = telegram_file_url(&state.config.telegram_bot_token, tg_file.file_path)?;
     download_with_retry(&state.http, &url).await
 }
@@ -163,7 +160,8 @@ pub async fn voice_handler(
         tg::thread_id(msg),
         "🎙️ Downloading voice message...",
     )
-    .await?;
+    .await
+    .stack()?;
 
     // Download the voice/audio file
     let file_id = if let Some(id) = tg::voice_file_id(msg) {
@@ -186,26 +184,20 @@ pub async fn voice_handler(
     let resp = match download_telegram_file(bot, state, &file_id).await {
         Ok(b) => b,
         Err(e) => {
-            transport::edit_text(
-                bot,
-                tg::chat_id(msg),
-                status_msg.id,
-                &format!("❌ Download failed: {e}"),
-            )
-            .await
-            .ok();
+            let text = format!("❌ Download failed: {e}");
+            transport::edit_text(bot, tg::chat_id(msg), status_msg.id, &text)
+                .await
+                .ok();
+            error!("{text}");
             return Ok(());
         }
     };
     if let Err(e) = temp_file.write(&resp).await {
-        transport::edit_text(
-            bot,
-            tg::chat_id(msg),
-            status_msg.id,
-            &format!("❌ File write failed: {e}"),
-        )
-        .await
-        .ok();
+        let text = format!("❌ File write failed: {e}");
+        transport::edit_text(bot, tg::chat_id(msg), status_msg.id, &text)
+            .await
+            .ok();
+        error!("{text}");
         return Ok(());
     }
 
@@ -246,21 +238,15 @@ pub async fn voice_handler(
                 process_prompt(bot, msg, state, &key, &transcript.text, prompt_gate).await;
 
             if let Err(e) = result {
-                let message = to_friendly_error(&e);
-                error!("failed to process voice prompt: error={e}");
-                report_error(bot, tg::chat_id(msg), &message).await;
+                let _ = report_error(bot, tg::chat_id(msg), tg::thread_id(msg), &e).await;
             }
         }
         Err(e) => {
-            error!("transcription failed: error={}", e);
-            transport::edit_text(
-                bot,
-                tg::chat_id(msg),
-                status_msg.id,
-                &format!("❌ Transcription failed: {e}"),
-            )
-            .await
-            .ok();
+            let text = format!("❌ Transcription failed: {e}");
+            transport::edit_text(bot, tg::chat_id(msg), status_msg.id, &text)
+                .await
+                .ok();
+            error!("{text}");
         }
     }
 
@@ -294,7 +280,8 @@ pub async fn photo_handler(
             tg::thread_id(msg),
             "❌ No image found.",
         )
-        .await?;
+        .await
+        .stack()?;
         return Ok(());
     };
 
@@ -326,19 +313,21 @@ pub async fn photo_handler(
         let resp = match download_telegram_file(&work_bot, &work_state, &work_file_id).await {
             Ok(bytes) => bytes,
             Err(e) => {
-                let _ = update_tx.try_send(TurnUpdate::Error(format!("Download failed: {e}")));
+                let text = format!("Download failed: {e}");
+                let _ = update_tx.try_send(TurnUpdate::Error(text.clone()));
                 let _ = update_tx.try_send(TurnUpdate::Finish {
                     fallback_text: String::new(),
                 });
-                return None;
+                return (None, Some(text));
             }
         };
         if let Err(e) = temp_file.write(&resp).await {
-            let _ = update_tx.try_send(TurnUpdate::Error(format!("File write failed: {e}")));
+            let text = format!("File write failed: {e}");
+            let _ = update_tx.try_send(TurnUpdate::Error(text.clone()));
             let _ = update_tx.try_send(TurnUpdate::Finish {
                 fallback_text: String::new(),
             });
-            return None;
+            return (None, Some(text));
         }
         info!("photo file downloaded: path={}", img_path.display());
 
@@ -354,12 +343,13 @@ pub async fn photo_handler(
         let session = match work_state.sessions.get_or_create(&ctx).await {
             Ok(session) => session,
             Err(e) => {
-                let _ = update_tx.try_send(TurnUpdate::Error(format!("Session error: {e}")));
+                let text = format!("Session error: {e}");
+                let _ = update_tx.try_send(TurnUpdate::Error(text.clone()));
                 let _ = update_tx.try_send(TurnUpdate::Finish {
                     fallback_text: String::new(),
                 });
                 smol::fs::remove_file(&img_path).await.ok();
-                return None;
+                return (None, Some(text));
             }
         };
 
@@ -381,6 +371,7 @@ pub async fn photo_handler(
 
         smol::fs::remove_file(&img_path).await.ok();
 
+        let mut work_error = None;
         match result {
             Ok(response) => {
                 if !response.text.trim().is_empty() {
@@ -388,24 +379,26 @@ pub async fn photo_handler(
                 }
             }
             Err(e) => {
-                error!("failed to process image prompt: error={}", e);
-                let _ = update_tx.try_send(TurnUpdate::Error(to_friendly_error(&e)));
+                let text = to_friendly_error(&e);
+                let _ = update_tx.try_send(TurnUpdate::Error(text.clone()));
+                work_error = Some(text);
             }
         }
         let _ = update_tx.try_send(TurnUpdate::Finish {
             fallback_text: String::new(),
         });
-        Some((session, status_id))
+        (Some((session, status_id)), work_error)
     };
 
-    let (work_result, printer_result) = smol::future::zip(work, printer).await;
+    let ((work_result, work_error), printer_result) = smol::future::zip(work, printer).await;
     if let Some((session, status_id)) = work_result {
         finish_turn(bot, state, &key, chat_id, thread_id, &session, status_id).await;
     }
+    if let Some(text) = work_error {
+        error!("failed to process image prompt: {text}");
+    }
     if let Err(error) = printer_result {
-        let message = to_friendly_error(&error);
-        error!("failed to print image prompt: error={error}");
-        report_error(bot, chat_id, &message).await;
+        let _ = report_error(bot, chat_id, thread_id, &error).await;
     }
 
     Ok(())
@@ -667,23 +660,27 @@ async fn process_prompt(
                 let _ = update_tx.try_send(TurnUpdate::Finish {
                     fallback_text: response.text,
                 });
+                None
             }
             Err(e) => {
-                error!("failed to process prompt: error={}", e);
                 let _ = update_tx.try_send(TurnUpdate::Error(to_friendly_error(&e)));
                 let _ = update_tx.try_send(TurnUpdate::Finish {
                     fallback_text: String::new(),
                 });
+                Some(e)
             }
         }
     };
 
     // Prompt production and Telegram printing run as two concurrent tasks.
-    let ((), printer_result) = smol::future::zip(session_task, printer).await;
+    let (prompt_error, printer_result) = smol::future::zip(session_task, printer).await;
 
     // The turn is over: compact a large context and bring the status line up to date.
     finish_turn(bot, state, key, chat_id, thread_id, &session, status_id).await;
 
+    if let Some(error) = prompt_error {
+        error!("failed to process prompt: {}", to_friendly_error(&error));
+    }
     printer_result?;
     Ok(())
 }
@@ -761,7 +758,8 @@ pub async fn abort_handler(bot: &Client, msg: &Message) -> crate::error::Result<
         tg::thread_id(msg),
         "Nothing to abort.",
     )
-    .await?;
+    .await
+    .stack()?;
     Ok(())
 }
 
@@ -781,7 +779,8 @@ pub async fn retry_handler(
             tg::thread_id(msg),
             "No previous prompt to retry.",
         )
-        .await?;
+        .await
+        .stack()?;
         return Ok(());
     };
 
@@ -790,9 +789,7 @@ pub async fn retry_handler(
     let result = process_prompt(bot, msg, state, &key, &last, prompt_gate).await;
 
     if let Err(e) = result {
-        let message = to_friendly_error(&e);
-        error!("retry failed: error={e}");
-        report_error(bot, tg::chat_id(msg), &message).await;
+        let _ = report_error(bot, tg::chat_id(msg), tg::thread_id(msg), &e).await;
     }
 
     Ok(())

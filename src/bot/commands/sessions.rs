@@ -1,3 +1,4 @@
+use stacked_errors::StackableErr;
 use tgbot::api::Client;
 use tgbot::types::Message;
 
@@ -46,7 +47,8 @@ pub async fn cmd_clear(
                         info.workspace.display()
                     ),
                 )
-                .await?;
+                .await
+                .stack()?;
             }
         }
         Err(e) => {
@@ -56,7 +58,8 @@ pub async fn cmd_clear(
                 tg::thread_id(msg),
                 &format!("❌ Failed to create session: {e}"),
             )
-            .await?;
+            .await
+            .stack()?;
         }
     }
 
@@ -78,7 +81,8 @@ pub async fn cmd_sessions(
             tg::thread_id(msg),
             "No active sessions.",
         )
-        .await?;
+        .await
+        .stack()?;
         return Ok(());
     }
 
@@ -92,7 +96,9 @@ pub async fn cmd_sessions(
         ));
     }
 
-    transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), text).await?;
+    transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), text)
+        .await
+        .stack()?;
 
     Ok(())
 }
@@ -115,7 +121,8 @@ pub async fn cmd_handback(
                 tg::thread_id(msg),
                 &format!("❌ Session error: {e}"),
             )
-            .await?;
+            .await
+            .stack()?;
             return Ok(());
         }
     };
@@ -129,7 +136,9 @@ pub async fn cmd_handback(
         info.session_path.display(),
     );
 
-    transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), text).await?;
+    transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), text)
+        .await
+        .stack()?;
 
     Ok(())
 }

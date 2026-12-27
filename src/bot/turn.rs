@@ -15,7 +15,7 @@ use tgbot::api::{Client, ExecuteError};
 use crate::bot::progress::{self, ToolCall};
 use crate::bot::transport::{self, ChatId, MessageId, RichMedia, ThreadId};
 use crate::config::ToolVerbosity;
-use crate::error::{Result, TgpiError};
+use crate::error::{Result, fail};
 
 /// Telegram rich message text limit (UTF-8 characters).
 pub(crate) const RICH_CHAR_LIMIT: usize = 32_768;
@@ -75,7 +75,7 @@ fn render_tool(call: &ToolCall, tail: &[String], verbosity: ToolVerbosity) -> St
     if body.is_empty() {
         summary
     } else {
-        format!("<details>\n<summary>{summary}</summary>\n\n{body}\n\n</details>")
+        format!("<details><summary>{summary}</summary>\n\n{body}\n\n</details>")
     }
 }
 
@@ -86,7 +86,7 @@ fn render_part(part: &TurnPart, verbosity: ToolVerbosity) -> String {
             if text.is_empty() {
                 String::new()
             } else {
-                format!("<details>\n<summary>💭 Thinking</summary>\n\n{text}\n\n</details>")
+                format!("<details><summary>💭 Thinking</summary>\n\n{text}\n\n</details>")
             }
         }
         TurnPart::Tool { call, tail } => render_tool(call, tail, verbosity),
@@ -1043,7 +1043,7 @@ impl TurnState {
 enum CallError {
     RetryAfter(Duration),
     TooLong,
-    Fatal(TgpiError),
+    Fatal(stacked_errors::Error),
 }
 
 fn classify(error: ExecuteError) -> CallError {
@@ -1053,12 +1053,12 @@ fn classify(error: ExecuteError) -> CallError {
     if transport::is_message_too_long(&error) {
         return CallError::TooLong;
     }
-    CallError::Fatal(error.into())
+    CallError::Fatal(stacked_errors::Error::from_err(error))
 }
 
 enum FlushError {
     RetryAfter(Duration),
-    Fatal(TgpiError),
+    Fatal(stacked_errors::Error),
 }
 
 /// Prints one turn's updates as rich Telegram messages.
@@ -1310,7 +1310,7 @@ impl TurnPrinter {
         chunks: Vec<u64>,
     ) -> std::result::Result<(), FlushError> {
         if chunks.len() <= 1 {
-            return Err(FlushError::Fatal(TgpiError::Telegram(
+            return Err(FlushError::Fatal(fail(
                 "rich message chunk does not fit a new message".to_string(),
             )));
         }
@@ -1330,7 +1330,7 @@ impl TurnPrinter {
                 CallError::RetryAfter(delay) => return Err(FlushError::RetryAfter(delay)),
                 CallError::Fatal(error) => return Err(FlushError::Fatal(error)),
                 CallError::TooLong => {
-                    return Err(FlushError::Fatal(TgpiError::Telegram(
+                    return Err(FlushError::Fatal(fail(
                         "rich message chunk does not fit a new message".to_string(),
                     )));
                 }
@@ -1451,8 +1451,8 @@ mod tests {
             TurnPart::Text("**answer**".to_string()),
         ];
         let rendered = render_parts(&parts, ToolVerbosity::Summary);
-        assert!(rendered.contains("<details>\n<summary>💭 Thinking</summary>"));
-        assert!(rendered.contains("<details>\n<summary>🔧 bash</summary>"));
+        assert!(rendered.contains("<details><summary>💭 Thinking</summary>"));
+        assert!(rendered.contains("<details><summary>🔧 bash</summary>"));
         assert!(rendered.contains("```\ncargo test\n```"));
         assert!(rendered.ends_with("**answer**"));
     }
@@ -1510,7 +1510,7 @@ mod tests {
     #[test]
     fn details_wrapper_is_reopened_when_split() {
         let markdown = format!(
-            "<details>\n<summary>💭 Thinking</summary>\n\n{}\n\n</details>",
+            "<details><summary>💭 Thinking</summary>\n\n{}\n\n</details>",
             (0..6)
                 .map(|index| format!("paragraph {index}"))
                 .collect::<Vec<_>>()

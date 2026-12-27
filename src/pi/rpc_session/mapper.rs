@@ -1,6 +1,7 @@
 use serde_json::Value;
+use stacked_errors::StackableErr;
 
-use crate::error::{Result, TgpiError};
+use crate::error::{Result, pi_session};
 use crate::pi::cli_session::{
     AssistantMessageEvent, JsonEvent, JsonMessage, message_error, message_text, tool_result_text,
     tool_summary,
@@ -26,8 +27,9 @@ impl EventMapper {
             self.last_answer = text.clone();
             return Ok(vec![PiEvent::TurnEnd { text }]);
         }
-        let event = serde_json::from_value::<JsonEvent>(record)
-            .map_err(|error| TgpiError::PiProcess(format!("Invalid RPC event: {error}")))?;
+        let event = serde_json::from_value::<JsonEvent>(record).stack_err(
+            crate::error::PiProcessError("Invalid RPC event".to_string()),
+        )?;
         Ok(self.map_json(event))
     }
 
@@ -166,7 +168,7 @@ impl EventMapper {
 
     pub(super) fn into_result(self) -> Result<PromptResponse> {
         if let Some(message) = self.stream_error {
-            return Err(TgpiError::PiSession(message));
+            return Err(pi_session(message));
         }
         Ok(PromptResponse {
             text: self.last_answer,

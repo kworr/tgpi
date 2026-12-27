@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 use tgbot::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 
-use crate::error::TgpiError;
+use crate::error::{Result, fail};
+use stacked_errors::StackableErr;
 use crate::pi::cli_session::ModelInfo;
 
 /// Models shown on one picker page.
@@ -41,17 +42,16 @@ impl ModelCallback {
         Self::Refresh(CALLBACK_VERSION, generation)
     }
 
-    pub fn encode(&self) -> Result<String, TgpiError> {
+    pub fn encode(&self) -> Result<String> {
         if self.version() != CALLBACK_VERSION {
-            return Err(TgpiError::InvalidMessage("unsupported callback version".into()));
+            return Err(fail("unsupported callback version"));
         }
-        let encoded = toml::to_string(self)
-            .map_err(|e| TgpiError::InvalidMessage(format!("cannot encode callback: {e}")))?;
+        let encoded = toml::to_string(self).stack_err("cannot encode callback")?;
         if encoded.is_empty() {
-            return Err(TgpiError::InvalidMessage("callback data is empty".into()));
+            return Err(fail("callback data is empty"));
         }
         if encoded.len() > MAX_CALLBACK_DATA_LEN {
-            return Err(TgpiError::InvalidMessage(format!(
+            return Err(fail(format!(
                 "callback data is {} bytes, limit is {MAX_CALLBACK_DATA_LEN}",
                 encoded.len()
             )));
@@ -59,16 +59,15 @@ impl ModelCallback {
         Ok(encoded)
     }
 
-    pub fn decode(data: &str) -> Result<Self, TgpiError> {
+    pub fn decode(data: &str) -> Result<Self> {
         if data.is_empty() || data.len() > MAX_CALLBACK_DATA_LEN {
-            return Err(TgpiError::InvalidMessage(format!(
+            return Err(fail(format!(
                 "callback data length must be 1..={MAX_CALLBACK_DATA_LEN} bytes"
             )));
         }
-        let callback: Self = toml::from_str(data)
-            .map_err(|e| TgpiError::InvalidMessage(format!("invalid callback: {e}")))?;
+        let callback: Self = toml::from_str(data).stack_err("invalid callback")?;
         if callback.version() != CALLBACK_VERSION {
-            return Err(TgpiError::InvalidMessage("unsupported callback version".into()));
+            return Err(fail("unsupported callback version"));
         }
         Ok(callback)
     }
@@ -116,7 +115,7 @@ pub fn model_keyboard(
     total_pages: usize,
     current: &str,
     generation: u64,
-) -> Result<InlineKeyboardMarkup, TgpiError> {
+) -> Result<InlineKeyboardMarkup> {
     let mut rows = models
         .iter()
         .map(|model| {
@@ -129,7 +128,7 @@ pub fn model_keyboard(
             let callback = ModelCallback::pick(id).encode()?;
             Ok(vec![InlineKeyboardButton::for_callback_data(label, callback)])
         })
-        .collect::<Result<Vec<_>, TgpiError>>()?;
+        .collect::<Result<Vec<_>>>()?;
 
     let back = page.saturating_sub(1);
     let next = (page + 1).min(total_pages - 1);

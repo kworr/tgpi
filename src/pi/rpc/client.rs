@@ -1,3 +1,4 @@
+use stacked_errors::StackableErr;
 use std::collections::HashMap;
 use std::io;
 use std::process::{ExitStatus, Stdio};
@@ -12,7 +13,7 @@ use smol::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use smol::process::{Child, ChildStderr, ChildStdin, ChildStdout};
 use smol::stream::StreamExt;
 
-use crate::error::{Result, TgpiError};
+use crate::error::{Result, pi_process, pi_session};
 use crate::pi::process as process_utils;
 use crate::pi::session::PromptGate;
 
@@ -106,7 +107,7 @@ async fn write_requests(
             } => {
                 if !state.start() {
                     result
-                        .send(Err(TgpiError::PiProcess(
+                        .send(Err(pi_process(
                             "pi RPC request cancelled before write".to_string(),
                         )))
                         .await
@@ -121,15 +122,11 @@ async fn write_requests(
                 if outcome.is_ok() {
                     state.finish();
                 }
-                let outcome = outcome.map_err(|error| {
-                    let message = shared.request_error().unwrap_or_else(|| {
-                        format!(
-                            "pi RPC stdin is not writable: {error}. Stderr: {}",
-                            shared.stderr()
-                        )
-                    });
-                    TgpiError::PiProcess(message)
-                });
+                let outcome = outcome.stack_err(crate::error::PiProcessError(
+                    shared.request_error().unwrap_or_else(|| {
+                        format!("pi RPC stdin is not writable. Stderr: {}", shared.stderr())
+                    }),
+                ));
                 let failed = outcome.is_err();
                 result.send(outcome).await.ok();
                 if failed {
@@ -297,18 +294,20 @@ impl RpcClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = command.spawn().map_err(|error| {
-            TgpiError::PiProcess(format!("failed to spawn pi RPC: {error}"))
-        })?;
+        let mut child = command
+            .spawn()
+            .stack_err(crate::error::PiProcessError(
+                "failed to spawn pi RPC".to_string(),
+            ))?;
         let stdin = child.stdin.take().ok_or_else(|| {
-            TgpiError::PiProcess("pi RPC did not provide stdin".to_string())
-        })?;
+            pi_process("pi RPC did not provide stdin")
+        }).stack()?;
         let stdout = child.stdout.take().ok_or_else(|| {
-            TgpiError::PiProcess("pi RPC did not provide stdout".to_string())
-        })?;
+            pi_process("pi RPC did not provide stdout")
+        }).stack()?;
         let stderr = child.stderr.take().ok_or_else(|| {
-            TgpiError::PiProcess("pi RPC did not provide stderr".to_string())
-        })?;
+            pi_process("pi RPC did not provide stderr")
+        }).stack()?;
 
         let shared = Arc::new(Shared::default());
         let tasks = Arc::new(Mutex::new(Vec::new()));
@@ -346,7 +345,7 @@ impl RpcClient {
         smol::Timer::after(START_GRACE).await;
         if let Some(error) = client.exit_error() {
             client.stop().await;
-            return Err(TgpiError::PiProcess(error));
+            return Err(pi_process(error));
         }
         Ok(client)
     }
@@ -377,7 +376,7 @@ impl RpcClient {
         state: Arc<WriteState>,
     ) -> Result<mpsc::Receiver<Result<()>>> {
         if let Some(error) = self.shared.request_error() {
-            return Err(TgpiError::PiProcess(error));
+            return Err(pi_process(error));
         }
         let (result, receiver) = mpsc::bounded(1);
         self.writer
@@ -387,12 +386,13 @@ impl RpcClient {
                 state,
             })
             .map_err(|_| {
-                TgpiError::PiProcess(
+                pi_process(
                     self.shared
                         .request_error()
                         .unwrap_or_else(|| "pi RPC writer is stopped".to_string()),
                 )
-            })?;
+            })
+            .stack()?;
         Ok(receiver)
     }
 
@@ -430,10 +430,11 @@ impl RpcClient {
             .get("type")
             .and_then(Value::as_str)
             .filter(|kind| !kind.is_empty())
-            .ok_or_else(|| TgpiError::PiProcess("RPC command has no type".to_string()))?
+            .ok_or_else(|| pi_process("RPC command has no type"))
+            .stack()?
             .to_string();
         if !command.is_object() {
-            return Err(TgpiError::PiProcess("RPC command is not an object".to_string()));
+            return Err(pi_process("RPC command is not an object"));
         }
         let deadline = Instant::now() + timeout;
         let id = format!("req_{}", self.next_id.fetch_add(1, Ordering::Relaxed) + 1);
@@ -469,7 +470,7 @@ impl RpcClient {
         let Some(write_finished) = write_finished else {
             // Dropping the pending guard cancels a queued write. It kills our
             // own child only when this request already reached WRITING.
-            return Err(TgpiError::PiProcess(format!(
+            return Err(pi_process(format!(
                 "Timeout writing {kind}. Stderr: {}",
                 self.stderr()
             )));
@@ -478,7 +479,7 @@ impl RpcClient {
             Ok(Ok(())) => {}
             Ok(Err(error)) => return Err(error),
             Err(_) => {
-                return Err(TgpiError::PiProcess("pi RPC writer stopped".to_string()));
+                return Err(pi_process("pi RPC writer stopped"));
             }
         }
 
@@ -492,8 +493,8 @@ impl RpcClient {
         .await;
         match received {
             Some(Ok(Ok(response))) => parse_response(&kind, response).map(Some),
-            Some(Ok(Err(message))) => Err(TgpiError::PiProcess(message)),
-            Some(Err(_)) => Err(TgpiError::PiProcess(
+            Some(Ok(Err(message))) => Err(pi_process(message)),
+            Some(Err(_)) => Err(pi_process(
                 self.shared
                     .request_error()
                     .unwrap_or_else(|| "pi RPC client stopped".to_string()),
@@ -502,7 +503,7 @@ impl RpcClient {
                 // The command may already have run. Drop only our pending waiter;
                 // a late response is discarded by request ID. Killing the shared
                 // child here would also cancel unrelated requests.
-                Err(TgpiError::PiProcess(format!(
+                Err(pi_process(format!(
                     "Timeout waiting for response to {kind}. Stderr: {}",
                     self.stderr()
                 )))
@@ -598,7 +599,7 @@ impl Drop for RpcClient {
 
 fn parse_response(kind: &str, response: Value) -> Result<Value> {
     if response.get("command").and_then(Value::as_str) != Some(kind) {
-        return Err(TgpiError::PiProcess(format!(
+        return Err(pi_process(format!(
             "RPC response command mismatch for {kind}: {response}"
         )));
     }
@@ -609,9 +610,9 @@ fn parse_response(kind: &str, response: Value) -> Result<Value> {
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or("Unknown RPC error");
-            Err(TgpiError::PiSession(format!("RPC {kind} failed: {message}")))
+            Err(pi_session(format!("RPC {kind} failed: {message}")))
         }
-        None => Err(TgpiError::PiProcess(format!(
+        None => Err(pi_process(format!(
             "RPC response has no success flag: {response}"
         ))),
     }

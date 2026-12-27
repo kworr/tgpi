@@ -1,3 +1,4 @@
+use stacked_errors::StackableErr;
 use std::sync::Arc;
 
 use tgbot::api::Client;
@@ -7,7 +8,7 @@ use super::BotUpdate;
 use super::super::handler::HandlerState;
 use super::super::temp_file::TempFile;
 use super::super::{handler, state, tg, transport};
-use crate::error::{Result, TgpiError};
+use crate::error::{Result, fail};
 use crate::pi::session::PiSession;
 
 pub(super) async fn steer(
@@ -20,7 +21,7 @@ pub(super) async fn steer(
         BotUpdate::Text(message) => text(bot, state, message, session).await,
         BotUpdate::Photo(message) => photo(bot, state, message, session).await,
         BotUpdate::Voice(message) => voice(bot, state, message, session).await,
-        _ => Err(TgpiError::InvalidMessage(
+        _ => Err(fail(
             "only text, photo, and voice updates can be steered".to_string(),
         )),
     }
@@ -32,9 +33,9 @@ async fn text(
     message: &Message,
     session: Arc<dyn PiSession>,
 ) -> Result<()> {
-    let text = tg::text(message).ok_or_else(|| {
-        TgpiError::InvalidMessage("steering text message has no text".to_string())
-    })?;
+    let text = tg::text(message)
+        .ok_or_else(|| fail("steering text message has no text"))
+        .stack()?;
     transport::send_typing(bot, tg::chat_id(message), tg::thread_id(message))
         .await
         .ok();
@@ -49,14 +50,14 @@ async fn photo(
     session: Arc<dyn PiSession>,
 ) -> Result<()> {
     let caption = tg::caption(message).unwrap_or("What's in this image?");
-    let file_id = tg::image_file_id(message).ok_or_else(|| {
-        TgpiError::InvalidMessage("steering image message has no file".to_string())
-    })?;
+    let file_id = tg::image_file_id(message)
+        .ok_or_else(|| fail("steering image message has no file"))
+        .stack()?;
     let bytes = handler::download_telegram_file(bot, state, file_id).await?;
     let temp_file = TempFile::new("photo", "jpg");
     let path = temp_file.path().to_path_buf();
     let result = async {
-        temp_file.write(&bytes).await?;
+        temp_file.write(&bytes).await.stack()?;
         transport::send_typing(bot, tg::chat_id(message), tg::thread_id(message))
             .await
             .ok();
@@ -74,13 +75,13 @@ async fn voice(
     message: &Message,
     session: Arc<dyn PiSession>,
 ) -> Result<()> {
-    let file_id = tg::voice_file_id(message).ok_or_else(|| {
-        TgpiError::InvalidMessage("steering voice message has no file".to_string())
-    })?;
+    let file_id = tg::voice_file_id(message)
+        .ok_or_else(|| fail("steering voice message has no file"))
+        .stack()?;
     let bytes = handler::download_telegram_file(bot, state, file_id).await?;
     let temp_file = TempFile::new("voice", "ogg");
     let transcript = async {
-        temp_file.write(&bytes).await?;
+        temp_file.write(&bytes).await.stack()?;
         crate::voice::transcribe(temp_file.path()).await
     }
     .await;

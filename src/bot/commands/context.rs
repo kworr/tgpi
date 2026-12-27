@@ -1,3 +1,4 @@
+use stacked_errors::StackableErr;
 use tgbot::api::Client;
 use tgbot::types::Message;
 
@@ -23,7 +24,8 @@ pub async fn cmd_context(
                 tg::thread_id(msg),
                 &format!("❌ Session error: {e}"),
             )
-            .await?;
+            .await
+            .stack()?;
             return Ok(());
         }
     };
@@ -38,7 +40,9 @@ pub async fn cmd_context(
         stats.session_id, stats.total_messages, stats.tokens_in, stats.tokens_out,
     );
 
-    transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), text).await?;
+    transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), text)
+        .await
+        .stack()?;
 
     Ok(())
 }

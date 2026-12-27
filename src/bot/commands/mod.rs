@@ -1,3 +1,4 @@
+use stacked_errors::StackableErr;
 pub mod context;
 pub mod model;
 pub mod sessions;
@@ -96,8 +97,8 @@ pub async fn register_menu(bot: &Client) -> crate::error::Result<()> {
         .iter()
         .map(|(_, name, description)| BotCommand::new(*name, *description))
         .collect::<Result<_, _>>()
-        .map_err(|e| crate::error::TgpiError::Telegram(format!("bad bot command: {e}")))?;
-    bot.execute(SetBotCommands::new(commands)).await?;
+        .stack_err("bad bot command")?;
+    bot.execute(SetBotCommands::new(commands)).await.stack()?;
     Ok(())
 }
 
@@ -119,7 +120,8 @@ pub async fn dispatch(
                 tg::thread_id(msg),
                 "❌ /new topic creation is unavailable in this path.",
             )
-            .await?;
+            .await
+            .stack()?;
         }
         Command::Clear => sessions::cmd_clear(bot, msg, state).await?,
         Command::Sessions => sessions::cmd_sessions(bot, msg, state).await?,
@@ -146,13 +148,16 @@ pub async fn send_general_start(bot: &Client, msg: &Message) -> crate::error::Re
         "👋 <b>Welcome to tgpi</b>\n\nChoose a command:",
         general_keyboard(),
     )
-    .await?;
+    .await
+    .stack()?;
     Ok(())
 }
 
 /// Render the same static help in General and forum topics.
 pub async fn send_help(bot: &Client, msg: &Message) -> crate::error::Result<()> {
-    transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), help_text()).await?;
+    transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), help_text())
+        .await
+        .stack()?;
     Ok(())
 }
 

@@ -1,3 +1,4 @@
+use stacked_errors::StackableErr;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
@@ -12,7 +13,7 @@ use smol::stream::StreamExt;
 use log::{error, info, warn};
 
 use crate::config::TgpiConfig;
-use crate::error::{Result, TgpiError};
+use crate::error::{Result, pi_process, pi_session};
 use crate::pi::process as process_utils;
 use crate::pi::session::*;
 
@@ -314,7 +315,7 @@ impl CliSession {
                     .join("tgpi")
                     .join("sessions")
                     .join(&session_id);
-                smol::fs::create_dir_all(&session_dir).await?;
+                smol::fs::create_dir_all(&session_dir).await.stack()?;
                 session_dir.join("session.jsonl")
             }
         };
@@ -342,11 +343,11 @@ impl CliSession {
             .args(args.iter().copied())
             .output()
             .await
-            .map_err(|e| TgpiError::PiProcess(format!("failed to run {command}: {e}")))?;
+            .stack_err(format!("failed to run {command}"))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
-            return Err(TgpiError::PiProcess(format!("{command} failed: {stderr}")));
+            return Err(pi_process(format!("{command} failed: {stderr}")));
         }
         Ok(output)
     }
@@ -370,8 +371,7 @@ impl CliSession {
         args: Vec<String>,
         tx: &mpsc::Sender<PiEvent>,
     ) -> Result<PromptResponse> {
-        let pi_bin = which::which("pi")
-            .map_err(|_| TgpiError::PiProcess("`pi` CLI not found on PATH".into()))?;
+        let pi_bin = which::which("pi").stack_err("`pi` CLI not found on PATH")?;
         self.execute_streaming_with_program(&pi_bin, args, tx).await
     }
 
@@ -396,8 +396,9 @@ impl CliSession {
             cmd.env("PI_MODEL", m);
         }
 
-        let child = cmd.spawn()
-            .map_err(|e| TgpiError::PiProcess(format!("failed to spawn pi: {e}")))?;
+        let child = cmd.spawn().stack_err(crate::error::PiProcessError(
+            "failed to spawn pi".to_string(),
+        ))?;
 
         // Store the child PID for abort support
         let _child_id = child.id();
@@ -417,7 +418,7 @@ impl CliSession {
         };
 
         let Some(stdout) = stdout else {
-            let error = TgpiError::PiProcess("no stdout from pi".to_string());
+            let error = pi_process("no stdout from pi");
             if let Err(cleanup_error) = self.abort().await {
                 warn!("failed to clean up pi after stdout error: {cleanup_error}");
             }
@@ -442,14 +443,12 @@ impl CliSession {
         let reader = BufReader::new(stdout);
         let mut lines = reader.lines();
 
-        while let Some(line) = lines.next().await {
-            let line = line.map_err(|e| {
-                TgpiError::PiProcess(format!("failed to read pi output: {e}"))
-            })?;
-            // Skip empty lines
-            if line.trim().is_empty() {
-                continue;
-            }
+            while let Some(line) = lines.next().await {
+                let line = line.stack_err("failed to read pi output")?;
+                // Skip empty lines
+                if line.trim().is_empty() {
+                    continue;
+                }
 
             // Parse the JSON event
             match serde_json::from_str::<JsonEvent>(&line) {
@@ -594,20 +593,18 @@ impl CliSession {
         }
         let exit_status = exit_status?;
 
-        // Pi can exit successfully after a provider failure. Return its actual
-        // error so the caller posts it instead of an empty successful answer.
-        if let Some(message) = stream_error {
-            error!("pi assistant turn failed: {message}");
-            return Err(TgpiError::PiSession(message));
-        }
+            // Pi can exit successfully after a provider failure. Return its actual
+            // error so the caller posts it instead of an empty successful answer.
+            if let Some(message) = stream_error {
+                error!("pi assistant turn failed: {message}");
+                return Err(pi_session(message));
+            }
 
-        // If the process failed and we have no output, report error
-        if !exit_status.success() && accumulated_text.is_empty() {
-            error!("pi process exited with error");
-            return Err(TgpiError::PiProcess(
-                "pi process failed — check pi CLI output".into()
-            ));
-        }
+            // If the process failed and we have no output, report error
+            if !exit_status.success() && accumulated_text.is_empty() {
+                error!("pi process exited with error");
+                return Err(pi_process("pi process failed — check pi CLI output"));
+            }
 
         // Send usage event
         tx.send(PiEvent::Usage {
@@ -654,10 +651,10 @@ impl CliSession {
                 };
                 *running = None;
                 match cleanup {
-                    Ok(()) => Err(TgpiError::PiProcess(format!(
+                    Ok(()) => Err(pi_process(format!(
                         "pi process timed out after {timeout_secs}s"
                     ))),
-                    Err(error) => Err(TgpiError::PiProcess(format!(
+                    Err(error) => Err(pi_process(format!(
                         "pi process timed out after {timeout_secs}s; cleanup failed: {error}"
                     ))),
                 }
@@ -676,9 +673,7 @@ impl CliSession {
 async fn wait_for_child(running: &Mutex<Option<Child>>) -> Result<ExitStatus> {
     let mut running = running.lock().await;
     let Some(ref mut child) = *running else {
-        return Err(TgpiError::PiProcess(
-            "child process disappeared".to_string(),
-        ));
+        return Err(pi_process("child process disappeared".to_string()));
     };
     let waited = smol::future::or(
         async { Some(child.status().await) },
@@ -689,8 +684,9 @@ async fn wait_for_child(running: &Mutex<Option<Child>>) -> Result<ExitStatus> {
     )
     .await;
     match waited {
-        Some(status) => status
-            .map_err(|error| TgpiError::PiProcess(format!("pi process error: {error}"))),
+        Some(status) => {
+            status.stack_err(crate::error::PiProcessError("pi process error".to_string()))
+        }
         None => {
             warn!("pi did not exit after stdout EOF; killing its own child");
             kill_and_reap(child).await
@@ -699,22 +695,19 @@ async fn wait_for_child(running: &Mutex<Option<Child>>) -> Result<ExitStatus> {
 }
 
 async fn kill_and_reap(child: &mut Child) -> Result<ExitStatus> {
-    process_utils::kill(child)
-        .map_err(|error| TgpiError::PiProcess(format!("failed to kill pi process tree: {error}")))?;
-    let waited = smol::future::or(
-        async { Some(child.status().await) },
-        async {
-            smol::Timer::after(CHILD_STOP_GRACE).await;
-            None
-        },
-    )
+    process_utils::kill(child).stack_err(crate::error::PiProcessError(
+        "failed to kill pi process tree".to_string(),
+    ))?;
+    let waited = smol::future::or(async { Some(child.status().await) }, async {
+        smol::Timer::after(CHILD_STOP_GRACE).await;
+        None
+    })
     .await;
     match waited {
-        Some(status) => status
-            .map_err(|error| TgpiError::PiProcess(format!("pi process error: {error}"))),
-        None => Err(TgpiError::PiProcess(
-            "pi did not exit after kill".to_string(),
-        )),
+        Some(status) => {
+            status.stack_err(crate::error::PiProcessError("pi process error".to_string()))
+        }
+        None => Err(pi_process("pi did not exit after kill".to_string())),
     }
 }
 
@@ -767,7 +760,7 @@ impl PiSession for CliSession {
         _text: &str,
         _gate: &PromptGate,
     ) -> Result<PromptResponse> {
-        Err(TgpiError::PiSession(
+        Err(pi_session(
             "gated prompts require a persistent RPC session".to_string(),
         ))
     }
@@ -802,7 +795,7 @@ impl PiSession for CliSession {
         _images: &[PathBuf],
         _gate: &PromptGate,
     ) -> Result<PromptResponse> {
-        Err(TgpiError::PiSession(
+        Err(pi_session(
             "gated prompts require a persistent RPC session".to_string(),
         ))
     }
@@ -828,13 +821,13 @@ impl PiSession for CliSession {
         _tx: mpsc::Sender<PiEvent>,
         _gate: &PromptGate,
     ) -> Result<PromptResponse> {
-        Err(TgpiError::PiSession(
+        Err(pi_session(
             "gated prompts require a persistent RPC session".to_string(),
         ))
     }
 
     async fn steer(&self, _text: &str, _images: &[PathBuf]) -> Result<()> {
-        Err(TgpiError::PiSession(
+        Err(pi_session(
             "steering requires a persistent RPC session".to_string(),
         ))
     }
@@ -870,17 +863,15 @@ impl PiSession for CliSession {
                     info!("pi process exited after abort: status={status}");
                     Ok(())
                 }
-                Err(error) => Err(TgpiError::PiProcess(format!(
-                    "pi process error: {error}"
-                ))),
+                Err(error) => Err(pi_process(format!("pi process error: {error}"))),
             },
             None => {
                 warn!("pi did not exit within 10s after SIGTERM; killing its own child");
                 match kill_and_reap(child).await {
-                    Ok(_) => Err(TgpiError::PiProcess(
+                    Ok(_) => Err(pi_process(
                         "pi did not exit within 10s after SIGTERM".to_string(),
                     )),
-                    Err(error) => Err(TgpiError::PiProcess(format!(
+                    Err(error) => Err(pi_process(format!(
                         "pi did not exit within 10s after SIGTERM; cleanup failed: {error}"
                     ))),
                 }

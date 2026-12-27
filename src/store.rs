@@ -11,6 +11,7 @@
 //! ```
 //!
 //! An existing `state.toml` is imported once and renamed to `state.toml.migrated`.
+use stacked_errors::StackableErr;
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -20,7 +21,7 @@ use serde::Deserialize;
 use smol::lock::Mutex;
 use turso::{Builder, Connection, Database, Row, Value};
 
-use crate::error::{Result, TgpiError};
+use crate::error::{Result, fail};
 
 /// Schema, applied on every open.
 const SCHEMA: &str = "\
@@ -598,10 +599,6 @@ fn session_origin(path: &Path) -> &'static str {
     }
 }
 
-fn store_error(action: &str, error: impl std::fmt::Display) -> TgpiError {
-    TgpiError::Store(format!("{action}: {error}"))
-}
-
 /// Run a one-column, one-row query.
 async fn scalar<P: turso::IntoParams>(
     conn: &Connection,
@@ -611,16 +608,12 @@ async fn scalar<P: turso::IntoParams>(
     let mut stmt = conn
         .prepare(sql)
         .await
-        .map_err(|e| store_error("cannot prepare a state query", e))?;
+        .stack_err("cannot prepare a state query")?;
     let mut rows = stmt
         .query(params)
         .await
-        .map_err(|e| store_error("cannot run a state query", e))?;
-    match rows
-        .next()
-        .await
-        .map_err(|e| store_error("cannot read a state row", e))?
-    {
+        .stack_err("cannot run a state query")?;
+    match rows.next().await.stack_err("cannot read a state row")? {
         Some(row) => Ok(int_at(&row, 0)?),
         None => Ok(None),
     }
@@ -629,29 +622,23 @@ async fn scalar<P: turso::IntoParams>(
 fn int_at(row: &Row, index: usize) -> Result<Option<i64>> {
     match row
         .get_value(index)
-        .map_err(|e| store_error("cannot read a state column", e))?
+        .stack_err("cannot read a state column")?
     {
         Value::Null => Ok(None),
         Value::Integer(value) => Ok(Some(value)),
-        other => Err(store_error(
-            "unexpected state column type",
-            format!("{other:?}"),
-        )),
+        other => Err(fail(format!("unexpected state column type: {other:?}"))),
     }
 }
 
 fn text_at(row: &Row, index: usize) -> Result<Option<String>> {
     match row
         .get_value(index)
-        .map_err(|e| store_error("cannot read a state column", e))?
+        .stack_err("cannot read a state column")?
     {
         Value::Null => Ok(None),
         Value::Text(value) => Ok(Some(value)),
         Value::Integer(value) => Ok(Some(value.to_string())),
-        other => Err(store_error(
-            "unexpected state column type",
-            format!("{other:?}"),
-        )),
+        other => Err(fail(format!("unexpected state column type: {other:?}"))),
     }
 }
 
@@ -662,17 +649,13 @@ async fn session_paths_before(conn: &Connection, cutoff: i64) -> Result<Vec<Stri
              AND path NOT IN (SELECT session_path FROM chats WHERE session_path IS NOT NULL)",
         )
         .await
-        .map_err(|e| store_error("cannot prepare the prune query", e))?;
+        .stack_err("cannot prepare the prune query")?;
     let mut rows = stmt
         .query((cutoff,))
         .await
-        .map_err(|e| store_error("cannot run the prune query", e))?;
+        .stack_err("cannot run the prune query")?;
     let mut paths = Vec::new();
-    while let Some(row) = rows
-        .next()
-        .await
-        .map_err(|e| store_error("cannot read a prune row", e))?
-    {
+    while let Some(row) = rows.next().await.stack_err("cannot read a prune row")? {
         if let Some(path) = text_at(&row, 0)? {
             paths.push(path);
         }
@@ -723,16 +706,12 @@ async fn text_scalar<P: turso::IntoParams>(
     let mut stmt = conn
         .prepare(sql)
         .await
-        .map_err(|e| store_error("cannot prepare a state query", e))?;
+        .stack_err("cannot prepare a state query")?;
     let mut rows = stmt
         .query(params)
         .await
-        .map_err(|e| store_error("cannot run a state query", e))?;
-    match rows
-        .next()
-        .await
-        .map_err(|e| store_error("cannot read a state row", e))?
-    {
+        .stack_err("cannot run a state query")?;
+    match rows.next().await.stack_err("cannot read a state row")? {
         Some(row) => text_at(&row, 0),
         None => Ok(None),
     }
@@ -742,16 +721,12 @@ async fn chat_by_key(conn: &Connection, key: &str) -> Result<Option<ChatState>> 
     let mut stmt = conn
         .prepare("SELECT session_path, status_message_id, topic_name FROM chats WHERE key = ?1")
         .await
-        .map_err(|e| store_error("cannot prepare the chat query", e))?;
+        .stack_err("cannot prepare the chat query")?;
     let mut rows = stmt
         .query((key,))
         .await
-        .map_err(|e| store_error("cannot run the chat query", e))?;
-    let Some(row) = rows
-        .next()
-        .await
-        .map_err(|e| store_error("cannot read the chat row", e))?
-    else {
+        .stack_err("cannot run the chat query")?;
+    let Some(row) = rows.next().await.stack_err("cannot read the chat row")? else {
         return Ok(None);
     };
     Ok(Some(ChatState {
@@ -780,7 +755,7 @@ async fn save_chat(conn: &Connection, state: &ChatState, now: i64) -> Result<()>
             ),
         )
         .await
-        .map_err(|e| store_error("cannot update a chat row", e))?;
+        .stack_err("cannot update a chat row")?;
     if updated > 0 {
         return Ok(());
     }
@@ -796,7 +771,7 @@ async fn save_chat(conn: &Connection, state: &ChatState, now: i64) -> Result<()>
         ),
     )
     .await
-    .map_err(|e| store_error("cannot insert a chat row", e))?;
+    .stack_err("cannot insert a chat row")?;
     Ok(())
 }
 
@@ -817,7 +792,7 @@ async fn record_session(conn: &Connection, path: &Path, now: i64) -> Result<()> 
                 (text, now),
             )
             .await
-            .map_err(|e| store_error("cannot touch a session row", e))?;
+            .stack_err("cannot touch a session row")?;
             Ok(())
         }
         None => insert_session(conn, path, now).await,
@@ -836,7 +811,7 @@ async fn insert_session(conn: &Connection, path: &Path, stamp: i64) -> Result<()
         ),
     )
     .await
-    .map_err(|e| store_error("cannot insert a session row", e))?;
+    .stack_err("cannot insert a session row")?;
     Ok(())
 }
 
@@ -846,7 +821,7 @@ async fn disable_session(conn: &Connection, path: &Path, now: i64) -> Result<()>
         (path.to_string_lossy().to_string(), now),
     )
     .await
-    .map_err(|e| store_error("cannot disable a session row", e))?;
+    .stack_err("cannot disable a session row")?;
     Ok(())
 }
 

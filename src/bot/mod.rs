@@ -18,12 +18,13 @@ mod update_handler;
 use std::future::Future;
 use std::sync::Arc;
 
-use log::{info, warn};
+use log::{error, info, warn};
+use stacked_errors::StackableErr;
 use tgbot::handler::{LongPoll, LongPollOptions};
 use tgbot::types::{DeleteWebhook, GetBot};
 
 use crate::config::TgpiConfig;
-use crate::conversation::{GENERAL_THREAD_ID, ThreadId};
+use crate::conversation::ThreadId;
 use crate::pi::registry::SessionRegistry;
 use crate::store::ChatStore;
 
@@ -37,9 +38,10 @@ const POLL_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
 
 fn recovery_target(key: &router::ConversationKey) -> (i64, ThreadId) {
     match key {
-        router::ConversationKey::Telegram { chat_id, .. } => {
-            (*chat_id, GENERAL_THREAD_ID)
-        }
+        router::ConversationKey::Telegram {
+            chat_id,
+            message_thread_id,
+        } => (*chat_id, *message_thread_id),
     }
 }
 
@@ -53,13 +55,14 @@ where
     Fut: Future<Output = Result<(), String>>,
 {
     let (chat_id, thread_id) = recovery_target(&key);
-    match send(chat_id, thread_id, reason.clone()).await {
-        Ok(()) => Ok(()),
-        Err(error) => {
-            eprintln!("actor recovery report failed for key={key:?}: {error}; reason={reason}");
-            Ok(())
-        }
+    let report = crate::error::fail(reason);
+    let text = crate::error::to_friendly_error(&report);
+    let sent = send(chat_id, thread_id, text.clone()).await;
+    error!("{text}");
+    if let Err(error) = sent {
+        eprintln!("actor recovery report failed for key={key:?}: {error}; reason={text}");
     }
+    Ok(())
 }
 
 async fn report_recovery(
@@ -74,7 +77,7 @@ async fn report_recovery(
             transport::send_error(
                 &bot,
                 chat_id,
-                transport::thread_field(thread_id),
+                transport::thread_field(chat_id, thread_id),
                 &reason,
             )
                 .await
@@ -114,7 +117,7 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
         loop {
             attempt += 1;
             let result = async {
-                tg.execute(DeleteWebhook::default()).await?;
+                tg.execute(DeleteWebhook::default()).await.stack()?;
                 info!("cleared existing webhook");
                 commands::register_menu(&tg).await?;
                 info!("registered telegram bot commands");
@@ -129,7 +132,7 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
                         None
                     }
                 };
-                Ok::<_, crate::error::TgpiError>(username)
+                Ok::<_, stacked_errors::Error>(username)
             }
             .await;
 
@@ -280,18 +283,19 @@ mod tests {
     use tgbot::types::{CallbackQuery, Message, Update, UpdateType};
 
     #[test]
-    fn recovery_report_uses_general_and_accepts_stderr_fallback() {
+    fn recovery_report_uses_the_originating_thread_and_accepts_stderr_fallback() {
         smol::block_on(async {
             let key = router::ConversationKey::Telegram {
-                chat_id: 10,
+                chat_id: -1001,
                 message_thread_id: 20,
             };
-            let result = report_recovery_with(key, "boom".to_string(), |chat, thread, _| async move {
-                assert_eq!(chat, 10);
-                assert_eq!(thread, GENERAL_THREAD_ID);
-                Err("Telegram unavailable".to_string())
-            })
-            .await;
+            let result =
+                report_recovery_with(key, "boom".to_string(), |chat, thread, _| async move {
+                    assert_eq!(chat, -1001);
+                    assert_eq!(thread, 20);
+                    Err("Telegram unavailable".to_string())
+                })
+                .await;
             assert!(result.is_ok());
         });
     }

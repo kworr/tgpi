@@ -1,3 +1,4 @@
+use crate::error::pi_process;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize},
@@ -132,7 +133,7 @@ impl PiSession for ControllableSession {
 
     async fn is_running(&self) -> Result<bool> {
         if self.fail_state_query {
-            return Err(TgpiError::PiProcess("state query failed".to_string()));
+            return Err(pi_process("state query failed"));
         }
         Ok(self.running.load(std::sync::atomic::Ordering::SeqCst))
     }

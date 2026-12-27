@@ -1,3 +1,4 @@
+use stacked_errors::StackableErr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -6,7 +7,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use smol::channel as mpsc;
 
-use crate::error::{Result, TgpiError};
+use crate::error::{Result, pi_process, pi_session};
 use crate::pi::session::PromptGate;
 
 use super::client::RpcClient;
@@ -17,8 +18,9 @@ use super::types::{
 const ABORT_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn decode<T: DeserializeOwned>(value: Value) -> Result<T> {
-    serde_json::from_value(value)
-        .map_err(|error| TgpiError::PiProcess(format!("Unexpected RPC response data: {error}")))
+    serde_json::from_value(value).stack_err(crate::error::PiProcessError(
+        "Unexpected RPC response data".to_string(),
+    ))
 }
 
 fn field<T: DeserializeOwned>(data: &Value, key: &str) -> Result<T> {
@@ -40,7 +42,7 @@ fn images_command(kind: &str, message: &str, images: Vec<RpcImage>) -> Value {
 fn remaining(deadline: Instant) -> Result<Duration> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
-        Err(TgpiError::PiProcess(
+        Err(pi_process(
             "Timeout during clear_queue and abort".to_string(),
         ))
     } else {
@@ -132,9 +134,10 @@ impl RpcClient {
 
     /// Restore a session file. Returns whether an extension cancelled the switch.
     pub async fn switch_session(&self, session_path: &Path) -> Result<bool> {
-        let path = session_path.to_str().ok_or_else(|| {
-            TgpiError::PiSession("RPC session path is not valid UTF-8".to_string())
-        })?;
+        let path = session_path
+            .to_str()
+            .ok_or_else(|| pi_session("RPC session path is not valid UTF-8"))
+            .stack()?;
         let data = self
             .request(json!({"type": "switch_session", "sessionPath": path}))
             .await?;
@@ -220,12 +223,12 @@ pub async fn collect_until_settled(
                 }
             }
             Some(Err(_)) => {
-                return Err(TgpiError::PiProcess(
+                return Err(pi_process(
                     "RPC event stream closed before agent_settled".to_string(),
                 ));
             }
             None => {
-                return Err(TgpiError::PiProcess(format!(
+                return Err(pi_process(format!(
                     "Timeout waiting for agent_settled after {}s",
                     timeout.as_secs_f64()
                 )));

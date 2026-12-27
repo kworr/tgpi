@@ -44,8 +44,10 @@ impl ConversationKey {
         }
     }
 
+    /// General exists only in forum supergroups; private chats have no
+    /// central topic, even when a topic id happens to be 1.
     pub fn is_general(&self) -> bool {
-        self.thread_id() == GENERAL_THREAD_ID
+        self.chat_id() < 0 && self.thread_id() == GENERAL_THREAD_ID
     }
 }
 

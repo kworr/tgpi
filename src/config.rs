@@ -1,8 +1,9 @@
+use stacked_errors::StackableErr;
 use std::path::PathBuf;
 
 use serde::Deserialize;
 
-use crate::error::{Result, TgpiError};
+use crate::error::{Result, fail};
 use crate::paths;
 
 // ─── Tool Verbosity ──────────────────────────────────────────────────────────
@@ -168,7 +169,8 @@ pub fn load_config() -> Result<TgpiConfig> {
         .unwrap_or_else(|| resolve_pi_compact_threshold(&toml_config));
     let telegram_bot_token = env_override("TELEGRAM_BOT_TOKEN")
         .or(toml_config.telegram.bot_token)
-        .ok_or(TgpiError::InvalidConfig("missing required field: telegram.bot_token".into()))?;
+        .ok_or(fail("missing required field: telegram.bot_token"))
+        .stack()?;
 
     let telegram_allowed_user_ids = {
         let raw = env_override("TELEGRAM_ALLOWED_USER_IDS");
@@ -177,9 +179,7 @@ pub fn load_config() -> Result<TgpiConfig> {
         } else if !toml_config.telegram.allowed_user_ids.is_empty() {
             toml_config.telegram.allowed_user_ids
         } else {
-            return Err(TgpiError::InvalidConfig(
-                "missing required field: telegram.allowed_user_ids".into(),
-            ));
+            return Err(fail("missing required field: telegram.allowed_user_ids"));
         }
     };
 
@@ -297,18 +297,10 @@ fn load_toml_config() -> Result<(TomlConfig, ConfigSource)> {
 
     match config_path {
         Some(path) => {
-            let content = std::fs::read_to_string(&path).map_err(|e| {
-                TgpiError::InvalidConfig(format!(
-                    "failed to read config file {}: {e}",
-                    path.display()
-                ))
-            })?;
-            let config: TomlConfig = toml::from_str(&content).map_err(|e| {
-                TgpiError::InvalidConfig(format!(
-                    "failed to parse config file {}: {e}",
-                    path.display()
-                ))
-            })?;
+            let content = std::fs::read_to_string(&path)
+                .stack_err(format!("failed to read config file {}", path.display()))?;
+            let config: TomlConfig = toml::from_str(&content)
+                .stack_err(format!("failed to parse config file {}", path.display()))?;
             Ok((config, ConfigSource::Toml(path)))
         }
         None => {
@@ -371,11 +363,8 @@ fn parse_allowed_user_ids(raw: &str) -> Result<Vec<u64>> {
         .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .map(|s| {
-            s.parse::<u64>().map_err(|_| {
-                TgpiError::InvalidConfig(format!(
-                    "invalid Telegram user id: {s}"
-                ))
-            })
+            s.parse::<u64>()
+                .stack_err(format!("invalid Telegram user id: {s}"))
         })
         .collect()
 }

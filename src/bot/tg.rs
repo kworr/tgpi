@@ -4,7 +4,9 @@
 //! conversation it belongs to, and what it carries — and tgbot spreads those
 //! over `sender`, `chat`/`message_thread_id` and the `MessageData` enum.
 
-use tgbot::types::{CallbackQuery, MaybeInaccessibleMessage, Message, MessageData, MessageSender};
+use tgbot::types::{
+    CallbackQuery, Chat, MaybeInaccessibleMessage, Message, MessageData, MessageSender,
+};
 
 /// Chat id of the message.
 pub fn chat_id(msg: &Message) -> i64 {
@@ -12,8 +14,13 @@ pub fn chat_id(msg: &Message) -> i64 {
 }
 
 /// Forum topic of the message, when it was sent in one.
+///
+/// Private chats with topics enabled have no General topic: the first message
+/// in a fresh topic has no `message_thread_id`, so use its own id as the
+/// topic id. Replies in that topic carry the real `message_thread_id`.
 pub fn thread_id(msg: &Message) -> Option<i64> {
     msg.message_thread_id
+        .or_else(|| matches!(msg.chat, Chat::Private(_)).then_some(msg.id))
 }
 
 /// Telegram ID of the sender, including chat senders.

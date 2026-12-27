@@ -31,7 +31,7 @@ pub async fn sync(
     let (Some(thread), Some(session_name)) = (thread, session_name) else {
         return;
     };
-    if thread == GENERAL_THREAD {
+    if chat < 0 && thread == GENERAL_THREAD {
         return;
     }
     let name: String = session_name.trim().chars().take(TITLE_LIMIT).collect();

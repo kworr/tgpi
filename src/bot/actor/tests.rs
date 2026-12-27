@@ -335,9 +335,7 @@ impl PiSession for FakeSession {
         if let Some(signal) = &self.dispose_tx {
             signal.tx.try_send(()).ok();
             if signal.error {
-                return Err(crate::error::TgpiError::PiProcess(
-                    "dispose failed".to_string(),
-                ));
+                return Err(crate::error::pi_process("dispose failed".to_string()));
             }
         }
         Ok(())

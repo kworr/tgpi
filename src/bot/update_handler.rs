@@ -1,7 +1,8 @@
 use std::future::Future;
 
 use async_compat::Compat;
-use log::warn;
+use log::{error, warn};
+use stacked_errors::StackableErr;
 use serde_json::Value;
 use tgbot::api::Client;
 use tgbot::handler::UpdateHandler;
@@ -14,11 +15,10 @@ use crate::conversation::GENERAL_THREAD_ID;
 use super::actor::BotUpdate;
 use super::handler::HandlerState;
 use super::router::{ConversationKey, OutgoingAction, RouterHandle, UpdateError};
-use super::{commands, status, tg, transport};
+use super::{commands, handler, status, tg, transport};
 
 #[derive(Debug, PartialEq, Eq)]
 enum ChatRejection {
-    Private,
     Unsupported(&'static str),
 }
 
@@ -74,7 +74,6 @@ impl BotHandler {
 
         let key = match conversation_key(&message.chat, tg::thread_id(&message)) {
             Ok(key) => key,
-            Err(ChatRejection::Private) => return,
             Err(ChatRejection::Unsupported(reason)) => {
                 self.send_message_error(&message, None, reason).await;
                 return;
@@ -151,22 +150,12 @@ impl BotHandler {
     async fn create_topic(&self, message: Message) {
         let bot = self.tg.clone();
         let router = self.router.clone();
+        let chat_id = tg::chat_id(&message);
+        let thread_id = tg::thread_id(&message);
         self.outgoing(None, async move {
-            let chat_id = tg::chat_id(&message);
-            let result = create_topic_and_route(&bot, &router, chat_id).await;
-
-            if let Err(error) = result {
-                warn!("topic creation failed: chat={chat_id} error={error}");
-                if let Err(report_error) = transport::send_error(
-                    &bot,
-                    chat_id,
-                    None,
-                    &format!("❌ Could not create topic: {error}"),
-                )
-                .await
-                {
-                    warn!("topic error report failed: chat={chat_id} error={report_error}");
-                }
+            if let Err(error) = create_topic_and_route(&bot, &router, chat_id).await {
+                let report = error.add_err("Could not create topic");
+                let _ = handler::report_error(&bot, chat_id, thread_id, &report).await;
             }
             Ok::<Value, String>(Value::Null)
         })
@@ -251,10 +240,6 @@ impl BotHandler {
                 })
                 .await;
             }
-            Err(ChatRejection::Private) => {
-                self.reject_callback(query, None, "❌ Private chats are not supported.")
-                    .await;
-            }
             Err(ChatRejection::Unsupported(reason)) => {
                 self.reject_callback(query, None, reason).await;
             }
@@ -301,14 +286,15 @@ impl BotHandler {
     }
 
     async fn route_error(&self, key: ConversationKey, error: UpdateError<BotUpdate>) {
-        warn!("update routing failed: key={key:?} error={}", error.reason);
         let callback = match error.payload.as_ref() {
             Some(BotUpdate::Callback(query)) => Some(query.clone()),
             _ => None,
         };
-        let reason = format!("❌ Update delivery failed: {}", error.reason);
+        let report = crate::error::fail(format!("Update delivery failed: {}", error.reason));
         if let Some(query) = callback {
+            let reason = format!("❌ Update delivery failed: {}", error.reason);
             self.reject_callback(query, Some(key), &reason).await;
+            error!("{}", crate::error::to_friendly_error(&report));
             return;
         }
         let ConversationKey::Telegram {
@@ -317,12 +303,10 @@ impl BotHandler {
         } = &key;
         let bot = self.tg.clone();
         let chat_id = *chat_id;
-        let thread_id = transport::thread_field(*message_thread_id);
+        let thread_id = transport::thread_field(chat_id, *message_thread_id);
         self.outgoing(Some(key), async move {
-            transport::send_error(&bot, chat_id, thread_id, &reason)
-                .await
-                .map(|_| Value::Null)
-                .map_err(|error| error.to_string())
+            let _ = handler::report_error(&bot, chat_id, thread_id, &report).await;
+            Ok(Value::Null)
         })
         .await;
     }
@@ -428,25 +412,24 @@ async fn create_topic_and_route(
     bot: &Client,
     router: &RouterHandle<BotUpdate>,
     chat_id: i64,
-) -> Result<(), String> {
+) -> crate::error::Result<()> {
     let topic = bot
         .execute(CreateForumTopic::new(chat_id, "New session"))
         .await
-        .map_err(|error| error.to_string())?;
+        .stack()?;
     let key = topic_conversation_key(chat_id, topic.message_thread_id)?;
     router
         .update(key, BotUpdate::InitializeSession)
         .await
-        .map_err(|error| error.reason)?;
+        .map_err(|error| crate::error::fail(error.reason))?;
     Ok(())
 }
 
-fn topic_conversation_key(
-    chat_id: i64,
-    thread_id: i64,
-) -> Result<ConversationKey, String> {
+fn topic_conversation_key(chat_id: i64, thread_id: i64) -> crate::error::Result<ConversationKey> {
     if thread_id <= GENERAL_THREAD_ID {
-        return Err(format!("Telegram returned invalid new topic ID: {thread_id}"));
+        return Err(crate::error::fail(format!(
+            "Telegram returned invalid new topic ID: {thread_id}"
+        )));
     }
     Ok(ConversationKey::Telegram {
         chat_id,
@@ -460,7 +443,16 @@ fn conversation_key(
 ) -> Result<ConversationKey, ChatRejection> {
     let chat_id = i64::from(chat.get_id());
     match chat {
-        Chat::Private(_) => Err(ChatRejection::Private),
+        Chat::Private(_) => {
+            let message_thread_id = thread_id.unwrap_or(GENERAL_THREAD_ID);
+            if message_thread_id <= 0 {
+                return Err(ChatRejection::Unsupported("❌ Invalid Telegram thread ID."));
+            }
+            Ok(ConversationKey::Telegram {
+                chat_id,
+                message_thread_id,
+            })
+        }
         Chat::Supergroup(group) if group.is_forum == Some(true) => {
             let message_thread_id = thread_id.unwrap_or(GENERAL_THREAD_ID);
             if message_thread_id <= 0 {
@@ -526,14 +518,29 @@ mod tests {
     }
 
     #[test]
-    fn private_and_non_forum_chats_never_create_conversation_keys() {
+    fn private_chats_route_by_their_thread_and_non_forum_groups_stay_rejected() {
         let private = message(
             json!({"id": 10, "type": "private", "first_name": "A"}),
             None,
         );
         assert_eq!(
             conversation_key(&private.chat, tg::thread_id(&private)),
-            Err(ChatRejection::Private)
+            Ok(ConversationKey::Telegram {
+                chat_id: 10,
+                message_thread_id: 1,
+            })
+        );
+
+        let private_topic = message(
+            json!({"id": 10, "type": "private", "first_name": "A"}),
+            Some(20),
+        );
+        assert_eq!(
+            conversation_key(&private_topic.chat, tg::thread_id(&private_topic)),
+            Ok(ConversationKey::Telegram {
+                chat_id: 10,
+                message_thread_id: 20,
+            })
         );
 
         let non_forum = message(supergroup(false), None);
@@ -546,7 +553,7 @@ mod tests {
     #[test]
     fn general_control_actions_never_route_to_an_actor() {
         let general = ConversationKey::Telegram {
-            chat_id: 10,
+            chat_id: -1001,
             message_thread_id: GENERAL_THREAD_ID,
         };
         let topic = ConversationKey::Telegram {
@@ -593,7 +600,7 @@ mod tests {
     #[test]
     fn general_search_replies_use_control_path_only_while_waiting() {
         let general = ConversationKey::Telegram {
-            chat_id: 10,
+            chat_id: -1001,
             message_thread_id: GENERAL_THREAD_ID,
         };
         let topic = ConversationKey::Telegram {

@@ -1,3 +1,4 @@
+use stacked_errors::StackableErr;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -6,7 +7,7 @@ use base64::engine::general_purpose::STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::error::{Result, TgpiError};
+use crate::error::{Result, pi_process, pi_session};
 
 /// How to start one persistent `pi --mode rpc` process.
 #[derive(Clone, Debug)]
@@ -49,7 +50,7 @@ impl PromptDisposition {
             Some("started") => Ok(Self::Started),
             Some("queued") => Ok(Self::Queued),
             Some("handled") => Ok(Self::Handled),
-            other => Err(TgpiError::PiProcess(format!(
+            other => Err(pi_process(format!(
                 "Unexpected prompt disposition: {other:?}"
             ))),
         }
@@ -82,9 +83,11 @@ impl RpcImage {
 
     pub fn from_base64(data: &str, mime_type: &str) -> Result<Self> {
         let mime_type = normalize_mime(mime_type)?;
-        STANDARD.decode(data).map_err(|error| {
-            TgpiError::PiSession(format!("Invalid RPC image base64: {error}"))
-        })?;
+        STANDARD
+            .decode(data)
+            .stack_err(crate::error::PiSessionError(
+                "Invalid RPC image base64".to_string(),
+            ))?;
         Ok(Self {
             data: data.to_string(),
             mime_type: mime_type.to_string(),
@@ -120,7 +123,7 @@ fn normalize_mime(mime_type: &str) -> Result<&'static str> {
         "image/jpeg" | "image/jpg" => Ok("image/jpeg"),
         "image/gif" => Ok("image/gif"),
         "image/webp" => Ok("image/webp"),
-        _ => Err(TgpiError::PiSession(format!(
+        _ => Err(pi_session(format!(
             "Unsupported RPC image MIME type: {mime_type}"
         ))),
     }

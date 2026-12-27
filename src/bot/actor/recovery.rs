@@ -1,7 +1,6 @@
 use std::future::Future;
 
 use crate::bot::handler::HandlerState;
-use crate::error::TgpiError;
 use crate::pi::session::SessionContext;
 
 pub const MAX_RPC_RESTARTS: u32 = 3;
@@ -9,7 +8,7 @@ pub const MAX_RPC_RESTARTS: u32 = 3;
 #[derive(Debug)]
 pub struct RestartFailure {
     pub attempts: u32,
-    pub error: TgpiError,
+    pub error: stacked_errors::Error,
 }
 
 impl std::fmt::Display for RestartFailure {
@@ -25,7 +24,7 @@ impl std::fmt::Display for RestartFailure {
 pub async fn restart_with<F, Fut>(mut attempt: F) -> Result<(), RestartFailure>
 where
     F: FnMut(u32) -> Fut,
-    Fut: Future<Output = Result<(), TgpiError>>,
+    Fut: Future<Output = stacked_errors::Result<()>>,
 {
     let mut last_error = None;
     for attempt_number in 1..=MAX_RPC_RESTARTS {
@@ -60,6 +59,7 @@ pub async fn restart(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::pi_process;
 
     #[test]
     fn restart_stops_after_three_failures() {
@@ -67,14 +67,14 @@ mod tests {
             let mut calls = 0;
             let result = restart_with(|_| {
                 calls += 1;
-                async { Err(TgpiError::PiProcess("boom".to_string())) }
+                async { Err(pi_process("boom")) }
             })
             .await;
 
             let failure = result.expect_err("restart must fail");
             assert_eq!(calls, 3);
             assert_eq!(failure.attempts, 3);
-            assert_eq!(failure.error.to_string(), "pi process error: boom");
+            assert!(failure.error.to_string().contains("pi process error: boom"));
         });
     }
 
@@ -86,7 +86,7 @@ mod tests {
                 calls += 1;
                 async move {
                     if attempt < 3 {
-                        Err(TgpiError::PiProcess("boom".to_string()))
+                        Err(pi_process("boom"))
                     } else {
                         Ok(())
                     }

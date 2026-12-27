@@ -1,3 +1,4 @@
+use stacked_errors::StackableErr;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -12,7 +13,7 @@ use super::commands::Command;
 use super::handler::HandlerState;
 use super::router::{ActorContext, ActorUpdate, ConversationKey};
 use super::{commands, handler, state, status, tg, topic, transport};
-use crate::error::{Result, TgpiError};
+use crate::error::{Result, pi_session};
 use crate::pi::session::{PiSession, PromptGate, SessionContext};
 
 pub(crate) mod recovery;
@@ -288,9 +289,10 @@ impl Actor {
                 Ok(()) => None,
                 Err(error) => {
                     warn!("actor update failed: key={key:?} generation={generation} error={error}");
-                    match error {
-                        TgpiError::PiProcess(_) => Some(error),
-                        _ => None,
+                    if crate::error::is_pi_process(&error) {
+                        Some(error)
+                    } else {
+                        None
                     }
                 }
             };
@@ -313,13 +315,13 @@ impl Actor {
                 chat_id,
                 message_thread_id,
             } = &key;
-            let report = format!(
-                "❌ Pi RPC failed: {error}. Attempting restart; current update and RPC-queued steering will not be replayed."
+            let report = error.add_err(
+                "Pi RPC failed; attempting restart; current update and RPC-queued steering will not be replayed",
             );
-            if let Err(report_error) = transport::send_error(
+            if let Err(report_error) = handler::report_error(
                 &bot,
                 *chat_id,
-                transport::thread_field(*message_thread_id),
+                transport::thread_field(*chat_id, *message_thread_id),
                 &report,
             )
             .await
@@ -327,7 +329,9 @@ impl Actor {
                 context
                     .failed(
                         seq,
-                        format!("RPC error report failed: {report_error}; original error: {error}"),
+                        format!(
+                            "RPC error report failed: {report_error}; original error: {report}"
+                        ),
                     )
                     .await;
                 return;
@@ -339,7 +343,7 @@ impl Actor {
                 }
                 Err(failure) => {
                     context
-                        .failed(seq, format!("{failure}; original error: {error}"))
+                        .failed(seq, format!("{failure}; original error: {report}"))
                         .await;
                 }
             }
@@ -487,19 +491,18 @@ impl Actor {
         let Some(reason) = reason else {
             return;
         };
-        warn!("{reason}");
+        let report = crate::error::fail(reason);
         let ConversationKey::Telegram {
             chat_id,
             message_thread_id,
         } = self.ctx.key();
-        transport::send_error(
+        let _ = handler::report_error(
             &self.bot,
             *chat_id,
-            transport::thread_field(*message_thread_id),
-            &format!("❌ {reason}"),
+            transport::thread_field(*chat_id, *message_thread_id),
+            &report,
         )
-        .await
-        .ok();
+        .await;
     }
 
     async fn session(&self) -> Option<Arc<dyn PiSession>> {
@@ -726,10 +729,11 @@ async fn ensure_session(
         transport::send_error(
             bot,
             key.chat_id(),
-            transport::thread_field(key.thread_id()),
+            transport::thread_field(key.chat_id(), key.thread_id()),
             &format!("❌ Session error: {error}"),
         )
-        .await?;
+        .await
+        .stack()?;
         return Err(error);
     }
     Ok(())
@@ -793,27 +797,31 @@ async fn initialize_session(
     key: &ConversationKey,
 ) -> Result<()> {
     let ctx = session_context(key);
-    let session = state.sessions.get(&ctx).await.ok_or_else(|| {
-        TgpiError::PiSession("Session initialization produced no session".to_string())
-    })?;
+    let session = state
+        .sessions
+        .get(&ctx)
+        .await
+        .ok_or_else(|| pi_session("Session initialization produced no session"))
+        .stack()?;
     let info = session.info();
     transport::send_in_html(
         bot,
         key.chat_id(),
-        transport::thread_field(key.thread_id()),
+        transport::thread_field(key.chat_id(), key.thread_id()),
         format!(
             "✅ New session created.\nWorkspace: <code>{}</code>",
             info.workspace.display()
         ),
     )
-    .await?;
+    .await
+    .stack()?;
     // A fresh topic gets its pinned status line straight away instead of after the first prompt.
     status::ensure(
         bot,
         state,
         &chat_key(key),
         key.chat_id(),
-        transport::thread_field(key.thread_id()),
+        transport::thread_field(key.chat_id(), key.thread_id()),
         &info.session_path,
         // No prompt follows, so the fresh session starts idle.
         false,

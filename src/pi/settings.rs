@@ -1,3 +1,4 @@
+use stacked_errors::StackableErr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
@@ -5,15 +6,11 @@ use std::time::{Duration, SystemTime};
 use serde_json::{Map, Value};
 use smol::io::AsyncWriteExt;
 
-use crate::error::{Result, TgpiError};
+use crate::error::{Result, fail};
 
 const LOCK_STALE: Duration = Duration::from_secs(10);
 const LOCK_RETRIES: usize = 10;
 const LOCK_RETRY_DELAY: Duration = Duration::from_millis(20);
-
-fn store_error(message: impl Into<String>) -> TgpiError {
-    TgpiError::Store(message.into())
-}
 
 fn home_dir() -> PathBuf {
     std::env::var_os("HOME")
@@ -45,14 +42,10 @@ fn settings_path() -> PathBuf {
 
 pub(crate) fn parse_model_id(value: &str) -> Result<(String, String)> {
     let Some((provider, model)) = value.split_once('/') else {
-        return Err(TgpiError::InvalidMessage(
-            "Model ID must be provider/model".to_string(),
-        ));
+        return Err(fail("Model ID must be provider/model".to_string()));
     };
     if provider.is_empty() || model.is_empty() {
-        return Err(TgpiError::InvalidMessage(
-            "Model ID must be provider/model".to_string(),
-        ));
+        return Err(fail("Model ID must be provider/model".to_string()));
     }
     Ok((provider.to_string(), model.to_string()))
 }
@@ -74,7 +67,7 @@ impl SettingsLock {
     async fn acquire(file: &Path) -> Result<Self> {
         let dir = lock_dir(file);
         if let Some(parent) = dir.parent().filter(|parent| !parent.as_os_str().is_empty()) {
-            smol::fs::create_dir_all(parent).await?;
+            smol::fs::create_dir_all(parent).await.stack()?;
         }
         for round in 0..LOCK_RETRIES {
             match smol::fs::create_dir(&dir).await {
@@ -84,17 +77,17 @@ impl SettingsLock {
                         match smol::fs::remove_dir(&dir).await {
                             Ok(()) => continue,
                             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                            Err(error) => return Err(error.into()),
+                            Err(error) => return Err(error).stack(),
                         }
                     }
                 }
-                Err(error) => return Err(error.into()),
+                Err(error) => return Err(error).stack(),
             }
             if round + 1 < LOCK_RETRIES {
                 smol::Timer::after(LOCK_RETRY_DELAY).await;
             }
         }
-        Err(store_error(format!("Settings are locked: {}", file.display())))
+        Err(fail(format!("Settings are locked: {}", file.display())))
     }
 }
 
@@ -122,23 +115,23 @@ async fn read_settings_map(path: &Path) -> Result<Map<String, Value>> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok(Map::new());
         }
-        Err(error) => return Err(error.into()),
+        Err(error) => return Err(error).stack(),
     };
     if text.trim().is_empty() {
         return Ok(Map::new());
     }
-    let value: Value = serde_json::from_str(&text)?;
+    let value: Value = serde_json::from_str(&text).stack()?;
     value
         .as_object()
         .cloned()
-        .ok_or_else(|| store_error("Settings root must be a JSON object"))
+        .ok_or_else(|| fail("Settings root must be a JSON object"))
 }
 
 fn optional_string(map: &Map<String, Value>, key: &str) -> Result<Option<String>> {
     match map.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(value)) if !value.is_empty() => Ok(Some(value.clone())),
-        Some(_) => Err(store_error(format!("Invalid settings field: {key}"))),
+        Some(_) => Err(fail(format!("Invalid settings field: {key}"))),
     }
 }
 
@@ -149,7 +142,7 @@ pub(crate) async fn read_default_from(path: &Path) -> Result<Option<(String, Str
     match (provider, model) {
         (Some(provider), Some(model)) => Ok(Some((provider, model))),
         (None, None) => Ok(None),
-        _ => Err(store_error("Incomplete global default model")),
+        _ => Err(fail("Incomplete global default model")),
     }
 }
 
@@ -185,7 +178,7 @@ async fn write_atomic(path: &Path, text: &str) -> Result<()> {
         use smol::fs::unix::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&tmp).await?;
+    let mut file = options.open(&tmp).await.stack()?;
     let written = async {
         file.write_all(text.as_bytes()).await?;
         file.flush().await
@@ -194,17 +187,17 @@ async fn write_atomic(path: &Path, text: &str) -> Result<()> {
     drop(file);
     if let Err(error) = written {
         let _ = smol::fs::remove_file(&tmp).await;
-        return Err(error.into());
+        return Err(error).stack();
     }
     if let Some(metadata) = existing
         && let Err(error) = smol::fs::set_permissions(&tmp, metadata.permissions()).await
     {
         let _ = smol::fs::remove_file(&tmp).await;
-        return Err(error.into());
+        return Err(error).stack();
     }
     if let Err(error) = smol::fs::rename(&tmp, path).await {
         let _ = smol::fs::remove_file(&tmp).await;
-        return Err(error.into());
+        return Err(error).stack();
     }
     Ok(())
 }
@@ -215,9 +208,7 @@ pub(crate) async fn write_default_to(
     model: &str,
 ) -> Result<()> {
     if provider.is_empty() || model.is_empty() {
-        return Err(TgpiError::InvalidMessage(
-            "Model ID must be provider/model".to_string(),
-        ));
+        return Err(fail("Model ID must be provider/model".to_string()));
     }
     let _lock = SettingsLock::acquire(path).await?;
     let mut map = read_settings_map(path).await?;
@@ -226,12 +217,12 @@ pub(crate) async fn write_default_to(
         Value::String(provider.to_string()),
     );
     map.insert("defaultModel".to_string(), Value::String(model.to_string()));
-    let text = serde_json::to_string_pretty(&Value::Object(map))?;
+    let text = serde_json::to_string_pretty(&Value::Object(map)).stack()?;
     write_atomic(path, &text).await?;
 
     let saved = read_default_from(path).await?;
     if saved.as_ref() != Some(&(provider.to_string(), model.to_string())) {
-        return Err(store_error("Global default model readback did not match"));
+        return Err(fail("Global default model readback did not match"));
     }
     Ok(())
 }

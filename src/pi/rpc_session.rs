@@ -1,3 +1,4 @@
+use stacked_errors::StackableErr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -8,7 +9,7 @@ use serde_json::Value;
 use smol::channel as mpsc;
 
 use crate::config::TgpiConfig;
-use crate::error::{Result, TgpiError};
+use crate::error::{Result, pi_process, pi_session};
 use crate::pi::rpc::{
     PromptDisposition, QueueMode, RpcClient, RpcClientOptions, RpcImage, collect_until_settled,
 };
@@ -71,13 +72,14 @@ impl RpcSession {
                     .join("tgpi")
                     .join("sessions")
                     .join(session_id);
-                smol::fs::create_dir_all(&directory).await?;
+                smol::fs::create_dir_all(&directory).await.stack()?;
                 directory.join("session.jsonl")
             }
         };
         // Pi global settings own the default model for every new process.
         let program = which::which("pi")
-            .map_err(|_| TgpiError::PiProcess("`pi` CLI not found on PATH".to_string()))?;
+            .map_err(|_| pi_process("`pi` CLI not found on PATH"))
+            .stack()?;
         let options = new_client_options(&config.workspace, program, session_path);
         Self::with_client(
             options,
@@ -117,7 +119,7 @@ impl RpcSession {
             .or(requested_path)
         else {
             client.stop().await;
-            return Err(TgpiError::PiSession(
+            return Err(pi_session(
                 "RPC get_state returned no session file".to_string(),
             ));
         };
@@ -153,17 +155,17 @@ impl RpcSession {
         let models = self.client.get_available_models().await?;
         let mut matches = models.into_iter().filter(|model| model.id == value);
         let Some(model) = matches.next() else {
-            return Err(TgpiError::PiSession(format!("Model not found: {value}")));
+            return Err(pi_session(format!("Model not found: {value}")));
         };
         if matches.next().is_some() {
-            return Err(TgpiError::PiSession(format!(
+            return Err(pi_session(format!(
                 "Model ID is ambiguous; use provider/model: {value}"
             )));
         }
         Ok((model.provider, model.id))
     }
 
-    async fn fail_turn<T>(&self, error: TgpiError) -> Result<T> {
+    async fn fail_turn<T>(&self, error: stacked_errors::Error) -> Result<T> {
         if let Err(abort_error) = self.client.abort().await {
             warn!("failed to abort erroneous RPC turn: {abort_error}");
         }
@@ -226,14 +228,14 @@ impl RpcSession {
                 }
                 Some(Err(_)) => {
                     return self
-                        .fail_turn(TgpiError::PiProcess(self.client.exit_error().unwrap_or_else(|| {
+                        .fail_turn(pi_process(self.client.exit_error().unwrap_or_else(|| {
                             "RPC event stream closed before agent_settled".to_string()
                         })))
                         .await;
                 }
                 None => {
                     return self
-                        .fail_turn(TgpiError::PiProcess(format!(
+                        .fail_turn(pi_process(format!(
                             "pi RPC turn timed out after {}s",
                             self.timeout.as_secs_f64()
                         )))
@@ -281,11 +283,12 @@ fn above_compact_threshold(tokens: Option<u64>, threshold: u64) -> bool {
 }
 
 fn parse_model(value: &str) -> Result<(String, String)> {
-    let (provider, model) = value.split_once('/').ok_or_else(|| {
-        TgpiError::PiSession(format!("RPC model must be provider/model: {value}"))
-    })?;
+    let (provider, model) = value
+        .split_once('/')
+        .ok_or_else(|| pi_session(format!("RPC model must be provider/model: {value}")))
+        .stack()?;
     if provider.is_empty() || model.is_empty() {
-        return Err(TgpiError::PiSession(format!(
+        return Err(pi_session(format!(
             "RPC model must be provider/model: {value}"
         )));
     }
@@ -324,12 +327,15 @@ fn image_mime(bytes: &[u8]) -> Option<&'static str> {
 async fn load_images(paths: &[PathBuf]) -> Result<Vec<RpcImage>> {
     let mut images = Vec::new();
     for path in paths {
-        let bytes = smol::fs::read(path).await.map_err(|error| {
-            TgpiError::PiSession(format!("cannot read image {}: {error}", path.display()))
-        })?;
-        let mime = image_mime(&bytes).ok_or_else(|| {
-            TgpiError::PiSession(format!("unsupported image format: {}", path.display()))
-        })?;
+        let bytes = smol::fs::read(path)
+            .await
+            .stack_err(crate::error::PiSessionError(format!(
+                "cannot read image {}",
+                path.display()
+            )))?;
+        let mime = image_mime(&bytes)
+            .ok_or_else(|| pi_session(format!("unsupported image format: {}", path.display())))
+            .stack()?;
         images.push(RpcImage::from_bytes(&bytes, mime)?);
     }
     Ok(images)
@@ -348,10 +354,10 @@ impl PiSession for RpcSession {
     async fn stats(&self) -> SessionStats {
         let result = async {
             let value = self.client.get_session_stats().await?;
-            let stats: RpcStats = serde_json::from_value(value).map_err(|error| {
-                TgpiError::PiProcess(format!("Invalid RPC session stats: {error}"))
-            })?;
-            Ok::<SessionStats, TgpiError>(SessionStats {
+            let stats: RpcStats = serde_json::from_value(value).stack_err(
+                crate::error::PiProcessError("Invalid RPC session stats".to_string()),
+            )?;
+            Ok::<SessionStats, stacked_errors::Error>(SessionStats {
                 session_id: stats.session_id,
                 total_messages: stats.total_messages,
                 tokens_in: stats.tokens.input,
@@ -564,9 +570,12 @@ mod tests {
                 }
             }))
             .expect("error message");
-        assert_eq!(
-            mapper.into_result().expect_err("provider error").to_string(),
-            "pi session error: provider failed"
+        assert!(
+            mapper
+                .into_result()
+                .expect_err("provider error")
+                .to_string()
+                .contains("pi session error: provider failed")
         );
     }
 

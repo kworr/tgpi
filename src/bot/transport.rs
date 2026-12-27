@@ -5,6 +5,7 @@
 
 use log::warn;
 use serde::de::DeserializeOwned;
+use stacked_errors::StackableErr;
 use tgbot::api::{Client, ExecuteError, Method};
 use tgbot::types::{
     ChatAction, ChatPeerId, DeleteMessage, EditMessageText, InlineKeyboardMarkup, InputFile,
@@ -14,6 +15,7 @@ use tgbot::types::{
 
 use crate::conversation::GENERAL_THREAD_ID;
 pub use crate::conversation::ThreadId;
+use crate::error::Result as TgpiResult;
 
 /// Telegram message length limit.
 pub const TELEGRAM_MESSAGE_LIMIT: usize = 4096;
@@ -23,9 +25,9 @@ pub type ChatId = i64;
 /// Telegram message identifier.
 pub type MessageId = Integer;
 /// Map a canonical internal thread ID to Telegram's optional wire field.
-/// General keeps the existing omitted-field behavior until live verification.
-pub fn thread_field(thread_id: ThreadId) -> Option<ThreadId> {
-    (thread_id != GENERAL_THREAD_ID).then_some(thread_id)
+/// Supergroup General omits the field; private topics always send their id.
+pub fn thread_field(chat_id: ChatId, thread_id: ThreadId) -> Option<ThreadId> {
+    (chat_id >= 0 || thread_id != GENERAL_THREAD_ID).then_some(thread_id)
 }
 
 fn is_not_modified(err: &ExecuteError) -> bool {
@@ -180,7 +182,7 @@ pub async fn send_error(
     chat: ChatId,
     thread: Option<ThreadId>,
     text: &str,
-) -> Result<Message, crate::error::TgpiError> {
+) -> TgpiResult<Message> {
     let text = match crate::format::preformatted(text) {
         Ok(text) => text,
         Err(e) => {
@@ -192,7 +194,7 @@ pub async fn send_error(
     if let Err(e) = &result {
         eprintln!("cannot send Telegram error message {text:?}: {e:?}");
     }
-    result.map_err(Into::into)
+    result.stack()
 }
 
 /// Send one HTML message with an inline keyboard.
@@ -451,8 +453,9 @@ mod tests {
 
     #[test]
     fn canonical_threads_map_to_the_telegram_boundary() {
-        assert_eq!(thread_field(GENERAL_THREAD_ID), None);
-        assert_eq!(thread_field(20), Some(20));
+        assert_eq!(thread_field(-1001, GENERAL_THREAD_ID), None);
+        assert_eq!(thread_field(-1001, 20), Some(20));
+        assert_eq!(thread_field(10, GENERAL_THREAD_ID), Some(GENERAL_THREAD_ID));
     }
     use smol::io::{AsyncReadExt, AsyncWriteExt};
 
