@@ -261,8 +261,9 @@ impl ChatStore {
     /// The session file and its directory go with the row. The directory is removed
     /// only when the session file leaves it empty, so a bootstrapped session that lives
     /// next to other files never loses them. A file that cannot be removed keeps its
-    /// row, so the next start retries.
-    pub async fn prune_sessions(&self, days: u32) -> usize {
+    /// row, so the next start retries. `keep` is the configured bootstrap session, which
+    /// must survive so the registry can reserve it after startup.
+    pub async fn prune_sessions(&self, days: u32, keep: Option<&Path>) -> usize {
         if days == 0 {
             return 0;
         }
@@ -278,6 +279,9 @@ impl ChatStore {
         let mut removed = 0;
         for path in expired {
             let session_path = Path::new(&path);
+            if keep.is_some_and(|keep| same_file(session_path, keep)) {
+                continue;
+            }
             // Every prompt appends to the session file, so its modification time is the
             // real last use. A row stamped before the file was written (for example while
             // status updates were off) must not authorize deleting a live transcript.
@@ -553,6 +557,14 @@ fn file_stamp(path: &Path) -> Option<i64> {
         .ok()
         .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
         .map(|d| d.as_secs() as i64)
+}
+
+/// Whether two paths point at the same existing file, falling back to lexical equality.
+fn same_file(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
 }
 
 /// The session id of a session file, in either layout.
@@ -1143,7 +1155,7 @@ mod tests {
             }
 
             assert_eq!(
-                store.prune_sessions(365).await,
+                store.prune_sessions(365, None).await,
                 0,
                 "a recently used file stays"
             );
@@ -1161,6 +1173,37 @@ mod tests {
                 stamp.is_some_and(|stamp| stamp > now_secs() - 86_400),
                 "the row takes the file's stamp"
             );
+        });
+    }
+
+    #[test]
+    fn prune_keeps_the_configured_bootstrap_session() {
+        smol::block_on(async {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let session_dir = dir.path().join("sessions").join("bootstrap");
+            std::fs::create_dir_all(&session_dir).expect("session dir");
+            let file = session_dir.join("session.jsonl");
+            std::fs::write(&file, "").expect("session file");
+            let long_ago = now_secs() - 400 * 86_400;
+            let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(long_ago as u64);
+            std::fs::File::options()
+                .write(true)
+                .open(&file)
+                .expect("open session file")
+                .set_modified(stamp)
+                .expect("backdate session file");
+            let store = store_in_dir(&dir);
+
+            assert_eq!(
+                store.prune_sessions(365, Some(&file)).await,
+                0,
+                "the configured bootstrap session must survive"
+            );
+            assert!(file.exists(), "the restored session file must stay");
+            assert_eq!(store.session_count(), 1, "its row must stay too");
+
+            assert_eq!(store.prune_sessions(365, None).await, 1);
+            assert!(!file.exists(), "without the exclusion it ages out");
         });
     }
 
@@ -1213,7 +1256,7 @@ mod tests {
                 }
             }
 
-            let removed = store.prune_sessions(365).await;
+            let removed = store.prune_sessions(365, None).await;
             assert_eq!(removed, 2, "only the unbound old sessions go");
             assert_eq!(
                 store.session_count(),

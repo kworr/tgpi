@@ -163,7 +163,10 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
     // Forget sessions nobody has used for the configured retention period, together
     // with their files.
     store
-        .prune_sessions(config.session_retention_days)
+        .prune_sessions(
+            config.session_retention_days,
+            config.pi_session_path.as_deref(),
+        )
         .await;
     let sessions = SessionRegistry::new(config.clone(), store.clone());
     let chat_state = state::BotChatState::new();
