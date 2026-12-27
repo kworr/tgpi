@@ -39,7 +39,11 @@ CREATE TABLE IF NOT EXISTS chats (\
     topic_name TEXT,\
     updated_at INTEGER NOT NULL\
 );\
-CREATE INDEX IF NOT EXISTS chats_by_session ON chats(session_path);";
+CREATE INDEX IF NOT EXISTS chats_by_session ON chats(session_path);\
+CREATE TABLE IF NOT EXISTS meta (\
+    key TEXT PRIMARY KEY,\
+    value TEXT NOT NULL\
+);";
 
 /// One chat's durable state, keyed by [`crate::bot::state::ChatKey`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -277,13 +281,31 @@ impl ChatStore {
 
     /// Import `state.toml` once, then rename it.
     ///
-    /// The import is one transaction and the file is renamed only after it commits, so a
-    /// failed start leaves the legacy file in place for the next attempt.
+    /// The import is one transaction and records its completion in the same transaction, so a
+    /// failed start leaves the legacy file in place for the next attempt, and a committed
+    /// import is never replayed even when the archive rename fails.
     fn import_legacy(&self, legacy: &Path) {
         let text = match std::fs::read_to_string(legacy) {
             Ok(text) => text,
             Err(_) => return,
         };
+        let already_imported = smol::block_on(async {
+            let conn = self.conn.lock().await;
+            scalar(
+                &conn,
+                "SELECT count(*) FROM meta WHERE key = 'legacy_imported'",
+                (),
+            )
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(0)
+                > 0
+        });
+        if already_imported {
+            archive_legacy(legacy, "legacy state was already imported");
+            return;
+        }
         let parsed: LegacyFile = match toml::from_str(&text) {
             Ok(parsed) => parsed,
             Err(e) => {
@@ -349,6 +371,19 @@ impl ChatStore {
                 chats += 1;
             }
             if failed {
+                if let Err(e) = tx.rollback().await {
+                    warn!("cannot roll back the legacy import: error={e}");
+                }
+                return false;
+            }
+            if let Err(e) = tx
+                .execute(
+                    "INSERT INTO meta (key, value) VALUES ('legacy_imported', '1')",
+                    (),
+                )
+                .await
+            {
+                warn!("cannot record the legacy import: error={e}");
                 if let Err(e) = tx.rollback().await {
                     warn!("cannot roll back the legacy import: error={e}");
                 }
@@ -594,6 +629,17 @@ fn remove_session_files(path: &Path) -> std::io::Result<()> {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
+    }
+}
+
+/// Rename a consumed legacy state file aside, logging whether the archive worked.
+fn archive_legacy(legacy: &Path, message: &str) {
+    match std::fs::rename(legacy, legacy.with_extension("toml.migrated")) {
+        Ok(()) => info!("{message}: path={}", legacy.display()),
+        Err(e) => warn!(
+            "{message} but cannot rename it: path={} error={e}",
+            legacy.display()
+        ),
     }
 }
 
@@ -849,6 +895,49 @@ mod tests {
             assert!(store.status_owner(6).await.is_none());
             assert!(!legacy.exists(), "legacy file must be renamed");
             assert!(dir.path().join("state.toml.migrated").exists());
+        });
+    }
+
+    #[test]
+    fn a_committed_legacy_import_is_not_replayed_when_archiving_fails() {
+        smol::block_on(async {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            // A directory on the archive path makes the rename fail after the commit.
+            std::fs::create_dir_all(dir.path().join("state.toml.migrated"))
+                .expect("blocking archive directory");
+            let legacy = dir.path().join("state.toml");
+            std::fs::write(
+                &legacy,
+                "[[chat]]\nkey = \"10::20\"\nsession_path = \"/s/session.jsonl\"\n\
+                 status_message_id = 5\ntopic_name = \"Work\"\n",
+            )
+            .expect("write legacy state");
+
+            let store = store_in_dir(&dir);
+            assert!(legacy.exists(), "the failed archive leaves the file behind");
+            assert_eq!(
+                store
+                    .get("10::20")
+                    .await
+                    .and_then(|chat| chat.status_message_id),
+                Some(5),
+                "the first import committed"
+            );
+            store
+                .update("10::20", |chat| chat.status_message_id = Some(9))
+                .await
+                .expect("newer chat state");
+            drop(store);
+
+            let store = store_in_dir(&dir);
+            assert_eq!(
+                store
+                    .get("10::20")
+                    .await
+                    .and_then(|chat| chat.status_message_id),
+                Some(9),
+                "the replay must not overwrite newer state"
+            );
         });
     }
 
