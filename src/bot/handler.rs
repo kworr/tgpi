@@ -389,33 +389,38 @@ pub async fn photo_handler(
 
     // The answer goes out before the post-turn housekeeping: compaction may wait minutes, and
     // the user would keep reading "Processing image" for a response that already exists.
-    match result {
+    let delivered = match result {
         Ok(response) => {
             let formatted = progress::answer_body(&response.text);
             // Transport has already reported chunk errors to General or the logs.
-            let _ = transport::send_html_split(
-                bot,
-                tg::chat_id(msg),
-                tg::thread_id(msg),
-                &formatted,
-            )
-            .await;
+            transport::send_html_split(bot, tg::chat_id(msg), tg::thread_id(msg), &formatted)
+                .await
+                .is_ok()
         }
         Err(e) => {
             error!("failed to process image prompt: error={}", e);
-            transport::send_in(
+            match transport::send_in(
                 bot,
                 tg::chat_id(msg),
                 tg::thread_id(msg),
                 format!("❌ {}", to_friendly_error(&e)),
             )
             .await
-            .ok();
+            {
+                Ok(_) => true,
+                Err(send_error) => {
+                    warn!("failed to send photo prompt error: error={send_error}");
+                    false
+                }
+            }
         }
-    }
+    };
 
-    // The progress message has done its job: the answer or the failure is in the chat now.
-    if let Err(e) = transport::delete_message(bot, tg::chat_id(msg), status_msg.id).await {
+    // Delete the progress message only after the answer or the failure is in the chat;
+    // when delivery failed Telegram is unreachable and the delete would fail too.
+    if delivered
+        && let Err(e) = transport::delete_message(bot, tg::chat_id(msg), status_msg.id).await
+    {
         warn!("failed to delete photo progress message: error={e}");
     }
 
