@@ -10,6 +10,7 @@ pub mod status;
 pub mod tg;
 pub mod topic;
 pub mod transport;
+pub mod turn;
 mod temp_file;
 mod tool_state;
 mod update_handler;

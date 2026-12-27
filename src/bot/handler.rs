@@ -1,7 +1,5 @@
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
 
 use log::{error, info, warn};
 use smol::channel as mpsc;
@@ -10,13 +8,13 @@ use tgbot::api::Client;
 use tgbot::types::{GetFile, Message};
 
 use crate::bot::picker::PickerCache;
-use crate::bot::progress::{self, ToolCall};
 use crate::bot::state::{self, BotChatState, ChatKey};
 use crate::bot::status;
 use crate::bot::temp_file::TempFile;
 use crate::bot::tg;
 use crate::bot::tool_state::{self, ToolStateGuard, ToolStateStore};
 use crate::bot::transport::{self, ChatId, MessageId, ThreadId};
+use crate::bot::turn::TurnPoster;
 use crate::config::TgpiConfig;
 use crate::error::to_friendly_error;
 use crate::format::escape_html;
@@ -295,54 +293,37 @@ pub async fn photo_handler(
         return Ok(());
     };
 
-    let status_msg = transport::send_in(
-        bot,
+    // The photo itself opens the turn message; it stays on Telegram servers, so
+    // the rich media entry only reuses its file_id.
+    let mut poster = TurnPoster::new(
+        bot.clone(),
         tg::chat_id(msg),
         tg::thread_id(msg),
-        "📸 Downloading image...",
-    )
-    .await?;
+        state.config.tool_verbosity,
+    );
+    poster.add_photo("photo", &file_id);
+    poster.flush(true).await;
 
     // Download from Telegram
     let temp_file = TempFile::new("photo", "jpg");
     let img_path = temp_file.path().to_path_buf();
     let resp = match download_telegram_file(bot, state, &file_id).await {
-        Ok(b) => b,
+        Ok(bytes) => bytes,
         Err(e) => {
-            transport::edit_text(
-                bot,
-                tg::chat_id(msg),
-                status_msg.id,
-                &format!("❌ Download failed: {e}"),
-            )
-            .await
-            .ok();
+            poster.append_error(&format!("Download failed: {e}")).await;
+            poster.close().await;
             return Ok(());
         }
     };
     if let Err(e) = temp_file.write(&resp).await {
-        transport::edit_text(
-            bot,
-            tg::chat_id(msg),
-            status_msg.id,
-            &format!("❌ File write failed: {e}"),
-        )
-        .await
-        .ok();
+        poster.append_error(&format!("File write failed: {e}")).await;
+        poster.close().await;
         return Ok(());
     };
 
     info!("photo file downloaded: path={}", img_path.display());
 
     state.chat_state.record_prompt(&key, &caption).await;
-    transport::edit_text(
-        bot,
-        tg::chat_id(msg),
-        status_msg.id,
-        "📸 Processing image...",
-    )
-    .await
-    .ok();
     transport::send_typing(bot, tg::chat_id(msg), tg::thread_id(msg))
         .await
         .ok();
@@ -350,16 +331,11 @@ pub async fn photo_handler(
     // Process with image
     let ctx = state::chat_key_to_context(&key);
     let session = match state.sessions.get_or_create(&ctx).await {
-        Ok(s) => s,
+        Ok(session) => session,
         Err(e) => {
-            transport::edit_text(
-                bot,
-                tg::chat_id(msg),
-                status_msg.id,
-                &format!("❌ Session error: {e}"),
-            )
-            .await
-            .ok();
+            poster.append_error(&format!("Session error: {e}")).await;
+            poster.close().await;
+            smol::fs::remove_file(&img_path).await.ok();
             return Ok(());
         }
     };
@@ -387,42 +363,18 @@ pub async fn photo_handler(
     // Cleanup temp file
     smol::fs::remove_file(&img_path).await.ok();
 
-    // The answer goes out before the post-turn housekeeping: compaction may wait minutes, and
-    // the user would keep reading "Processing image" for a response that already exists.
-    let delivered = match result {
+    match result {
         Ok(response) => {
-            let formatted = progress::answer_body(&response.text);
-            // Transport has already reported chunk errors to General or the logs.
-            transport::send_html_split(bot, tg::chat_id(msg), tg::thread_id(msg), &formatted)
-                .await
-                .is_ok()
+            if !response.text.trim().is_empty() {
+                poster.append_text(&response.text).await;
+            }
         }
         Err(e) => {
             error!("failed to process image prompt: error={}", e);
-            match transport::send_in(
-                bot,
-                tg::chat_id(msg),
-                tg::thread_id(msg),
-                format!("❌ {}", to_friendly_error(&e)),
-            )
-            .await
-            {
-                Ok(_) => true,
-                Err(send_error) => {
-                    warn!("failed to send photo prompt error: error={send_error}");
-                    false
-                }
-            }
+            poster.append_error(&to_friendly_error(&e)).await;
         }
-    };
-
-    // Delete the progress message only after the answer or the failure is in the chat;
-    // when delivery failed Telegram is unreachable and the delete would fail too.
-    if delivered
-        && let Err(e) = transport::delete_message(bot, tg::chat_id(msg), status_msg.id).await
-    {
-        warn!("failed to delete photo progress message: error={e}");
     }
+    poster.close().await;
 
     finish_turn(
         bot,
@@ -436,17 +388,6 @@ pub async fn photo_handler(
     .await;
 
     Ok(())
-}
-
-/// Record a streaming edit result and report whether publication succeeded.
-fn log_edit(result: Result<(), tgbot::api::ExecuteError>) -> bool {
-    match result {
-        Ok(()) => true,
-        Err(e) => {
-            warn!("streaming edit failed: error={}", e);
-            false
-        }
-    }
 }
 
 /// Reaction on a prompt while its turn runs.
@@ -497,147 +438,6 @@ async fn clear_tracked_reaction_with<F, Fut, E>(
 /// A command too long for one message goes out as several messages, so the
 /// whole command line stays visible. The first message carries the header and
 /// is the one later edited to show the result.
-/// Report how long a chat-visible post took, so Telegram throttling shows up in the log.
-///
-/// Activity is posted from the same task that consumes Pi's stream, so a slow send is
-/// also chat-visible lag: the model may already be several steps ahead of the messages.
-fn log_post(kind: &str, started: Instant, written: usize) {
-    let elapsed = started.elapsed();
-    if elapsed >= Duration::from_secs(1) {
-        warn!(
-            "slow {kind} post: messages={written} ms={}",
-            elapsed.as_millis()
-        );
-    } else {
-        info!(
-            "{kind} posted: messages={written} ms={}",
-            elapsed.as_millis()
-        );
-    }
-}
-
-async fn send_tool(
-    bot: &Client,
-    chat_id: i64,
-    thread_id: Option<i64>,
-    call: &ToolCall,
-    tail: &[String],
-    verbosity: crate::config::ToolVerbosity,
-) -> Option<(Vec<transport::MessageId>, Option<String>)> {
-    let started = Instant::now();
-    let result = post_tool(bot, chat_id, thread_id, call, tail, verbosity).await;
-    let written = result.as_ref().map_or(0, |(ids, _)| ids.len());
-    log_post("tool", started, written);
-    result
-}
-
-async fn post_tool(
-    bot: &Client,
-    chat_id: i64,
-    thread_id: Option<i64>,
-    call: &ToolCall,
-    tail: &[String],
-    verbosity: crate::config::ToolVerbosity,
-) -> Option<(Vec<transport::MessageId>, Option<String>)> {
-    let chunks = progress::command_chunks(call.summary.as_deref());
-    if chunks.is_empty() {
-        let text = progress::tool_message(call, None, tail, verbosity);
-        return match transport::send_in_html(bot, chat_id, thread_id, text).await {
-            Ok(message) => Some((vec![message.id], None)),
-            Err(e) => {
-                warn!("failed to post a tool call: error={}", e);
-                None
-            }
-        };
-    }
-
-    let mut message_ids = Vec::new();
-    let mut first_chunk = None;
-    for (index, chunk) in chunks.iter().enumerate() {
-        let text = if index == 0 {
-            progress::tool_message(call, Some(chunk), tail, verbosity)
-        } else {
-            progress::command_message(chunk)
-        };
-        match transport::send_in_html(bot, chat_id, thread_id, text).await {
-            Ok(message) => {
-                message_ids.push(message.id);
-                if index == 0 {
-                    first_chunk = Some(chunk.clone());
-                }
-            }
-            Err(e) => {
-                warn!("failed to post a tool call: error={}", e);
-                break;
-            }
-        }
-    }
-    (!message_ids.is_empty()).then_some((message_ids, first_chunk))
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum AnswerDelivery {
-    Complete,
-    NotDelivered,
-    Incomplete,
-}
-
-impl AnswerDelivery {
-    fn suppresses_fallback(self) -> bool {
-        matches!(self, Self::Complete | Self::Incomplete)
-    }
-}
-
-/// Post one prepared answer and report whether a full fallback is safe.
-async fn post_answer(
-    bot: &Client,
-    chat_id: i64,
-    thread_id: Option<i64>,
-    text: &str,
-) -> AnswerDelivery {
-    let started = Instant::now();
-    let result = transport::send_html_split(bot, chat_id, thread_id, text).await;
-
-    match result {
-        Ok(Some(message)) => {
-            info!(
-                "answer chunk posted: message_id={} text_len={} ms={}",
-                message.id,
-                text.len(),
-                started.elapsed().as_millis()
-            );
-            AnswerDelivery::Complete
-        }
-        Ok(None) => AnswerDelivery::NotDelivered,
-        Err(_) => {
-            // All chunks were attempted and reported. A full fallback could duplicate accepted chunks.
-            AnswerDelivery::Incomplete
-        }
-    }
-}
-
-/// Post the text left in the buffer, when there is any.
-async fn flush_text(
-    bot: &Client,
-    chat_id: i64,
-    thread_id: Option<i64>,
-    pending: &mut TurnBuffer,
-    posted: &AtomicBool,
-) {
-    let pending = pending.take_partial();
-    if pending.trim().is_empty() {
-        return;
-    }
-    let text = progress::answer_body(&pending);
-    if !text.is_empty()
-        && post_answer(bot, chat_id, thread_id, &text)
-            .await
-            .suppresses_fallback()
-    {
-        posted.store(true, Ordering::Relaxed);
-    }
-}
-
 /// Whether an event marks LLM activity and refreshes counters mid-run.
 fn status_activity_event(event: &PiEvent) -> bool {
     matches!(event, PiEvent::TurnStart | PiEvent::Usage { .. })
@@ -665,23 +465,9 @@ fn apply_turn_event(
     }
 }
 
-/// Post one reasoning block: each chunk becomes a folded blockquote message.
-async fn flush_thinking(
-    bot: &Client,
-    chat_id: i64,
-    thread_id: Option<i64>,
-    buffer: &mut String,
-) {
+async fn flush_thinking(poster: &mut TurnPoster, buffer: &mut String) {
     let text = std::mem::take(buffer);
-    let started = Instant::now();
-    let mut written = 0;
-    for message in progress::thinking_messages(&text) {
-        match transport::send_in_html(bot, chat_id, thread_id, message).await {
-            Ok(_) => written += 1,
-            Err(e) => warn!("failed to post reasoning: error={}", e),
-        }
-    }
-    log_post("reasoning", started, written);
+    poster.append_thinking(&text, false).await;
 }
 
 /// Process a text prompt through the Pi session with streaming.
@@ -721,14 +507,12 @@ async fn process_prompt(
     let status_path = info.session_path.clone();
     let verbosity = state.config.tool_verbosity;
     let chat_key = key.clone();
-    let posted = Arc::new(AtomicBool::new(false));
-    let posted_flag = posted.clone();
     let edit_task = async move {
-        let posted = posted_flag;
-        // Each Pi turn owns one answer buffer, posted complete at turn_end.
+        // Each Pi turn owns one answer buffer; its text joins the turn transcript.
         let mut pending = TurnBuffer::default();
         let mut thinking = String::new();
         let mut tools = ToolStateGuard::new(status_state.tool_state.clone(), &chat_key);
+        let mut poster = TurnPoster::new(bot_clone.clone(), chat_id, thread_id, verbosity);
 
         while let Ok(event) = rx.recv().await {
             if status_activity_event(&event)
@@ -750,20 +534,14 @@ async fn process_prompt(
             }
             if matches!(&event, PiEvent::TextDelta { .. }) {
                 // Text closes a reasoning block that came without an end event.
-                flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
+                flush_thinking(&mut poster, &mut thinking).await;
             }
             let event = match apply_turn_event(&mut pending, event) {
                 Ok(None) => continue,
                 Ok(Some(text)) => {
-                    flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
+                    flush_thinking(&mut poster, &mut thinking).await;
                     if !text.trim().is_empty() {
-                        let formatted = progress::answer_body(&text);
-                        if post_answer(&bot_clone, chat_id, thread_id, &formatted)
-                            .await
-                            .suppresses_fallback()
-                        {
-                            posted.store(true, Ordering::Relaxed);
-                        }
+                        poster.append_text(&text).await;
                     }
                     continue;
                 }
@@ -771,91 +549,46 @@ async fn process_prompt(
             };
             match event {
                 PiEvent::ThinkingDelta { delta } => {
-                    // Posted as a folded blockquote when the block ends.
                     thinking.push_str(&delta);
                 }
                 PiEvent::ThinkingEnd => {
-                    flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
+                    flush_thinking(&mut poster, &mut thinking).await;
                 }
-                PiEvent::ToolStart { tool_name, tool_call_id, summary } => {
-                    flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
+                PiEvent::ToolStart {
+                    tool_name,
+                    tool_call_id,
+                    summary,
+                } => {
+                    flush_thinking(&mut poster, &mut thinking).await;
                     // The execution start enriches the same call with full arguments.
-                    let repeated = tool_state::start(
+                    tool_state::start(
                         &mut tools,
                         tool_call_id.clone(),
-                        tool_name,
-                        summary,
+                        tool_name.clone(),
+                        summary.clone(),
                     );
-
-                    // Post the call once, on the event that carries its arguments.
-                    let should_post = tools.get(&tool_call_id).is_some_and(|tool| {
-                        tool.message_ids.is_empty()
-                            && (repeated || tool.call.summary.is_some())
-                            && progress::is_visible(verbosity, &tool.call)
-                    });
-                    if should_post
-                        && let Some(tool) = tools.get_mut(&tool_call_id)
-                    {
-                        let posted = send_tool(
-                            &bot_clone,
-                            chat_id,
-                            thread_id,
-                            &tool.call,
-                            &tool.tail,
-                            verbosity,
-                        )
+                    poster
+                        .tool_start(&tool_call_id, &tool_name, summary, true)
                         .await;
-                        if let Some((message_ids, first_chunk)) = posted {
-                            tool.message_ids = message_ids;
-                            tool.first_chunk = first_chunk;
-                        }
-                    }
                 }
-                PiEvent::ToolEnd { tool_call_id, is_error, duration_ms } => {
+                PiEvent::ToolEnd {
+                    tool_call_id,
+                    is_error,
+                    duration_ms,
+                } => {
                     // A verdict only comes from the execution event; the streaming one
                     // closes the same call without one.
                     if is_error.is_none() {
                         continue;
                     }
-                    let published = {
-                        let Some(tool) = tools.get_mut(&tool_call_id) else {
-                            continue;
-                        };
+                    if let Some(tool) = tools.get_mut(&tool_call_id) {
                         tool.call.is_error = is_error;
                         tool.call.duration_ms = duration_ms;
-                        if let Some(message_id) = tool.message_ids.first().copied() {
-                            let text = progress::tool_message(
-                                &tool.call,
-                                tool.first_chunk.as_deref(),
-                                &tool.tail,
-                                verbosity,
-                            );
-                            log_edit(
-                                transport::edit_text(&bot_clone, chat_id, message_id, &text).await,
-                            )
-                        } else if progress::is_visible(verbosity, &tool.call) {
-                            // `errors-only` posts a failed call only now, with its output.
-                            let posted = send_tool(
-                                &bot_clone,
-                                chat_id,
-                                thread_id,
-                                &tool.call,
-                                &tool.tail,
-                                verbosity,
-                            )
-                            .await;
-                            if let Some((message_ids, first_chunk)) = posted {
-                                tool.message_ids = message_ids;
-                                tool.first_chunk = first_chunk;
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            true
-                        }
-                    };
-                    tool_state::finish(&mut tools, &tool_call_id, published);
+                    }
+                    poster
+                        .tool_end(&tool_call_id, is_error, duration_ms)
+                        .await;
+                    tool_state::finish(&mut tools, &tool_call_id, true);
                 }
                 PiEvent::ToolOutput {
                     tool_call_id,
@@ -863,6 +596,7 @@ async fn process_prompt(
                     ..
                 } => {
                     tool_state::output(&mut tools, &tool_call_id, &output);
+                    poster.tool_output(&tool_call_id, &output).await;
                 }
                 PiEvent::Usage { .. } => {
                     // Could store this for /context command
@@ -871,60 +605,51 @@ async fn process_prompt(
                     unreachable!("answer events are handled before tool dispatch");
                 }
                 PiEvent::Error { message } => {
-                    flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
-                    // Keep the existing error-path behavior for partial text.
-                    flush_text(&bot_clone, chat_id, thread_id, &mut pending, &posted).await;
-                    let err_text = format!("❌ <i>{}</i>", escape_html(&message));
-                    if post_answer(&bot_clone, chat_id, thread_id, &err_text)
-                        .await
-                        .suppresses_fallback()
-                    {
-                        posted.store(true, Ordering::Relaxed);
+                    flush_thinking(&mut poster, &mut thinking).await;
+                    let pending_text = pending.take_partial();
+                    if !pending_text.trim().is_empty() {
+                        poster.append_text(&pending_text).await;
                     }
+                    poster.append_error(&message).await;
+                    poster.close().await;
                 }
             }
         }
 
-        // The channel closed: post whatever text and reasoning are left.
-        flush_thinking(&bot_clone, chat_id, thread_id, &mut thinking).await;
-        flush_text(&bot_clone, chat_id, thread_id, &mut pending, &posted).await;
+        // The channel closed: keep whatever text and reasoning are left for the close.
+        flush_thinking(&mut poster, &mut thinking).await;
+        let pending_text = pending.take_partial();
+        if !pending_text.trim().is_empty() {
+            poster.append_text(&pending_text).await;
+        }
+        poster
     };
 
     // Poll prompt production and Telegram consumption in the same task. Dropping
     // this future during recovery therefore drops both sides and cannot leave a
-    // detached sender behind.
-    let (result, ()) = smol::future::zip(
+    // detached sender behind; the poster's drop guard closes the open message.
+    let (result, mut poster) = smol::future::zip(
         session.prompt_streaming_gated(prompt, tx, &prompt_gate),
         edit_task,
     )
     .await;
 
-    // The streaming task posted nothing: deliver the whole answer at once.
-    if !posted.load(Ordering::Relaxed)
-        && let Ok(response) = &result
-        && !response.text.trim().is_empty()
-    {
-        let formatted = progress::answer_body(&response.text);
-        let delivery = post_answer(bot, chat_id, thread_id, &formatted).await;
-        if delivery.suppresses_fallback() {
-            posted.store(true, Ordering::Relaxed);
-        } else if let Err(e) = transport::send_in(
-            bot,
-            chat_id,
-            thread_id,
-            "❌ Answer delivery failed. Please retry.",
-        )
-        .await
-        {
-            warn!("failed to report answer delivery failure: error={e}");
+    match result {
+        Ok(response) => {
+            if !poster.has_text() && !response.text.trim().is_empty() {
+                poster.append_text(&response.text).await;
+            }
+        }
+        Err(e) => {
+            error!("failed to process prompt: error={}", e);
+            poster.append_error(&to_friendly_error(&e)).await;
         }
     }
+    poster.close().await;
 
     // The turn is over: the answer is out, so compact a large context and bring the status
     // line up to date, also after a failure.
     finish_turn(bot, state, key, chat_id, thread_id, &session, status_id).await;
-
-    result?;
 
     Ok(())
 }
@@ -1048,13 +773,6 @@ pub async fn retry_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn partial_answer_delivery_suppresses_full_fallback() {
-        assert!(AnswerDelivery::Complete.suppresses_fallback());
-        assert!(AnswerDelivery::Incomplete.suppresses_fallback());
-        assert!(!AnswerDelivery::NotDelivered.suppresses_fallback());
-    }
 
     #[test]
     fn missing_telegram_file_path_is_an_error() {

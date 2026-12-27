@@ -3,12 +3,12 @@
 //! Every outbound message carries the forum topic it answers: without
 //! `message_thread_id` Telegram delivers it to the General topic.
 
-use log::{error, warn};
+use log::warn;
 use tgbot::api::{Client, ExecuteError};
 use tgbot::types::{
-    ChatAction, ChatPeerId, DeleteMessage, EditMessageText, InlineKeyboardMarkup, InputText,
-    Integer, Message, ParseMode, ReactionType, ReplyMarkup, ReplyParameters, SendChatAction,
-    SendMessage, SetMessageReaction,
+    ChatAction, ChatPeerId, DeleteMessage, EditMessageText, InlineKeyboardMarkup, InputFile,
+    InputMediaPhoto, InputRichMessage, InputText, Integer, Message, ParseMode, ReactionType,
+    ReplyMarkup, ReplyParameters, SendChatAction, SendMessage, SendRichMessage, SetMessageReaction,
 };
 
 use crate::conversation::GENERAL_THREAD_ID;
@@ -48,6 +48,106 @@ pub async fn send_in(
     text: impl Into<String>,
 ) -> Result<Message, ExecuteError> {
     send_input(bot, chat, thread, InputText::from(text.into())).await
+}
+
+/// One media file referenced from rich Markdown as `tg://photo?id=<id>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RichMedia {
+    pub id: String,
+    /// A Telegram `file_id` already uploaded to Telegram.
+    pub file_id: String,
+}
+
+/// A rich message that was delivered, and whether Telegram accepted the rich payload.
+#[derive(Debug)]
+pub struct RichSent {
+    pub message: Message,
+    /// True when Telegram rejected the rich Markdown and the text went out plain.
+    pub plain: bool,
+}
+
+fn rich_message(markdown: &str, media: &[RichMedia]) -> InputRichMessage {
+    let message = InputRichMessage::markdown(markdown);
+    if media.is_empty() {
+        return message;
+    }
+    message.with_media(media.iter().map(|item| {
+        (
+            item.id.clone(),
+            InputMediaPhoto::from(InputFile::file_id(item.file_id.clone())),
+        )
+    }))
+}
+
+/// Send one rich Markdown message, falling back to plain text when Telegram rejects it.
+pub async fn send_rich(
+    bot: &Client,
+    chat: ChatId,
+    thread: Option<ThreadId>,
+    markdown: &str,
+    media: &[RichMedia],
+) -> Result<RichSent, ExecuteError> {
+    let mut request = SendRichMessage::new(chat, rich_message(markdown, media));
+    if let Some(thread) = thread {
+        request = request.with_message_thread_id(thread);
+    }
+    match bot.execute(request).await {
+        Ok(message) => Ok(RichSent {
+            message,
+            plain: false,
+        }),
+        Err(error) => {
+            warn!("rich message rejected, retrying as plain text: error={error}");
+            let message = send_in(bot, chat, thread, markdown.to_string()).await?;
+            Ok(RichSent {
+                message,
+                plain: true,
+            })
+        }
+    }
+}
+
+/// Edit a message with rich Markdown, falling back to plain text on rejection.
+///
+/// Returns `Ok(true)` when the edit had to fall back to plain text, so later edits
+/// of the same message stay plain.
+pub async fn edit_rich(
+    bot: &Client,
+    chat: ChatId,
+    message_id: MessageId,
+    markdown: &str,
+    media: &[RichMedia],
+) -> Result<bool, ExecuteError> {
+    let request = EditMessageText::for_chat_message_rich(
+        ChatPeerId::from(chat),
+        message_id,
+        rich_message(markdown, media),
+    );
+    match bot.execute(request).await {
+        Ok(_) => Ok(false),
+        Err(error) if is_not_modified(&error) => Ok(false),
+        Err(error) => {
+            warn!("rich edit rejected, retrying as plain text: error={error}");
+            edit_plain(bot, chat, message_id, markdown).await?;
+            Ok(true)
+        }
+    }
+}
+
+/// Edit a message with plain text and no parse mode.
+pub async fn edit_plain(
+    bot: &Client,
+    chat: ChatId,
+    message_id: MessageId,
+    text: &str,
+) -> Result<(), ExecuteError> {
+    let input = InputText::from(text.to_string());
+    let request = EditMessageText::for_chat_message(ChatPeerId::from(chat), message_id, input);
+    match bot.execute(request).await {
+        Ok(_) => Ok(()),
+        Err(error) if is_not_modified(&error) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Send one HTML message into the chat.
@@ -160,88 +260,6 @@ pub async fn send_text(
     Ok(last.expect("at least one chunk"))
 }
 
-/// Validate complete HTML, prepare every chunk, then send new messages.
-///
-/// Chunks are attempted in order on a best-effort basis. A failed chunk is
-/// reported to General; a failed report is logged. Later chunks are still
-/// attempted because one failure does not predict the next.
-///
-/// Invalid HTML uses decoded plain text for every chunk. If any chunk fails,
-/// the last chunk error is returned after all attempts.
-pub async fn send_html_split(
-    bot: &Client,
-    chat: ChatId,
-    thread: Option<ThreadId>,
-    text: &str,
-) -> Result<Option<Message>, ExecuteError> {
-    let (chunks, is_html) = match crate::telegram_html::prepare(text, TELEGRAM_MESSAGE_LIMIT) {
-        crate::telegram_html::PreparedMessage::Html {
-            chunks,
-            diagnostics,
-        } => {
-            for diagnostic in diagnostics {
-                warn!(
-                    "Telegram HTML repaired: line={} reason={} context={}",
-                    diagnostic.line, diagnostic.reason, diagnostic.context
-                );
-            }
-            (chunks, true)
-        }
-        crate::telegram_html::PreparedMessage::Plain {
-            chunks,
-            diagnostic,
-        } => {
-            error!(
-                "Telegram HTML validation failed; using decoded plain text: line={} reason={} context={} html={:?}",
-                diagnostic.line, diagnostic.reason, diagnostic.context, text
-            );
-            (chunks, false)
-        }
-    };
-
-    let total = chunks.len();
-    let mut last = None;
-    let mut last_error = None;
-    for (index, chunk) in chunks.into_iter().enumerate() {
-        let input = InputText::from(chunk);
-        let input = if is_html {
-            input.with_format(ParseMode::Html)
-        } else {
-            input
-        };
-        let mut request = SendMessage::new(ChatPeerId::from(chat), input);
-        if let Some(thread) = thread {
-            request = request.with_message_thread_id(thread);
-        }
-        match bot.execute(request).await {
-            Ok(message) => last = Some(message),
-            Err(error) => {
-                warn!(
-                    "answer chunk failed: chat={chat} thread={thread:?} chunk={} total={total} error={error}",
-                    index + 1
-                );
-                let warning = format!(
-                    "❌ Answer chunk {}/{} failed to send.",
-                    index + 1,
-                    total
-                );
-                // The original topic may be unavailable while General still accepts messages.
-                if let Err(report_error) = send_in(bot, chat, None, warning).await {
-                    warn!(
-                        "failed to report answer chunk error to General: chat={chat} chunk={} error={report_error}",
-                        index + 1
-                    );
-                }
-                last_error = Some(error);
-            }
-        }
-    }
-    match last_error {
-        Some(error) => Err(error),
-        None => Ok(last),
-    }
-}
-
 /// Edit an existing message's text.
 ///
 /// tgbot's client retries rate limits itself. A rejected HTML payload is
@@ -293,7 +311,7 @@ async fn edit_text_and_markup(
         Err(e) if is_not_modified(&e) => Ok(()),
         Err(e) if is_parse_error(&e) => {
             warn!("HTML rejected, retrying edit as plain text: error={}", e);
-            let plain = crate::telegram_html::visible_text(text);
+            let plain = crate::format::plain_from_html(text);
             let plain_chunks = split_text(&plain, TELEGRAM_MESSAGE_LIMIT);
             let Some(first) = plain_chunks.first() else {
                 return Ok(());
@@ -444,6 +462,57 @@ mod tests {
             .expect("request JSON")
     }
 
+    async fn read_raw_request(stream: &mut smol::net::TcpStream) -> String {
+        let mut buffer = [0; 4096];
+        let mut request = Vec::new();
+        let header_end = loop {
+            let read = stream.read(&mut buffer).await.expect("read request");
+            assert!(read > 0, "connection closed before headers");
+            request.extend_from_slice(&buffer[..read]);
+            if let Some(position) = request.windows(4).position(|window| window == b"\r\n\r\n")
+            {
+                break position + 4;
+            }
+        };
+        let headers = String::from_utf8_lossy(&request[..header_end]).into_owned();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().expect("content length"))
+            })
+            .unwrap_or(0);
+        while request.len() < header_end + content_length {
+            let read = stream.read(&mut buffer).await.expect("read request body");
+            assert!(read > 0, "connection closed before request body");
+            request.extend_from_slice(&buffer[..read]);
+        }
+        String::from_utf8_lossy(&request).into_owned()
+    }
+
+    async fn spawn_rich_fallback_server() -> (std::net::SocketAddr, smol::Task<Vec<String>>) {
+        let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("rich listener");
+        let address = listener.local_addr().expect("rich address");
+        let server = smol::spawn(async move {
+            let mut requests = Vec::new();
+            for index in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("rich connection");
+                requests.push(read_raw_request(&mut stream).await);
+                let body = if index == 0 {
+                    r#"{"ok":false,"description":"Bad Request: can't parse rich message"}"#
+                } else {
+                    r#"{"ok":true,"result":{"message_id":30,"date":0,"chat":{"type":"group","id":1,"title":"Test"}}}"#
+                };
+                write_json_response(&mut stream, body).await;
+            }
+            requests
+        });
+        (address, server)
+    }
+
     async fn write_json_response(stream: &mut smol::net::TcpStream, body: &str) {
         let response = format!(
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -569,56 +638,36 @@ mod tests {
         }));
     }
 
+
     #[test]
-    fn html_split_reports_general_failures_and_continues() {
+    fn send_rich_falls_back_to_plain_text() {
         smol::block_on(async_compat::Compat::new(async {
-            let listener = smol::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind loopback listener");
-            let address = listener.local_addr().expect("loopback address");
-            let server = smol::spawn(async move {
-                let mut requests = Vec::new();
-                for index in 0..3 {
-                    let accepted = smol::future::or(
-                        async { Some(listener.accept().await.expect("accept request")) },
-                        async {
-                            smol::Timer::after(std::time::Duration::from_secs(1)).await;
-                            None
-                        },
-                    )
-                    .await;
-                    let Some((mut stream, _)) = accepted else {
-                        panic!("timed out waiting for request {}", index + 1);
-                    };
-                    requests.push(read_json_request(&mut stream).await);
-                    if index == 2 {
-                        write_json_response(
-                            &mut stream,
-                            r#"{"ok":true,"result":{"message_id":30,"date":0,"chat":{"type":"group","id":1,"title":"Test"}}}"#,
-                        )
-                        .await;
-                    }
-                }
-                requests
-            });
-
+            let (address, server) = spawn_rich_fallback_server().await;
             let bot = edit_client(address);
-            let text = "a".repeat(TELEGRAM_MESSAGE_LIMIT + 1);
-            let result = send_html_split(&bot, 1, Some(20), &text).await;
-            let requests = server.await;
 
-            assert!(result.is_err(), "earlier chunk failure must remain visible");
-            assert_eq!(requests.len(), 3);
-            assert_eq!(requests[0]["message_thread_id"], 20);
-            assert!(requests[1].get("message_thread_id").is_none());
-            assert!(
-                requests[1]["text"]
-                    .as_str()
-                    .expect("General error text")
-                    .contains("chunk 1/2")
-            );
-            assert_eq!(requests[2]["message_thread_id"], 20);
-            assert_eq!(requests[2]["text"], "a");
+            let sent = send_rich(&bot, 1, Some(20), "**hi**", &[]).await.expect("send");
+            let requests = server.await;
+            assert!(sent.plain, "plain fallback must be reported");
+            assert_eq!(sent.message.id, 30);
+            assert!(requests[0].contains("sendRichMessage"), "{}", requests[0]);
+            assert!(requests[1].contains("sendMessage"), "{}", requests[1]);
+            assert!(requests[1].contains("**hi**"), "{}", requests[1]);
+            assert!(!requests[1].contains("parse_mode"), "{}", requests[1]);
+        }));
+    }
+
+    #[test]
+    fn edit_rich_falls_back_to_plain_text() {
+        smol::block_on(async_compat::Compat::new(async {
+            let (address, server) = spawn_rich_fallback_server().await;
+            let bot = edit_client(address);
+
+            let plain = edit_rich(&bot, 1, 10, "**hi**", &[]).await.expect("edit");
+            let requests = server.await;
+            assert!(plain, "plain fallback must be reported");
+            assert!(requests[0].contains("editMessageText"), "{}", requests[0]);
+            assert!(requests[1].contains("**hi**"), "{}", requests[1]);
+            assert!(!requests[1].contains("parse_mode"), "{}", requests[1]);
         }));
     }
 

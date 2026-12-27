@@ -6,13 +6,10 @@ use ttl_cache::TtlCache;
 
 use crate::bot::progress::ToolCall;
 use crate::bot::state::ChatKey;
-use crate::bot::transport;
 
 pub(crate) struct ActiveTool {
     pub call: ToolCall,
     pub tail: Vec<String>,
-    pub first_chunk: Option<String>,
-    pub message_ids: Vec<transport::MessageId>,
 }
 
 impl ActiveTool {
@@ -20,8 +17,6 @@ impl ActiveTool {
         Self {
             call,
             tail: Vec::new(),
-            first_chunk: None,
-            message_ids: Vec::new(),
         }
     }
 }

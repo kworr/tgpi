@@ -14,14 +14,13 @@ use tgbot::types::{
 use crate::bot::handler::HandlerState;
 use crate::bot::keyboard::{self, ModelCallback};
 use crate::bot::picker::{ModelPicker, RefreshError};
-use crate::bot::progress::split_escaped;
 use crate::bot::tg;
 use crate::bot::transport;
 use crate::bot::transport::{ChatId, MessageId, ThreadId};
 use crate::conversation::GENERAL_THREAD_ID;
 use crate::error::TgpiError;
 use crate::pi::settings::{parse_model_id, read_default, write_default};
-use crate::format::escape_html;
+use crate::format::{escape_html, split_escaped};
 use crate::pi::cli_session::{CliSession, ModelInfo};
 
 fn is_general_thread(thread_id: Option<ThreadId>) -> bool {
