@@ -105,6 +105,17 @@ impl ChatStore {
             .parent()
             .unwrap_or_else(|| Path::new("."))
             .join("sessions");
+        // A fresh installation has no data directory yet, and neither the database
+        // engine nor anything earlier in startup creates it.
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && let Err(e) = std::fs::create_dir_all(parent)
+        {
+            panic!(
+                "cannot create the state directory {}: {e}",
+                parent.display()
+            );
+        }
         let (db, conn) = smol::block_on(async {
             let text = path.to_string_lossy().to_string();
             let db = match Builder::new_local(&text).build().await {
@@ -896,6 +907,16 @@ mod tests {
             assert!(!legacy.exists(), "legacy file must be renamed");
             assert!(dir.path().join("state.toml.migrated").exists());
         });
+    }
+
+    #[test]
+    fn load_creates_a_missing_state_directory() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let path = dir.path().join("nested").join("data").join("state.db");
+        assert!(!path.parent().expect("parent").exists());
+        let store = ChatStore::load(path.clone());
+        assert!(path.exists(), "the database file is created");
+        assert_eq!(store.session_count(), 0);
     }
 
     #[test]
