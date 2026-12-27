@@ -65,6 +65,14 @@ pub struct ChatStore {
     /// Kept alive for the lifetime of the connection.
     _db: Database,
     conn: Mutex<Connection>,
+    /// A failed legacy import waiting to be reported to the affected chats.
+    legacy_import_error: std::sync::Mutex<Option<LegacyImportError>>,
+}
+
+/// A legacy import that failed and was rolled back, with the chats it was meant for.
+pub struct LegacyImportError {
+    pub chat_ids: Vec<i64>,
+    pub message: String,
 }
 
 impl std::fmt::Debug for ChatStore {
@@ -139,6 +147,7 @@ impl ChatStore {
             sessions_root,
             _db: db,
             conn: Mutex::new(conn),
+            legacy_import_error: std::sync::Mutex::new(None),
         };
         if let Some(legacy) = legacy {
             store.import_legacy(&legacy);
@@ -155,6 +164,14 @@ impl ChatStore {
     /// Path of the database this store writes.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Take the failed legacy import report, if this start had one.
+    pub fn take_legacy_import_error(&self) -> Option<LegacyImportError> {
+        self.legacy_import_error
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
     }
 
     /// State of one chat, if it has any.
@@ -327,19 +344,27 @@ impl ChatStore {
                 return;
             }
         };
+        let mut chat_ids: Vec<i64> = parsed
+            .chats
+            .iter()
+            .filter_map(|chat| chat.key.split("::").next()?.parse().ok())
+            .collect();
+        chat_ids.sort_unstable();
+        chat_ids.dedup();
         let mut chats = 0;
         let mut disabled = 0;
+        let mut failure: Option<String> = None;
         let imported = smol::block_on(async {
             let mut conn = self.conn.lock().await;
             let tx = match conn.transaction().await {
                 Ok(tx) => tx,
                 Err(e) => {
                     warn!("cannot start the legacy import: error={e}");
+                    failure = Some(format!("cannot start the import: {e}"));
                     return false;
                 }
             };
             let now = now_secs();
-            let mut failed = false;
             for chat in parsed.chats {
                 let is_control = !chat.key.contains("::");
                 if let Some(path) = chat.session_path.as_ref() {
@@ -348,7 +373,10 @@ impl ChatStore {
                             "cannot import legacy session: path={} error={e}",
                             path.display()
                         );
-                        failed = true;
+                        failure = Some(format!(
+                            "cannot import legacy session {}: {e}",
+                            path.display()
+                        ));
                         break;
                     }
                     if is_control {
@@ -359,7 +387,10 @@ impl ChatStore {
                                 "cannot disable the control session: path={} error={e}",
                                 path.display()
                             );
-                            failed = true;
+                            failure = Some(format!(
+                                "cannot import control session {}: {e}",
+                                path.display()
+                            ));
                             break;
                         }
                         disabled += 1;
@@ -367,6 +398,16 @@ impl ChatStore {
                     }
                 } else if is_control {
                     continue;
+                }
+                // A row saved since an earlier failed attempt is newer than the file.
+                match chat_by_key(&tx, &chat.key).await {
+                    Ok(Some(_)) => continue,
+                    Ok(None) => {}
+                    Err(e) => {
+                        warn!("cannot read legacy chat: key={} error={e}", chat.key);
+                        failure = Some(format!("cannot read chat {}: {e}", chat.key));
+                        break;
+                    }
                 }
                 let state = ChatState {
                     key: chat.key,
@@ -376,12 +417,12 @@ impl ChatStore {
                 };
                 if let Err(e) = save_chat(&tx, &state, now).await {
                     warn!("cannot import legacy chat: key={} error={e}", state.key);
-                    failed = true;
+                    failure = Some(format!("cannot import chat {}: {e}", state.key));
                     break;
                 }
                 chats += 1;
             }
-            if failed {
+            if failure.is_some() {
                 if let Err(e) = tx.rollback().await {
                     warn!("cannot roll back the legacy import: error={e}");
                 }
@@ -395,6 +436,7 @@ impl ChatStore {
                 .await
             {
                 warn!("cannot record the legacy import: error={e}");
+                failure = Some(format!("cannot record the import: {e}"));
                 if let Err(e) = tx.rollback().await {
                     warn!("cannot roll back the legacy import: error={e}");
                 }
@@ -404,6 +446,7 @@ impl ChatStore {
                 Ok(()) => true,
                 Err(e) => {
                     warn!("cannot commit the legacy import: error={e}");
+                    failure = Some(format!("cannot commit the import: {e}"));
                     false
                 }
             }
@@ -413,6 +456,12 @@ impl ChatStore {
                 "legacy state kept for the next start: path={}",
                 legacy.display()
             );
+            if let Ok(mut slot) = self.legacy_import_error.lock() {
+                *slot = Some(LegacyImportError {
+                    chat_ids,
+                    message: failure.unwrap_or_else(|| "the import did not complete".to_string()),
+                });
+            }
             return;
         }
         match std::fs::rename(legacy, legacy.with_extension("toml.migrated")) {
@@ -910,6 +959,57 @@ mod tests {
     }
 
     #[test]
+    fn a_retried_legacy_import_keeps_newer_chat_rows() {
+        smol::block_on(async {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let store = store_in_dir(&dir);
+            {
+                let conn = smol::block_on(store.conn.lock());
+                smol::block_on(conn.execute_batch(
+                    "CREATE TRIGGER reject_chats BEFORE INSERT ON chats \
+                     BEGIN SELECT RAISE(ABORT, 'rejected'); END;",
+                ))
+                .expect("install reject trigger");
+            }
+            drop(store);
+            let legacy = dir.path().join("state.toml");
+            std::fs::write(
+                &legacy,
+                "[[chat]]\nkey = \"10::20\"\nsession_path = \"/s/a.jsonl\"\n\
+                 status_message_id = 5\n\n\
+                 [[chat]]\nkey = \"10::21\"\nsession_path = \"/s/b.jsonl\"\n\
+                 status_message_id = 6\n",
+            )
+            .expect("write legacy state");
+
+            let store = store_in_dir(&dir);
+            assert!(store.get("10::20").await.is_none(), "the import failed");
+            {
+                let conn = smol::block_on(store.conn.lock());
+                smol::block_on(conn.execute_batch("DROP TRIGGER reject_chats;"))
+                    .expect("drop reject trigger");
+            }
+            store
+                .update("10::20", |chat| {
+                    chat.session_path = Some(PathBuf::from("/s/newer.jsonl"));
+                    chat.status_message_id = Some(9);
+                })
+                .await
+                .expect("newer chat state");
+            drop(store);
+
+            let store = store_in_dir(&dir);
+            assert!(!legacy.exists(), "the retried import consumed the file");
+            let newer = store.get("10::20").await.expect("newer row");
+            assert_eq!(newer.session_path, Some(PathBuf::from("/s/newer.jsonl")));
+            assert_eq!(newer.status_message_id, Some(9));
+            let imported = store.get("10::21").await.expect("imported row");
+            assert_eq!(imported.session_path, Some(PathBuf::from("/s/b.jsonl")));
+            assert_eq!(imported.status_message_id, Some(6));
+        });
+    }
+
+    #[test]
     fn load_creates_a_missing_state_directory() {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let path = dir.path().join("nested").join("data").join("state.db");
@@ -992,6 +1092,16 @@ mod tests {
             assert!(!dir.path().join("state.toml.migrated").exists());
             assert!(store.get("10::20").await.is_none());
             assert_eq!(store.session_count(), 0, "the session insert rolled back");
+            let failure = store
+                .take_legacy_import_error()
+                .expect("the failure is reported once");
+            assert_eq!(failure.chat_ids, vec![10]);
+            assert!(
+                failure.message.contains("cannot import chat 10::20"),
+                "unexpected failure text: {}",
+                failure.message
+            );
+            assert!(store.take_legacy_import_error().is_none());
 
             {
                 let conn = smol::block_on(store.conn.lock());
