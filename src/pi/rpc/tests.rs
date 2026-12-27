@@ -308,9 +308,18 @@ fn inflight_write_timeout_kills_only_own_child() {
         let other_state = other.get_state().await;
         other.stop().await;
         client.stop().await;
-        for pid in [shell, descendant].into_iter().flatten() {
+        if !exited
+            && let Some(shell) = shell
+        {
             unsafe {
-                libc::kill(pid as i32, libc::SIGKILL);
+                libc::kill(shell as i32, libc::SIGKILL);
+            }
+        }
+        if !descendant_exited
+            && let Some(descendant) = descendant
+        {
+            unsafe {
+                libc::kill(descendant as i32, libc::SIGKILL);
             }
         }
 

@@ -53,10 +53,14 @@ async fn spawn_sleep(session: &CliSession) -> u32 {
 }
 
 async fn cleanup_child(session: &CliSession) {
-    // Always clean up the test child, including when an assertion fails.
+    // Always clean up the test child, including when an assertion fails. A handle that
+    // already exited or was reaped must not be signalled again: its process group ID
+    // may have been reused.
     let mut running_child = session.running_child.lock().await;
     if let Some(child) = running_child.as_mut() {
-        process_utils::kill(child).ok();
+        if matches!(child.try_status(), Ok(None)) {
+            process_utils::kill(child).ok();
+        }
         child.status().await.ok();
     }
     *running_child = None;
@@ -111,7 +115,7 @@ fn turn_timeout_kills_and_reaps_own_child() {
         };
         let running = session.is_running().await.expect("running state");
         cleanup_child(&session).await;
-        if let Some(descendant) = descendant {
+        if !descendant_exited && let Some(descendant) = descendant {
             unsafe {
                 libc::kill(descendant as i32, libc::SIGKILL);
             }

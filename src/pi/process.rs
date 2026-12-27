@@ -98,6 +98,9 @@ fn parent_death_signal() -> io::Result<libc::c_int> {
 }
 
 /// Send SIGTERM to the child's own process group on Unix.
+///
+/// The handle must not have been reaped yet: once the leader is reaped its numeric
+/// process group ID may be reused by an unrelated group.
 pub fn terminate(child: &mut Child) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -110,6 +113,8 @@ pub fn terminate(child: &mut Child) -> io::Result<()> {
 }
 
 /// Kill the child's own process group on Unix, never the caller's group.
+///
+/// Like [`terminate`], this must only be called before the child is reaped.
 pub fn kill(child: &mut Child) -> io::Result<()> {
     #[cfg(unix)]
     {
@@ -123,6 +128,8 @@ pub fn kill(child: &mut Child) -> io::Result<()> {
 
 #[cfg(unix)]
 fn signal(child: &mut Child, signal: i32) -> io::Result<()> {
+    // Precondition from the public callers: a reaped child's group ID may belong to
+    // another process, so never signal one.
     let pid = child.id() as i32;
     // process_group(0) makes the child PID its PGID. A negative PID signals
     // only that group, including descendants which inherited it.
