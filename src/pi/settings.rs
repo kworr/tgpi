@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use serde_json::{Map, Value};
+use smol::io::AsyncWriteExt;
 
 use crate::error::{Result, TgpiError};
 
@@ -176,7 +177,28 @@ async fn write_atomic(path: &Path, text: &str) -> Result<()> {
         std::process::id(),
         TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    if let Err(error) = smol::fs::write(&tmp, text).await {
+    let existing = smol::fs::metadata(path).await.ok();
+    let mut options = smol::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use smol::fs::unix::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&tmp).await?;
+    let written = async {
+        file.write_all(text.as_bytes()).await?;
+        file.flush().await
+    }
+    .await;
+    drop(file);
+    if let Err(error) = written {
+        let _ = smol::fs::remove_file(&tmp).await;
+        return Err(error.into());
+    }
+    if let Some(metadata) = existing
+        && let Err(error) = smol::fs::set_permissions(&tmp, metadata.permissions()).await
+    {
         let _ = smol::fs::remove_file(&tmp).await;
         return Err(error.into());
     }
@@ -308,6 +330,51 @@ mod tests {
                 read_default_from(&path).await.expect("read default"),
                 Some(("provider".to_string(), "new-model".to_string()))
             );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_default_preserves_existing_settings_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        smol::block_on(async {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let path = dir.path().join("settings.json");
+            std::fs::write(&path, r#"{"theme":"dark"}"#).expect("seed settings");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640))
+                .expect("restrict settings");
+
+            write_default_to(&path, "provider", "new-model")
+                .await
+                .expect("write global default");
+
+            let mode = std::fs::metadata(&path)
+                .expect("stat settings")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o640, "existing permissions must be preserved");
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_default_creates_a_new_settings_file_with_private_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        smol::block_on(async {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let path = dir.path().join("settings.json");
+
+            write_default_to(&path, "provider", "model")
+                .await
+                .expect("create global default");
+
+            let mode = std::fs::metadata(&path)
+                .expect("stat settings")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600, "new settings must be private");
         });
     }
 
