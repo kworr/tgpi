@@ -448,10 +448,299 @@ fn unit_blocks(unit: &Unit) -> usize {
     }
 }
 
+fn render_unit(unit: &Unit) -> String {
+    match &unit.kind {
+        UnitKind::Paragraph(lines) | UnitKind::ListItem(lines) | UnitKind::Quote(lines) => {
+            lines.join("\n")
+        }
+        UnitKind::Fence { open, body, close } => {
+            let mut out = String::new();
+            out.push_str(open);
+            out.push('\n');
+            if !body.is_empty() {
+                out.push_str(&body.join("\n"));
+                out.push('\n');
+            }
+            out.push_str(close);
+            out
+        }
+        UnitKind::Table { head, rows } => {
+            let mut lines = head.clone();
+            lines.extend(rows.iter().cloned());
+            lines.join("\n")
+        }
+        UnitKind::Details { open, body, close } => {
+            let inner = render_units(body);
+            if inner.is_empty() {
+                format!("{open}\n{close}")
+            } else {
+                format!("{open}\n{inner}\n{close}")
+            }
+        }
+    }
+}
+
+fn separator_len(previous: &Unit, next: &Unit) -> usize {
+    if matches!(previous.kind, UnitKind::ListItem(_)) && matches!(next.kind, UnitKind::ListItem(_))
+    {
+        1
+    } else {
+        2
+    }
+}
+
+fn render_units(units: &[Unit]) -> String {
+    let mut out = String::new();
+    for (index, unit) in units.iter().enumerate() {
+        if index > 0 {
+            out.push_str(if separator_len(&units[index - 1], unit) == 1 {
+                "\n"
+            } else {
+                "\n\n"
+            });
+        }
+        out.push_str(&render_unit(unit));
+    }
+    out
+}
+
+fn hard_split_chars(line: &str, max_chars: usize) -> Vec<String> {
+    let max_chars = max_chars.max(1);
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut count = 0;
+    for ch in line.chars() {
+        if count == max_chars {
+            chunks.push(std::mem::take(&mut current));
+            count = 0;
+        }
+        current.push(ch);
+        count += 1;
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    if chunks.is_empty() {
+        chunks.push(String::new());
+    }
+    chunks
+}
+
+fn split_lines_like(
+    lines: &[String],
+    char_limit: usize,
+    make: impl Fn(Vec<String>) -> UnitKind,
+) -> Vec<Unit> {
+    let mut pieces = Vec::new();
+    for line in lines {
+        let chars = line.chars().count();
+        if chars > char_limit {
+            pieces.extend(hard_split_chars(line, char_limit));
+        } else {
+            pieces.push(line.clone());
+        }
+    }
+    let mut units = Vec::new();
+    let mut current = Vec::new();
+    let mut current_chars = 0usize;
+    for piece in pieces {
+        let chars = piece.chars().count();
+        let sep = usize::from(!current.is_empty());
+        if !current.is_empty() && current_chars + sep + chars > char_limit {
+            units.push(Unit {
+                kind: make(std::mem::take(&mut current)),
+            });
+            current_chars = 0;
+        }
+        let sep = usize::from(!current.is_empty());
+        current_chars += sep + chars;
+        current.push(piece);
+    }
+    if !current.is_empty() {
+        units.push(Unit {
+            kind: make(current),
+        });
+    }
+    units
+}
+
+fn split_unit(unit: &Unit, char_limit: usize, block_limit: usize) -> Vec<Unit> {
+    let block_limit = block_limit.max(1);
+    let char_limit = char_limit.max(1);
+    match &unit.kind {
+        UnitKind::Paragraph(lines) => split_lines_like(lines, char_limit, UnitKind::Paragraph),
+        UnitKind::ListItem(lines) => split_lines_like(lines, char_limit, UnitKind::ListItem),
+        UnitKind::Quote(lines) => split_lines_like(lines, char_limit, UnitKind::Quote),
+        UnitKind::Fence { open, body, close } => {
+            let overhead = open.chars().count() + close.chars().count() + 2;
+            let inner_limit = char_limit.saturating_sub(overhead).max(1);
+            let mut pieces = Vec::new();
+            for line in body {
+                if line.chars().count() > inner_limit {
+                    pieces.extend(hard_split_chars(line, inner_limit));
+                } else {
+                    pieces.push(line.clone());
+                }
+            }
+            let mut units = Vec::new();
+            let mut current = Vec::new();
+            let mut current_chars = 0usize;
+            for piece in pieces {
+                let chars = piece.chars().count();
+                let sep = usize::from(!current.is_empty());
+                if !current.is_empty() && current_chars + sep + chars > inner_limit {
+                    units.push(Unit {
+                        kind: UnitKind::Fence {
+                            open: open.clone(),
+                            body: std::mem::take(&mut current),
+                            close: close.clone(),
+                        },
+                    });
+                    current_chars = 0;
+                }
+                let sep = usize::from(!current.is_empty());
+                current_chars += sep + chars;
+                current.push(piece);
+            }
+            if !current.is_empty() || units.is_empty() {
+                units.push(Unit {
+                    kind: UnitKind::Fence {
+                        open: open.clone(),
+                        body: current,
+                        close: close.clone(),
+                    },
+                });
+            }
+            units
+        }
+        UnitKind::Table { head, rows } => {
+            let head_chars: usize = head.iter().map(|line| line.chars().count()).sum::<usize>()
+                + head.len().saturating_sub(1);
+            let row_budget = char_limit.saturating_sub(head_chars + 1).max(1);
+            let mut pieces = Vec::new();
+            for row in rows {
+                if row.chars().count() > row_budget {
+                    pieces.extend(hard_split_chars(row, row_budget));
+                } else {
+                    pieces.push(row.clone());
+                }
+            }
+            let row_blocks = block_limit.saturating_sub(1).max(1);
+            let mut units = Vec::new();
+            let mut current: Vec<String> = Vec::new();
+            let mut current_chars = 0usize;
+            for piece in pieces {
+                let chars = piece.chars().count();
+                let sep = usize::from(!current.is_empty());
+                if !current.is_empty()
+                    && (current_chars + sep + chars > row_budget || current.len() + 1 >= row_blocks)
+                {
+                    units.push(Unit {
+                        kind: UnitKind::Table {
+                            head: head.clone(),
+                            rows: std::mem::take(&mut current),
+                        },
+                    });
+                    current_chars = 0;
+                }
+                let sep = usize::from(!current.is_empty());
+                current_chars += sep + chars;
+                current.push(piece);
+            }
+            if !current.is_empty() || units.is_empty() {
+                units.push(Unit {
+                    kind: UnitKind::Table {
+                        head: head.clone(),
+                        rows: current,
+                    },
+                });
+            }
+            units
+        }
+        UnitKind::Details { open, body, close } => {
+            let overhead = open.chars().count() + close.chars().count() + 2;
+            let inner_chars = char_limit.saturating_sub(overhead).max(1);
+            let inner_blocks = block_limit.saturating_sub(1).max(1);
+            let groups = pack_groups(body.clone(), inner_chars, inner_blocks);
+            groups
+                .into_iter()
+                .map(|group| Unit {
+                    kind: UnitKind::Details {
+                        open: open.clone(),
+                        body: group,
+                        close: close.clone(),
+                    },
+                })
+                .collect()
+        }
+    }
+}
+
+fn pack_groups(units: Vec<Unit>, char_limit: usize, block_limit: usize) -> Vec<Vec<Unit>> {
+    let char_limit = char_limit.max(1);
+    let block_limit = block_limit.max(1);
+    let mut expanded = Vec::new();
+    for unit in units {
+        let chars = render_unit(&unit).chars().count();
+        let blocks = unit_blocks(&unit);
+        if chars > char_limit || blocks > block_limit {
+            expanded.extend(split_unit(&unit, char_limit, block_limit));
+        } else {
+            expanded.push(unit);
+        }
+    }
+    let mut groups: Vec<Vec<Unit>> = Vec::new();
+    let mut current: Vec<Unit> = Vec::new();
+    let mut current_chars = 0usize;
+    let mut current_blocks = 0usize;
+    for unit in expanded {
+        let chars = render_unit(&unit).chars().count();
+        let blocks = unit_blocks(&unit);
+        let sep = current
+            .last()
+            .map_or(0, |previous| separator_len(previous, &unit));
+        if !current.is_empty()
+            && (current_chars + sep + chars > char_limit || current_blocks + blocks > block_limit)
+        {
+            groups.push(std::mem::take(&mut current));
+            current_chars = 0;
+            current_blocks = 0;
+        }
+        let sep = current
+            .last()
+            .map_or(0, |previous| separator_len(previous, &unit));
+        current_chars += sep + chars;
+        current_blocks += blocks;
+        current.push(unit);
+    }
+    if !current.is_empty() {
+        groups.push(current);
+    }
+    groups
+}
+
 /// Count top-level rich blocks conservatively (table rows and list items count).
 pub(crate) fn count_blocks(markdown: &str) -> usize {
     let lines: Vec<String> = markdown.lines().map(str::to_string).collect();
     parse_units(&lines).iter().map(unit_blocks).sum()
+}
+
+/// Split Markdown into chunks that fit the rich message limits.
+///
+/// Splits only at top-level block boundaries; long code fences reopen the
+/// fence in every chunk and long tables repeat the header row.
+pub(crate) fn split_markdown(markdown: &str, char_limit: usize, block_limit: usize) -> Vec<String> {
+    let lines: Vec<String> = markdown.lines().map(str::to_string).collect();
+    let units = parse_units(&lines);
+    if units.is_empty() {
+        return Vec::new();
+    }
+    let groups = pack_groups(units, char_limit, block_limit);
+    groups
+        .into_iter()
+        .map(|group| render_units(&group))
+        .filter(|chunk| !chunk.trim().is_empty())
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -559,13 +848,19 @@ impl TurnState {
         }
     }
 
-    /// One turn part is one atomic block: it is never split or reformatted.
+    /// Keep a turn part whole while it fits one rich message; split only when
+    /// Telegram would reject the part itself as too long.
     fn part_chunks(&self, part: &TurnPart) -> Vec<String> {
         let markdown = render_part(part, self.verbosity);
         if markdown.trim().is_empty() {
-            Vec::new()
-        } else {
+            return Vec::new();
+        }
+        if markdown.chars().count() <= RICH_CHAR_LIMIT
+            && count_blocks(&markdown) <= RICH_BLOCK_LIMIT
+        {
             vec![markdown]
+        } else {
+            split_markdown(&markdown, RICH_CHAR_LIMIT, RICH_BLOCK_LIMIT)
         }
     }
 
@@ -630,21 +925,23 @@ impl TurnState {
                 sealed: false,
             });
         }
-        let mut tail = self.ensure_tail(kind);
-        if self.overflows(tail, ids) {
-            self.messages.push(TrackedMessage {
-                kind,
-                id: None,
-                chunks: Vec::new(),
-                dirty: false,
-                sealed: false,
-            });
-            tail = self.messages.len() - 1;
+        for id in ids {
+            let mut tail = self.ensure_tail(kind);
+            if self.overflows(tail, &[*id]) {
+                self.messages.push(TrackedMessage {
+                    kind,
+                    id: None,
+                    chunks: Vec::new(),
+                    dirty: false,
+                    sealed: false,
+                });
+                tail = self.messages.len() - 1;
+            }
+            let message = &mut self.messages[tail];
+            message.chunks.push(*id);
+            message.dirty = true;
+            message.sealed = false;
         }
-        let message = &mut self.messages[tail];
-        message.chunks.extend_from_slice(ids);
-        message.dirty = true;
-        message.sealed = false;
     }
 
     fn insert_new_message(&mut self, index: usize, kind: MessageKind, chunks: Vec<u64>) {
@@ -1382,15 +1679,26 @@ mod tests {
     }
 
     #[test]
-    fn an_oversized_block_stays_whole_in_its_own_message() {
+    fn an_oversized_block_is_split_across_messages() {
         let mut state = TurnState::new(ToolVerbosity::Summary);
         let text = "word ".repeat(20_000);
         state.add_text(&text);
-        assert_eq!(state.messages.len(), 1);
-        assert_eq!(state.messages[0].chunks.len(), 1);
-        let markdown = state.render_chunks(&state.messages[0].chunks);
-        assert_eq!(markdown, text.trim());
-        assert!(markdown.chars().count() > RICH_CHAR_LIMIT);
+        assert!(state.messages.len() > 1);
+        let mut rendered = String::new();
+        for message in &state.messages {
+            let markdown = state.render_chunks(&message.chunks);
+            assert!(
+                markdown.chars().count() <= RICH_CHAR_LIMIT,
+                "message too long: {}",
+                markdown.chars().count()
+            );
+            assert!(count_blocks(&markdown) <= RICH_BLOCK_LIMIT);
+            rendered.push_str(&markdown);
+        }
+        assert_eq!(
+            rendered.chars().filter(|ch| !ch.is_whitespace()).count(),
+            text.chars().filter(|ch| !ch.is_whitespace()).count()
+        );
     }
 
     #[test]
@@ -1683,12 +1991,83 @@ mod tests {
     }
 
     #[test]
-    fn a_long_part_is_one_atomic_block() {
+    fn long_fence_reopens_in_every_chunk() {
+        let lines: Vec<String> = (0..10).map(|index| format!("line {index}")).collect();
+        let markdown = format!("```rust\n{}\n```", lines.join("\n"));
+        let chunks = split_markdown(&markdown, 60, 500);
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert!(chunk.starts_with("```rust\n"), "chunk: {chunk:?}");
+            assert!(chunk.ends_with("\n```"), "chunk: {chunk:?}");
+            assert!(chunk.chars().count() <= 60, "chunk too long: {chunk:?}");
+        }
+    }
+
+    #[test]
+    fn long_table_repeats_the_header_in_every_chunk() {
+        let rows: Vec<String> = (0..20)
+            .map(|index| format!("| row {index} | value {index} |"))
+            .collect();
+        let markdown = format!("| name | value |\n|:-----|------:|\n{}", rows.join("\n"));
+        let chunks = split_markdown(&markdown, 120, 500);
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            let lines: Vec<&str> = chunk.lines().collect();
+            assert_eq!(lines[0], "| name | value |");
+            assert_eq!(lines[1], "|:-----|------:|");
+            assert!(chunk.chars().count() <= 120);
+        }
+    }
+
+    #[test]
+    fn block_limit_splits_between_list_items() {
+        let markdown = (0..20)
+            .map(|index| format!("- item {index}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let chunks = split_markdown(&markdown, 10_000, 5);
+        assert!(chunks.len() >= 4);
+        for chunk in &chunks {
+            assert!(count_blocks(chunk) <= 5);
+            assert!(chunk.starts_with("- item "));
+        }
+    }
+
+    #[test]
+    fn long_paragraph_is_hard_split_by_characters() {
+        let markdown = "a".repeat(25);
+        let chunks = split_markdown(&markdown, 10, 500);
+        assert_eq!(chunks, vec!["aaaaaaaaaa", "aaaaaaaaaa", "aaaaa"]);
+    }
+
+    #[test]
+    fn details_wrapper_is_reopened_when_split() {
+        let markdown = format!(
+            "<details><summary>💭 Thinking</summary>\n\n{}\n\n</details>",
+            (0..6)
+                .map(|index| format!("paragraph {index}"))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        );
+        let chunks = split_markdown(&markdown, 120, 500);
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert!(chunk.starts_with("<details>"), "chunk: {chunk:?}");
+            assert!(chunk.ends_with("</details>"), "chunk: {chunk:?}");
+            assert!(chunk.chars().count() <= 120, "chunk: {chunk:?}");
+        }
+    }
+
+    #[test]
+    fn an_oversized_details_part_is_split_and_keeps_wrappers() {
         let mut state = TurnState::new(ToolVerbosity::Summary);
-        let text = "word ".repeat(20_000);
-        state.add_text(&text);
-        assert_eq!(state.messages[0].chunks.len(), 1);
-        assert_eq!(state.render_chunks(&state.messages[0].chunks), text.trim());
-        assert!(text.chars().count() > RICH_CHAR_LIMIT);
+        state.add_thinking(&"word ".repeat(20_000));
+        assert!(state.messages.len() > 1);
+        for message in &state.messages {
+            let markdown = state.render_chunks(&message.chunks);
+            assert!(markdown.starts_with("<details>"), "chunk: {markdown:?}");
+            assert!(markdown.ends_with("</details>"), "chunk: {markdown:?}");
+            assert!(markdown.chars().count() <= RICH_CHAR_LIMIT);
+        }
     }
 }
