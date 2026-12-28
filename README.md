@@ -206,7 +206,7 @@ cargo test
 
 ## Credits
 
-Originally started by a vibe-coder; since rewritten.
+Original TelePi prototype by [trtyr](https://github.com/trtyr); since rewritten.
 
 ## License
 
