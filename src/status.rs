@@ -270,11 +270,52 @@ pub fn default_model() -> (Option<String>, Option<String>) {
     (field("defaultProvider"), field("defaultModel"))
 }
 
-/// Context window of `provider/model` from pi's model store, when it is listed there.
+/// Context window of `provider/model` from pi's model store and `models.json` overlay.
 pub fn context_window(provider: Option<&str>, model: Option<&str>) -> Option<u64> {
     let (provider, model) = (provider?, model?);
-    let text = std::fs::read_to_string(agent_dir().join("models-store.json")).ok()?;
-    let store: Value = serde_json::from_str(&text).ok()?;
+    context_window_in(&agent_dir(), provider, model)
+}
+
+fn context_window_in(agent_dir: &Path, provider: &str, model: &str) -> Option<u64> {
+    let stored = read_json_object(&agent_dir.join("models-store.json"))
+        .and_then(|store| stored_context_window(&store, provider, model));
+    let Some(models_file) = read_json_object(&agent_dir.join("models.json")) else {
+        return stored;
+    };
+    let Some(config) = models_file
+        .get("providers")
+        .and_then(|providers| providers.get(provider))
+    else {
+        return stored;
+    };
+    // A custom model replaces a catalog entry with the same id. Pi defaults an omitted
+    // window to 128K, then applies `modelOverrides` on top.
+    let custom = config
+        .get("models")
+        .and_then(Value::as_array)
+        .and_then(|models| {
+            models
+                .iter()
+                .find(|entry| entry.get("id").and_then(Value::as_str) == Some(model))
+        })
+        .map(|entry| {
+            entry
+                .get("contextWindow")
+                .and_then(Value::as_u64)
+                .filter(|window| *window > 0)
+                .unwrap_or(128_000)
+        });
+    let base = custom.or(stored);
+    let overridden = config
+        .get("modelOverrides")
+        .and_then(|overrides| overrides.get(model))
+        .and_then(|patch| patch.get("contextWindow"))
+        .and_then(Value::as_u64)
+        .filter(|window| *window > 0);
+    overridden.or(base)
+}
+
+fn stored_context_window(store: &Value, provider: &str, model: &str) -> Option<u64> {
     let models = store.get(provider)?.get("models")?.as_array()?;
     let entry = models
         .iter()
@@ -465,6 +506,39 @@ mod tests {
             render_html(&unknown),
             "↑<code>0</code> ↓<code>0</code> $<code>0.000</code> ?/?"
         );
+    }
+
+    #[test]
+    fn test_context_window_reads_custom_models_and_overrides() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            dir.path().join("models-store.json"),
+            r#"{"openrouter":{"models":[
+                {"id":"catalog-model","contextWindow":200000},
+                {"id":"overridden-model","contextWindow":100000}
+            ]}}"#,
+        )
+        .expect("write store");
+        std::fs::write(
+            dir.path().join("models.json"),
+            r#"{"providers":{"openrouter":{
+                "models":[
+                    {"id":"deepseek/deepseek-v4.1-flash-1214:floor","api":"openai-completions","baseUrl":"https://openrouter.ai/api/v1","contextWindow":1048576},
+                    {"id":"default-window","api":"openai-completions","baseUrl":"https://openrouter.ai/api/v1"}
+                ],
+                "modelOverrides":{"overridden-model":{"contextWindow":1000000}}
+            }}}"#,
+        )
+        .expect("write models");
+        let dir = dir.path();
+        assert_eq!(
+            context_window_in(dir, "openrouter", "deepseek/deepseek-v4.1-flash-1214:floor"),
+            Some(1_048_576)
+        );
+        assert_eq!(context_window_in(dir, "openrouter", "default-window"), Some(128_000));
+        assert_eq!(context_window_in(dir, "openrouter", "overridden-model"), Some(1_000_000));
+        assert_eq!(context_window_in(dir, "openrouter", "catalog-model"), Some(200_000));
+        assert_eq!(context_window_in(dir, "openrouter", "missing"), None);
     }
 
     #[test]
