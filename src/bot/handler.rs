@@ -17,7 +17,7 @@ use crate::bot::tool_state::{self, ToolStateGuard, ToolStateStore};
 use crate::bot::transport::{self, ChatId, MessageId, ThreadId};
 use crate::bot::turn::{TurnPrinter, TurnUpdate};
 use crate::config::TgpiConfig;
-use crate::error::{fail, to_friendly_error};
+use crate::error::{Result, fail, to_friendly_error};
 use crate::format::escape_html;
 use crate::pi::registry::SessionRegistry;
 use crate::pi::session::{PiEvent, PiSession, PromptGate, TurnBuffer};
@@ -49,7 +49,7 @@ pub(crate) async fn report_error(
     chat_id: ChatId,
     thread: Option<ThreadId>,
     err: &stacked_errors::Error,
-) -> std::result::Result<(), stacked_errors::Error> {
+) -> Result<()> {
     let text = format!("❌ {}", to_friendly_error(err));
     let sent = transport::send_error(bot, chat_id, thread, &text).await;
     error!("{text}");
@@ -66,7 +66,7 @@ pub async fn text_handler(
     msg: &Message,
     state: &HandlerState,
     prompt_gate: Arc<PromptGate>,
-) -> crate::error::Result<()> {
+) -> Result<()> {
     let Some(text) = tg::text(msg) else {
         return Ok(());
     };
@@ -94,7 +94,7 @@ pub async fn text_handler(
 }
 
 /// Download a URL with retry and exponential backoff.
-async fn download_with_retry(client: &reqwest::Client, url: &str) -> crate::error::Result<Vec<u8>> {
+async fn download_with_retry(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
     const MAX_RETRIES: u32 = 3;
     const BASE_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
 
@@ -126,7 +126,7 @@ async fn download_with_retry(client: &reqwest::Client, url: &str) -> crate::erro
     Err(last_err.unwrap())
 }
 
-fn telegram_file_url(bot_token: &str, path: Option<String>) -> crate::error::Result<String> {
+fn telegram_file_url(bot_token: &str, path: Option<String>) -> Result<String> {
     let path = path
         .ok_or_else(|| crate::error::fail("GetFile returned no file path"))
         .stack()?;
@@ -139,7 +139,7 @@ pub(crate) async fn download_telegram_file(
     bot: &Client,
     state: &HandlerState,
     file_id: &str,
-) -> crate::error::Result<Vec<u8>> {
+) -> Result<Vec<u8>> {
     let tg_file = bot.execute(GetFile::new(file_id)).await.stack()?;
     let url = telegram_file_url(&state.config.telegram_bot_token, tg_file.file_path)?;
     download_with_retry(&state.http, &url).await
@@ -151,7 +151,7 @@ pub async fn voice_handler(
     msg: &Message,
     state: &HandlerState,
     prompt_gate: Arc<PromptGate>,
-) -> crate::error::Result<()> {
+) -> Result<()> {
     let key = state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
 
     let status_msg = transport::send_in(
@@ -261,7 +261,7 @@ pub async fn photo_handler(
     msg: &Message,
     state: &HandlerState,
     prompt_gate: Arc<PromptGate>,
-) -> crate::error::Result<()> {
+) -> Result<()> {
     let key = state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
 
     react(bot, msg, state, &key, SEEN).await;
@@ -463,11 +463,10 @@ pub(crate) async fn clear_tracked_reaction(bot: &Client, chat_state: &BotChatSta
     .await;
 }
 
-async fn clear_tracked_reaction_with<F, Fut, E>(chat_state: &BotChatState, key: &ChatKey, clear: F)
+async fn clear_tracked_reaction_with<F, Fut>(chat_state: &BotChatState, key: &ChatKey, clear: F)
 where
     F: FnOnce((i64, i64)) -> Fut,
-    Fut: std::future::Future<Output = Result<(), E>>,
-    E: std::fmt::Display,
+    Fut: std::future::Future<Output = Result<()>>,
 {
     let Some(target) = chat_state.take_reaction(key).await else {
         return;
@@ -485,22 +484,28 @@ fn status_activity_event(event: &PiEvent) -> bool {
     matches!(event, PiEvent::TurnStart | PiEvent::Usage { .. })
 }
 
+enum TurnEventOutcome {
+    Consumed,
+    Answer(String),
+    Other(PiEvent),
+}
+
 /// Apply an answer lifecycle event, or return an unrelated event to the caller.
-fn apply_turn_event(pending: &mut TurnBuffer, event: PiEvent) -> Result<Option<String>, PiEvent> {
+fn apply_turn_event(pending: &mut TurnBuffer, event: PiEvent) -> TurnEventOutcome {
     match event {
         PiEvent::TurnStart => {
             pending.start();
-            Ok(None)
+            TurnEventOutcome::Consumed
         }
         PiEvent::TextDelta { delta } => {
             pending.push_delta(&delta);
-            Ok(None)
+            TurnEventOutcome::Consumed
         }
         PiEvent::TurnEnd { text } => {
             pending.set_final_text(Some(text));
-            Ok(Some(pending.finish()))
+            TurnEventOutcome::Answer(pending.finish())
         }
-        event => Err(event),
+        event => TurnEventOutcome::Other(event),
     }
 }
 
@@ -528,7 +533,7 @@ async fn process_prompt(
     key: &ChatKey,
     prompt: &str,
     prompt_gate: Arc<PromptGate>,
-) -> crate::error::Result<()> {
+) -> Result<()> {
     let ctx = state::chat_key_to_context(key);
     react(bot, msg, state, key, SEEN).await;
     let session = state.sessions.get_or_create(&ctx).await?;
@@ -611,15 +616,15 @@ async fn process_prompt(
                     flush_thinking(&forward_tx, &mut thinking);
                 }
                 let event = match apply_turn_event(&mut pending, event) {
-                    Ok(None) => continue,
-                    Ok(Some(text)) => {
+                    TurnEventOutcome::Consumed => continue,
+                    TurnEventOutcome::Answer(text) => {
                         flush_thinking(&forward_tx, &mut thinking);
                         if !text.trim().is_empty() {
                             let _ = send_update(&forward_tx, TurnUpdate::Text(text));
                         }
                         continue;
                     }
-                    Err(event) => event,
+                    TurnEventOutcome::Other(event) => event,
                 };
                 match event {
                     PiEvent::ThinkingDelta { delta } => {
@@ -690,6 +695,10 @@ async fn process_prompt(
                     }
                     PiEvent::Usage { .. } => {
                         // Could store this for /context command
+                    }
+                    PiEvent::Steer => {
+                        flush_thinking(&forward_tx, &mut thinking);
+                        let _ = send_update(&forward_tx, TurnUpdate::Steer);
                     }
                     PiEvent::TurnStart | PiEvent::TextDelta { .. } | PiEvent::TurnEnd { .. } => {
                         unreachable!("answer events are handled before tool dispatch");
@@ -823,7 +832,7 @@ pub(crate) async fn mark_aborted_turn(session: &Arc<dyn PiSession>) {
 }
 
 /// Handle `/abort` when the conversation actor is idle. Active aborts stay in the actor.
-pub async fn abort_handler(bot: &Client, msg: &Message) -> crate::error::Result<()> {
+pub async fn abort_handler(bot: &Client, msg: &Message) -> Result<()> {
     transport::send_in(
         bot,
         tg::chat_id(msg),
@@ -841,7 +850,7 @@ pub async fn retry_handler(
     msg: &Message,
     state: &HandlerState,
     prompt_gate: Arc<PromptGate>,
-) -> crate::error::Result<()> {
+) -> Result<()> {
     let key = state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
 
     let Some(last) = state.chat_state.last_prompt(&key).await else {
@@ -916,7 +925,7 @@ mod tests {
                 let calls = calls.clone();
                 clear_tracked_reaction_with(&chat_state, &key, move |target| {
                     calls.lock().expect("call log").push(target);
-                    async { Ok::<(), String>(()) }
+                    async { Ok::<(), stacked_errors::Error>(()) }
                 })
                 .await;
             }
@@ -966,9 +975,9 @@ mod tests {
         let mut answers = Vec::new();
         for event in events {
             match apply_turn_event(&mut pending, event) {
-                Ok(Some(text)) => answers.push(text),
-                Ok(None) => {}
-                Err(event) => assert!(matches!(
+                TurnEventOutcome::Answer(text) => answers.push(text),
+                TurnEventOutcome::Consumed => {}
+                TurnEventOutcome::Other(event) => assert!(matches!(
                     event,
                     PiEvent::ToolStart { .. }
                         | PiEvent::ToolOutput { .. }

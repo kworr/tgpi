@@ -40,7 +40,11 @@ impl Command {
         &[
             (Command::Start, "start", "Show command keyboard"),
             (Command::Help, "help", "Show usage guide"),
-            (Command::New, "new", "Create a new topic with a fresh session"),
+            (
+                Command::New,
+                "new",
+                "Create a new topic with a fresh session",
+            ),
             (Command::Clear, "clear", "Reset this topic's session"),
             (Command::Sessions, "sessions", "List and switch sessions"),
             (Command::Handback, "handback", "Resume session in terminal"),
@@ -95,8 +99,8 @@ impl Command {
 pub async fn register_menu(bot: &Client) -> crate::error::Result<()> {
     let commands: Vec<BotCommand> = Command::all()
         .iter()
-        .map(|(_, name, description)| BotCommand::new(*name, *description))
-        .collect::<Result<_, _>>()
+        .map(|(_, name, description)| BotCommand::new(*name, *description).stack())
+        .collect::<crate::error::Result<Vec<_>>>()
         .stack_err("bad bot command")?;
     bot.execute(SetBotCommands::new(commands)).await.stack()?;
     Ok(())

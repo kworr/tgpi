@@ -8,21 +8,21 @@ use log::warn;
 use regex::RegexBuilder;
 use tgbot::api::Client;
 use tgbot::types::{
-    AnswerCallbackQuery, CallbackQuery, ForceReply, InlineKeyboardMarkup,
-    MaybeInaccessibleMessage, Message, ReplyMarkup,
+    AnswerCallbackQuery, CallbackQuery, ForceReply, InlineKeyboardMarkup, MaybeInaccessibleMessage,
+    Message, ReplyMarkup,
 };
 
 use crate::bot::handler::HandlerState;
 use crate::bot::keyboard::{self, ModelCallback};
-use crate::bot::picker::{ModelPicker, RefreshError};
+use crate::bot::picker::{ModelPicker, RefreshStart};
 use crate::bot::tg;
 use crate::bot::transport;
 use crate::bot::transport::{ChatId, MessageId, ThreadId};
 use crate::conversation::GENERAL_THREAD_ID;
 use crate::error::{Result, fail};
-use crate::pi::settings::{parse_model_id, read_default, write_default};
 use crate::format::{escape_html, split_escaped};
 use crate::pi::cli_session::{CliSession, ModelInfo};
+use crate::pi::settings::{parse_model_id, read_default, write_default};
 
 fn is_general_thread(chat_id: ChatId, thread_id: Option<ThreadId>) -> bool {
     chat_id < 0 && thread_id.unwrap_or(GENERAL_THREAD_ID) == GENERAL_THREAD_ID
@@ -97,7 +97,10 @@ pub async fn cmd_model(
             bot,
             chat_id,
             thread_id,
-            format!("❌ Could not create model picker: {}", escape_html(&e.to_string())),
+            format!(
+                "❌ Could not create model picker: {}",
+                escape_html(&e.to_string())
+            ),
         )
         .await
         .stack()?;
@@ -124,7 +127,12 @@ pub async fn handle_model_callback(
     };
     let context = CallbackContext::from_query(query);
     let cached = match &context {
-        Some(context) => state.picker_cache.get(context.chat_id, context.message_id).await,
+        Some(context) => {
+            state
+                .picker_cache
+                .get(context.chat_id, context.message_id)
+                .await
+        }
         None => None,
     };
     let retired = cached.as_ref().is_some_and(|picker| picker.retired);
@@ -390,17 +398,13 @@ async fn show_page(
     // edit fails, the cache is untouched; if the update fails afterward, recover
     // by replacing the message rather than leaving the two states inconsistent.
     let operation = state.picker_cache.lock_operation().await;
-    let Some(cached_picker) = state.picker_cache.get(context.chat_id, context.message_id).await else {
+    let Some(cached_picker) = state
+        .picker_cache
+        .get(context.chat_id, context.message_id)
+        .await
+    else {
         drop(operation);
-        return recover_picker(
-            bot,
-            query,
-            context,
-            context.thread_id,
-            picker.filter,
-            state,
-        )
-        .await;
+        return recover_picker(bot, query, context, context.thread_id, picker.filter, state).await;
     };
     if cached_picker.retired {
         answer(bot, query, "❌ Picker closed. Use /model again.")
@@ -435,14 +439,8 @@ async fn show_page(
             return Ok(());
         }
     };
-    if let Err(e) = transport::edit_text_markup(
-        bot,
-        context.chat_id,
-        context.message_id,
-        &text,
-        markup,
-    )
-    .await
+    if let Err(e) =
+        transport::edit_text_markup(bot, context.chat_id, context.message_id, &text, markup).await
     {
         answer(bot, query, &format!("❌ Could not update picker: {e}"))
             .await
@@ -452,9 +450,14 @@ async fn show_page(
 
     if state
         .picker_cache
-        .update(context.chat_id, context.message_id, expected_generation, |picker| {
-            picker.page = page;
-        })
+        .update(
+            context.chat_id,
+            context.message_id,
+            expected_generation,
+            |picker| {
+                picker.page = page;
+            },
+        )
         .await
         .is_err()
     {
@@ -493,17 +496,13 @@ async fn refresh_picker(
     }
 
     let operation = state.picker_cache.lock_operation().await;
-    let Some(cached_picker) = state.picker_cache.get(context.chat_id, context.message_id).await else {
+    let Some(cached_picker) = state
+        .picker_cache
+        .get(context.chat_id, context.message_id)
+        .await
+    else {
         drop(operation);
-        return recover_picker(
-            bot,
-            query,
-            context,
-            context.thread_id,
-            picker.filter,
-            state,
-        )
-        .await;
+        return recover_picker(bot, query, context, context.thread_id, picker.filter, state).await;
     };
     if cached_picker.retired {
         answer(bot, query, "❌ Picker closed. Use /model again.")
@@ -526,11 +525,18 @@ async fn refresh_picker(
 
     let (token, mut preview) = match state
         .picker_cache
-        .begin_refresh(context.chat_id, context.message_id, cached_picker.generation)
+        .begin_refresh(
+            context.chat_id,
+            context.message_id,
+            cached_picker.generation,
+        )
         .await
     {
-        Ok(value) => value,
-        Err(RefreshError::Missing) => {
+        RefreshStart::Started {
+            generation,
+            preview,
+        } => (generation, preview),
+        RefreshStart::Missing => {
             drop(operation);
             return recover_picker(
                 bot,
@@ -542,13 +548,13 @@ async fn refresh_picker(
             )
             .await;
         }
-        Err(RefreshError::Stale) => {
+        RefreshStart::Stale => {
             answer(bot, query, "❌ Picker changed. Use /model again.")
                 .await
                 .stack()?;
             return Ok(());
         }
-        Err(RefreshError::AlreadyInProgress) => {
+        RefreshStart::AlreadyInProgress => {
             answer(bot, query, "🔄 Refresh already in progress")
                 .await
                 .stack()?;
@@ -578,17 +584,13 @@ async fn refresh_picker(
     preview.models = models.clone();
 
     let operation = state.picker_cache.lock_operation().await;
-    let Some(cached_picker) = state.picker_cache.get(context.chat_id, context.message_id).await else {
+    let Some(cached_picker) = state
+        .picker_cache
+        .get(context.chat_id, context.message_id)
+        .await
+    else {
         drop(operation);
-        return recover_picker(
-            bot,
-            query,
-            context,
-            context.thread_id,
-            picker.filter,
-            state,
-        )
-        .await;
+        return recover_picker(bot, query, context, context.thread_id, picker.filter, state).await;
     };
     if cached_picker.retired {
         answer(bot, query, "❌ Picker closed. Use /model again.")
@@ -615,14 +617,8 @@ async fn refresh_picker(
             return Ok(());
         }
     };
-    if let Err(e) = transport::edit_text_markup(
-        bot,
-        context.chat_id,
-        context.message_id,
-        &text,
-        markup,
-    )
-    .await
+    if let Err(e) =
+        transport::edit_text_markup(bot, context.chat_id, context.message_id, &text, markup).await
     {
         let _ = state
             .picker_cache
@@ -748,7 +744,10 @@ pub async fn consume_filter_reply(bot: &Client, msg: &Message, state: &HandlerSt
             bot,
             chat_id,
             thread_id,
-            format!("❌ Could not create model picker: {}", escape_html(&e.to_string())),
+            format!(
+                "❌ Could not create model picker: {}",
+                escape_html(&e.to_string())
+            ),
         )
         .await;
     }
@@ -1280,5 +1279,4 @@ mod tests {
             Some(&picker)
         ));
     }
-
 }

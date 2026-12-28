@@ -2,20 +2,15 @@ use std::future::Future;
 use std::pin::Pin;
 
 use async_compat::Compat;
+use log::error;
 use serde_json::Value;
 use smol::channel as mpsc;
 
 use super::*;
+use crate::error::{Result, fail};
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum OutgoingError {
-    StaleGeneration,
-    Stopped,
-    Failed(String),
-}
-
-type ActionFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send + 'static>>;
-pub type ActionResult = Result<Value, OutgoingError>;
+type ActionFuture = Pin<Box<dyn Future<Output = Result<Value>> + Send + 'static>>;
+pub type ActionResult = Result<Value>;
 
 pub struct OutgoingAction {
     key: Option<ConversationKey>,
@@ -31,7 +26,7 @@ impl OutgoingAction {
         future: F,
     ) -> (Self, mpsc::Receiver<ActionResult>)
     where
-        F: Future<Output = Result<Value, String>> + Send + 'static,
+        F: Future<Output = Result<Value>> + Send + 'static,
     {
         Self::with_target(Some(key), Some(generation), future)
     }
@@ -39,7 +34,7 @@ impl OutgoingAction {
     /// Run handler-owned I/O for a conversation without actor fencing.
     pub fn unfenced<F>(key: ConversationKey, future: F) -> (Self, mpsc::Receiver<ActionResult>)
     where
-        F: Future<Output = Result<Value, String>> + Send + 'static,
+        F: Future<Output = Result<Value>> + Send + 'static,
     {
         Self::with_target(Some(key), None, future)
     }
@@ -47,7 +42,7 @@ impl OutgoingAction {
     /// Run handler-owned I/O that has no conversation, such as an inline callback.
     pub fn global<F>(future: F) -> (Self, mpsc::Receiver<ActionResult>)
     where
-        F: Future<Output = Result<Value, String>> + Send + 'static,
+        F: Future<Output = Result<Value>> + Send + 'static,
     {
         Self::with_target(None, None, future)
     }
@@ -58,7 +53,7 @@ impl OutgoingAction {
         future: F,
     ) -> (Self, mpsc::Receiver<ActionResult>)
     where
-        F: Future<Output = Result<Value, String>> + Send + 'static,
+        F: Future<Output = Result<Value>> + Send + 'static,
     {
         let (result, receiver) = mpsc::bounded(1);
         (
@@ -81,23 +76,22 @@ impl OutgoingAction {
     }
 
     fn send(mut self, result: ActionResult) {
-        if let Some(sender) = self.result.take() {
-            sender.try_send(result).ok();
+        if let Some(sender) = self.result.take()
+            && let Err(error) = sender.try_send(result)
+            && let Err(error) = error.into_inner()
+        {
+            error!("outbound action failed: {error}");
         }
     }
 
-    fn fail(self, error: OutgoingError) {
+    fn fail(self, error: stacked_errors::Error) {
         self.send(Err(error));
     }
 
     async fn execute(mut self) {
         let run = self.run.take().expect("outgoing action future");
         // A panicking action aborts the process (`panic = "abort"`); there is nothing to catch.
-        let result = match run.await {
-            Ok(value) => Ok(value),
-            Err(error) => Err(OutgoingError::Failed(error)),
-        };
-        self.send(result);
+        self.send(run.await);
     }
 }
 
@@ -122,12 +116,15 @@ impl OutboundWorker {
         }
     }
 
-    fn send(&self, control: OutboundControl) -> Result<(), OutboundControl> {
-        self.sender.try_send(control).map_err(|error| error.into_inner())
+    fn send(&self, control: OutboundControl) -> Option<OutboundControl> {
+        self.sender
+            .try_send(control)
+            .err()
+            .map(|error| error.into_inner())
     }
 
     pub(super) async fn shutdown(self) {
-        self.send(OutboundControl::Shutdown).ok();
+        let _ = self.send(OutboundControl::Shutdown);
         reap_task(self.task).await;
     }
 }
@@ -150,7 +147,7 @@ async fn run_worker(rx: mpsc::Receiver<OutboundControl>) {
                 if action.generation.is_none() || current == action.generation {
                     action.execute().await;
                 } else {
-                    action.fail(OutgoingError::StaleGeneration);
+                    action.fail(fail("Outgoing action belongs to a stale generation"));
                 }
             }
             OutboundControl::Shutdown => break,
@@ -165,19 +162,20 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
         let worker = match key {
             Some(key) => {
                 if generation.is_some() && !self.outbound.contains_key(&key) {
-                    action.fail(OutgoingError::Stopped);
+                    action.fail(fail("Outbound worker is stopped"));
                     return;
                 }
                 self.outbound
                     .entry(key)
                     .or_insert_with(OutboundWorker::spawn)
             }
-            None => self.global_outbound.get_or_insert_with(OutboundWorker::spawn),
+            None => self
+                .global_outbound
+                .get_or_insert_with(OutboundWorker::spawn),
         };
-        if let Err(OutboundControl::Action(action)) =
-            worker.send(OutboundControl::Action(action))
+        if let Some(OutboundControl::Action(action)) = worker.send(OutboundControl::Action(action))
         {
-            action.fail(OutgoingError::Stopped);
+            action.fail(fail("Outbound worker is stopped"));
         }
     }
 
@@ -186,17 +184,21 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
             .outbound
             .entry(key.clone())
             .or_insert_with(OutboundWorker::spawn);
-        worker.send(OutboundControl::Barrier(generation)).ok();
+        let _ = worker.send(OutboundControl::Barrier(generation));
     }
 
     pub(super) fn retire_outbound(&self, key: &ConversationKey, generation: u64) {
         if let Some(worker) = self.outbound.get(key) {
-            worker.send(OutboundControl::Retire(generation)).ok();
+            let _ = worker.send(OutboundControl::Retire(generation));
         }
     }
 
     pub(super) async fn shutdown_outbound(&mut self) {
-        let workers = self.outbound.drain().map(|(_, worker)| worker).collect::<Vec<_>>();
+        let workers = self
+            .outbound
+            .drain()
+            .map(|(_, worker)| worker)
+            .collect::<Vec<_>>();
         for worker in workers {
             worker.shutdown().await;
         }

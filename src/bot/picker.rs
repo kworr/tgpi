@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use smol::lock::Mutex;
 
 use crate::bot::transport::{ChatId, MessageId, ThreadId};
+use crate::error::{Result, fail};
 use crate::pi::cli_session::ModelInfo;
 
 pub const PICKER_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
@@ -57,15 +58,12 @@ pub struct PickerCache {
     ttl: Duration,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UpdateError {
-    Missing,
-    Stale,
-    Refreshing,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RefreshError {
+#[derive(Clone, Debug)]
+pub enum RefreshStart {
+    Started {
+        generation: u64,
+        preview: ModelPicker,
+    },
     Missing,
     Stale,
     AlreadyInProgress,
@@ -104,13 +102,17 @@ impl PickerCache {
     pub async fn get(&self, chat_id: ChatId, message_id: MessageId) -> Option<ModelPicker> {
         let mut inner = self.inner.lock().await;
         Self::purge_expired(&mut inner, Instant::now());
-        inner.get(&(chat_id, message_id)).map(|record| record.picker.clone())
+        inner
+            .get(&(chat_id, message_id))
+            .map(|record| record.picker.clone())
     }
 
     pub async fn remove(&self, chat_id: ChatId, message_id: MessageId) -> Option<ModelPicker> {
         let mut inner = self.inner.lock().await;
         Self::purge_expired(&mut inner, Instant::now());
-        inner.remove(&(chat_id, message_id)).map(|record| record.picker)
+        inner
+            .remove(&(chat_id, message_id))
+            .map(|record| record.picker)
     }
 
     /// Serialize Telegram/cache mutations without holding the cache lock during I/O.
@@ -152,7 +154,7 @@ impl PickerCache {
         message_id: MessageId,
         expected_generation: u64,
         update: F,
-    ) -> Result<ModelPicker, UpdateError>
+    ) -> Result<ModelPicker>
     where
         F: FnOnce(&mut ModelPicker),
     {
@@ -160,15 +162,15 @@ impl PickerCache {
         Self::purge_expired(&mut inner, Instant::now());
         let record = inner
             .get_mut(&(chat_id, message_id))
-            .ok_or(UpdateError::Missing)?;
+            .ok_or_else(|| fail("picker is missing or closed"))?;
         if record.picker.retired {
-            return Err(UpdateError::Missing);
+            return Err(fail("picker is missing or closed"));
         }
         if record.picker.refreshing {
-            return Err(UpdateError::Refreshing);
+            return Err(fail("picker refresh is already in progress"));
         }
         if record.picker.generation != expected_generation {
-            return Err(UpdateError::Stale);
+            return Err(fail("picker generation is stale"));
         }
         update(&mut record.picker);
         record.picker.generation = record.picker.generation.wrapping_add(1);
@@ -182,27 +184,30 @@ impl PickerCache {
         chat_id: ChatId,
         message_id: MessageId,
         expected_generation: u64,
-    ) -> Result<(u64, ModelPicker), RefreshError> {
+    ) -> RefreshStart {
         let mut inner = self.inner.lock().await;
         Self::purge_expired(&mut inner, Instant::now());
-        let record = inner
-            .get_mut(&(chat_id, message_id))
-            .ok_or(RefreshError::Missing)?;
+        let Some(record) = inner.get_mut(&(chat_id, message_id)) else {
+            return RefreshStart::Missing;
+        };
         if record.picker.retired {
-            return Err(RefreshError::Missing);
+            return RefreshStart::Missing;
         }
         if record.picker.generation != expected_generation {
-            return Err(RefreshError::Stale);
+            return RefreshStart::Stale;
         }
         if record.picker.refreshing {
-            return Err(RefreshError::AlreadyInProgress);
+            return RefreshStart::AlreadyInProgress;
         }
         let generation = record.picker.generation;
         record.picker.refreshing = true;
         record.expires_at = Instant::now() + self.ttl;
         let mut preview = record.picker.clone();
         preview.generation = generation.wrapping_add(1);
-        Ok((generation, preview))
+        RefreshStart::Started {
+            generation,
+            preview,
+        }
     }
 
     /// Commits a refresh only if its generation token is still current.
@@ -231,10 +236,7 @@ impl PickerCache {
         Some(record.picker.clone())
     }
 
-    fn purge_expired(
-        inner: &mut HashMap<(ChatId, MessageId), CacheRecord>,
-        now: Instant,
-    ) {
+    fn purge_expired(inner: &mut HashMap<(ChatId, MessageId), CacheRecord>, now: Instant) {
         inner.retain(|_, record| {
             record.picker.refreshing || record.picker.retired || record.expires_at > now
         });
@@ -267,7 +269,12 @@ mod tests {
         smol::block_on(async {
             let cache = PickerCache::default();
             cache
-                .insert(1, 10, Some(7), ModelPicker::new(vec![model("a")], String::new(), 0, Some(7)))
+                .insert(
+                    1,
+                    10,
+                    Some(7),
+                    ModelPicker::new(vec![model("a")], String::new(), 0, Some(7)),
+                )
                 .await;
             let got = cache.get(1, 10).await.unwrap();
             assert_eq!(got.message_id, 10);
@@ -277,9 +284,7 @@ mod tests {
             assert!(cache.get(1, 10).await.is_none());
 
             let expiring = PickerCache::with_ttl(Duration::ZERO);
-            expiring
-                .insert(1, 10, None, ModelPicker::default())
-                .await;
+            expiring.insert(1, 10, None, ModelPicker::default()).await;
             assert!(expiring.get(1, 10).await.is_none());
         });
     }
@@ -288,37 +293,42 @@ mod tests {
     fn generation_and_refresh_are_checked() {
         smol::block_on(async {
             let cache = PickerCache::default();
-            cache
-                .insert(1, 10, None, ModelPicker::default())
-                .await;
+            cache.insert(1, 10, None, ModelPicker::default()).await;
             let original = cache.get(1, 10).await.unwrap();
             let updated = cache
                 .update(1, 10, original.generation, |picker| picker.page = 2)
                 .await
                 .unwrap();
             assert_eq!(updated.page, 2);
-            assert!(cache
-                .update(1, 10, original.generation, |picker| picker.page = 3)
-                .await
-                .is_err());
+            assert!(
+                cache
+                    .update(1, 10, original.generation, |picker| picker.page = 3)
+                    .await
+                    .is_err()
+            );
 
             assert!(matches!(
                 cache.begin_refresh(1, 10, original.generation).await,
-                Err(RefreshError::Stale)
+                RefreshStart::Stale
             ));
-            let (token, refreshing) = cache
-                .begin_refresh(1, 10, updated.generation)
-                .await
-                .unwrap();
+            let (token, refreshing) = match cache.begin_refresh(1, 10, updated.generation).await {
+                RefreshStart::Started {
+                    generation,
+                    preview,
+                } => (generation, preview),
+                other => panic!("unexpected refresh start: {other:?}"),
+            };
             assert!(refreshing.refreshing);
             assert!(matches!(
                 cache.begin_refresh(1, 10, token).await,
-                Err(RefreshError::AlreadyInProgress)
+                RefreshStart::AlreadyInProgress
             ));
-            assert!(matches!(
-                cache.update(1, 10, token, |picker| picker.page = 4).await,
-                Err(UpdateError::Refreshing)
-            ));
+            assert!(
+                cache
+                    .update(1, 10, token, |picker| picker.page = 4)
+                    .await
+                    .is_err()
+            );
             let finished = cache
                 .finish_refresh(1, 10, token, Some(vec![model("b")]))
                 .await
@@ -333,20 +343,20 @@ mod tests {
     fn retired_pickers_remain_closed() {
         smol::block_on(async {
             let cache = PickerCache::with_ttl(Duration::ZERO);
-            cache
-                .insert(1, 10, None, ModelPicker::default())
-                .await;
+            cache.insert(1, 10, None, ModelPicker::default()).await;
             cache.retire(1, 10, None).await;
 
             assert!(cache.get(1, 10).await.is_some_and(|picker| picker.retired));
             assert!(matches!(
                 cache.begin_refresh(1, 10, 0).await,
-                Err(RefreshError::Missing)
+                RefreshStart::Missing
             ));
-            assert!(matches!(
-                cache.update(1, 10, 0, |picker| picker.page = 2).await,
-                Err(UpdateError::Missing)
-            ));
+            assert!(
+                cache
+                    .update(1, 10, 0, |picker| picker.page = 2)
+                    .await
+                    .is_err()
+            );
         });
     }
 }

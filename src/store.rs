@@ -667,11 +667,11 @@ async fn session_paths_before(conn: &Connection, cutoff: i64) -> Result<Vec<Stri
 ///
 /// Only an empty directory is removed: a session that points into a directory holding
 /// other files keeps that directory.
-fn remove_session_files(path: &Path) -> std::io::Result<()> {
+fn remove_session_files(path: &Path) -> Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
+        Err(e) => return Err(stacked_errors::Error::from_err(e)),
     }
     let Some(dir) = path.parent() else {
         return Ok(());
@@ -683,7 +683,7 @@ fn remove_session_files(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_dir(dir) {
         Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(e),
+        Err(e) => Err(stacked_errors::Error::from_err(e)),
     }
 }
 

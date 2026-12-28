@@ -12,13 +12,10 @@ fn key() -> ConversationKey {
 }
 
 async fn recv_within<T>(rx: &smol::channel::Receiver<T>) -> T {
-    smol::future::or(
-        async { rx.recv().await.ok() },
-        async {
-            smol::Timer::after(Duration::from_millis(500)).await;
-            None
-        },
-    )
+    smol::future::or(async { rx.recv().await.ok() }, async {
+        smol::Timer::after(Duration::from_millis(500)).await;
+        None
+    })
     .await
     .expect("channel receive timed out")
 }
@@ -40,10 +37,7 @@ fn conversation_key_includes_chat_and_thread() {
 
 #[test]
 fn try_update_enqueue_does_not_wait_for_router_ack() {
-    let inner = RouterInner::new(
-        move |_ctx, _rx| async move {},
-        Duration::from_secs(60),
-    );
+    let inner = RouterInner::new(move |_ctx, _rx| async move {}, Duration::from_secs(60));
     let handle = RouterHandle {
         control: inner.control.clone(),
     };
@@ -51,21 +45,20 @@ fn try_update_enqueue_does_not_wait_for_router_ack() {
     let receipt = handle
         .try_update(key(), "payload")
         .expect("enqueue without Router polling");
-
-    assert!(lock(&receipt.payload).is_some());
+    drop(receipt);
 }
 
 #[test]
 fn only_fresh_sleeping_retires_and_late_exit_preserves_replacement() {
     smol::block_on(async {
         let mut inner = RouterInner::new(
-            move |_ctx, rx| async move {
-                while rx.recv().await.is_ok() {}
-            },
+            move |_ctx, rx| async move { while rx.recv().await.is_ok() {} },
             Duration::from_secs(60),
         );
         let key = key();
-        inner.route_update(key.clone(), "one").expect("first update");
+        inner
+            .route_update(key.clone(), "one")
+            .expect("first update");
         let first_generation = inner.actors[&key].generation;
         inner.maintenance(true).await;
         assert_eq!(inner.actors[&key].state, ActorLifecycle::Running);
@@ -133,13 +126,10 @@ fn maintenance_retires_after_traffic_stops() {
             .update(key(), "start".to_string())
             .await
             .expect("initial update");
-        let exited = smol::future::or(
-            async { Some(exited_rx.recv().await) },
-            async {
-                smol::Timer::after(Duration::from_millis(500)).await;
-                None
-            },
-        )
+        let exited = smol::future::or(async { Some(exited_rx.recv().await) }, async {
+            smol::Timer::after(Duration::from_millis(500)).await;
+            None
+        })
         .await;
         assert!(exited.is_some(), "maintenance did not retire idle actor");
         router.shutdown().await;
@@ -173,12 +163,14 @@ fn watchdog_reports_before_stop_and_allows_replacement() {
                 let events = report_events.clone();
                 async move {
                     lock(&events).push(format!("report:{generation}:{reason}:{range:?}"));
-                    Ok::<(), String>(())
+                    Ok::<(), stacked_errors::Error>(())
                 }
             },
         );
         let key = key();
-        inner.route_update(key.clone(), "one").expect("first update");
+        inner
+            .route_update(key.clone(), "one")
+            .expect("first update");
         let first_generation = inner.actors[&key].generation;
         inner.maintenance(true).await;
         assert!(inner.actors.contains_key(&key));
@@ -232,11 +224,13 @@ fn failed_report_keeps_actor_and_channel_open() {
                 }
             },
             move |_key, _generation, _reason, _range| async move {
-                Err::<(), String>("outbound unavailable".to_string())
+                Err::<(), stacked_errors::Error>(crate::error::fail("outbound unavailable"))
             },
         );
         let key = key();
-        inner.route_update(key.clone(), "one").expect("first update");
+        inner
+            .route_update(key.clone(), "one")
+            .expect("first update");
         inner.actors.get_mut(&key).expect("actor").last_status =
             Instant::now() - Duration::from_secs(120);
         inner.maintenance(true).await;
@@ -245,7 +239,9 @@ fn failed_report_keeps_actor_and_channel_open() {
         assert_eq!(handle.state, ActorLifecycle::SuspectedDead);
         assert!(!handle.sender.is_closed());
         assert_eq!(stops.load(Ordering::Relaxed), 0);
-        inner.route_update(key.clone(), "two").expect("queued update");
+        inner
+            .route_update(key.clone(), "two")
+            .expect("queued update");
         assert_eq!(inner.actors[&key].latest_sent, 2);
         inner.actors.clear();
         inner.retiring.clear();
@@ -266,34 +262,39 @@ fn outgoing_barrier_fences_old_generation() {
             Duration::from_secs(60),
         );
         let key = key();
-        inner.route_update(key.clone(), "one").expect("first update");
+        inner
+            .route_update(key.clone(), "one")
+            .expect("first update");
         let first_generation = inner.actors[&key].generation;
-        let (old, old_result) = OutgoingAction::new(
-            key.clone(),
-            first_generation,
-            async { Ok::<Value, String>(serde_json::json!("old")) },
-        );
+        let (old, old_result) = OutgoingAction::new(key.clone(), first_generation, async {
+            Ok::<Value, stacked_errors::Error>(serde_json::json!("old"))
+        });
         inner.route_outgoing(old);
 
         inner.actors.get_mut(&key).expect("actor").state = ActorLifecycle::Draining;
         inner.route_update(key.clone(), "two").expect("replacement");
         let second_generation = inner.actors[&key].generation;
-        let (late, late_result) = OutgoingAction::new(
-            key.clone(),
-            first_generation,
-            async { Ok::<Value, String>(serde_json::json!("late")) },
-        );
-        let (new, new_result) = OutgoingAction::new(
-            key.clone(),
-            second_generation,
-            async { Ok::<Value, String>(serde_json::json!("new")) },
-        );
+        let (late, late_result) = OutgoingAction::new(key.clone(), first_generation, async {
+            Ok::<Value, stacked_errors::Error>(serde_json::json!("late"))
+        });
+        let (new, new_result) = OutgoingAction::new(key.clone(), second_generation, async {
+            Ok::<Value, stacked_errors::Error>(serde_json::json!("new"))
+        });
         inner.route_outgoing(late);
         inner.route_outgoing(new);
 
-        assert_eq!(recv_within(&old_result).await.expect("old action"), serde_json::json!("old"));
-        assert_eq!(recv_within(&late_result).await, Err(OutgoingError::StaleGeneration));
-        assert_eq!(recv_within(&new_result).await.expect("new action"), serde_json::json!("new"));
+        assert_eq!(
+            recv_within(&old_result).await.expect("old action"),
+            serde_json::json!("old")
+        );
+        let error = recv_within(&late_result)
+            .await
+            .expect_err("stale generation must fail");
+        assert!(error.to_string().contains("stale generation"), "{error}");
+        assert_eq!(
+            recv_within(&new_result).await.expect("new action"),
+            serde_json::json!("new")
+        );
         inner.shutdown().await;
     });
 }
@@ -312,19 +313,22 @@ fn recovery_retires_outgoing_generation() {
             Duration::from_secs(60),
             Duration::from_secs(60),
             move |_ctx| async {},
-            move |_key, _generation, _reason, _range| async { Ok::<(), String>(()) },
+            move |_key, _generation, _reason, _range| async { Ok::<(), stacked_errors::Error>(()) },
         );
         let key = key();
-        inner.route_update(key.clone(), "one").expect("first update");
+        inner
+            .route_update(key.clone(), "one")
+            .expect("first update");
         let generation = inner.actors[&key].generation;
         inner.recover(&key, "boom".to_string()).await;
-        let (late, late_result) = OutgoingAction::new(
-            key.clone(),
-            generation,
-            async { Ok::<Value, String>(serde_json::json!("late")) },
-        );
+        let (late, late_result) = OutgoingAction::new(key.clone(), generation, async {
+            Ok::<Value, stacked_errors::Error>(serde_json::json!("late"))
+        });
         inner.route_outgoing(late);
-        assert_eq!(recv_within(&late_result).await, Err(OutgoingError::StaleGeneration));
+        let error = recv_within(&late_result)
+            .await
+            .expect_err("retired generation must fail");
+        assert!(error.to_string().contains("stale generation"), "{error}");
         inner.shutdown().await;
     });
 }
@@ -369,34 +373,33 @@ fn public_outgoing_channel_is_independent_per_key() {
         }
         let (first_generation, second_generation) = {
             let generations = lock(&generations);
-            (
-                generations[&first_key],
-                generations[&second_key],
-            )
+            (generations[&first_key], generations[&second_key])
         };
 
         let (release_tx, release_rx) = smol::channel::bounded(1);
-        let (blocked, blocked_result) = OutgoingAction::new(
-            first_key,
-            first_generation,
-            async move {
+        let (blocked, blocked_result) =
+            OutgoingAction::new(first_key, first_generation, async move {
                 release_rx.recv().await.ok();
-                Ok::<Value, String>(serde_json::json!("first"))
-            },
-        );
-        let (independent, independent_result) = OutgoingAction::new(
-            second_key,
-            second_generation,
-            async { Ok::<Value, String>(serde_json::json!("second")) },
-        );
-        router.handle().send_outgoing(blocked).await.expect("queue blocked");
+                Ok::<Value, stacked_errors::Error>(serde_json::json!("first"))
+            });
+        let (independent, independent_result) =
+            OutgoingAction::new(second_key, second_generation, async {
+                Ok::<Value, stacked_errors::Error>(serde_json::json!("second"))
+            });
+        router
+            .handle()
+            .send_outgoing(blocked)
+            .await
+            .expect("queue blocked");
         router
             .handle()
             .send_outgoing(independent)
             .await
             .expect("queue independent");
         assert_eq!(
-            recv_within(&independent_result).await.expect("independent result"),
+            recv_within(&independent_result)
+                .await
+                .expect("independent result"),
             serde_json::json!("second")
         );
         release_tx.try_send(()).ok();
@@ -436,10 +439,12 @@ fn recovery_stop_signal_releases_actor_work() {
             move |ctx| async move {
                 ctx.stop();
             },
-            move |_key, _generation, _reason, _range| async { Ok::<(), String>(()) },
+            move |_key, _generation, _reason, _range| async { Ok::<(), stacked_errors::Error>(()) },
         );
         let key = key();
-        inner.route_update(key.clone(), "one").expect("first update");
+        inner
+            .route_update(key.clone(), "one")
+            .expect("first update");
         recv_within(&started_rx).await;
 
         inner.recover(&key, "test stop".to_string()).await;
@@ -464,10 +469,9 @@ fn handler_actions_run_without_creating_an_actor() {
             },
             Duration::from_secs(60),
         );
-        let (keyed, keyed_result) = OutgoingAction::unfenced(
-            key(),
-            async { Ok::<Value, String>(serde_json::json!("keyed")) },
-        );
+        let (keyed, keyed_result) = OutgoingAction::unfenced(key(), async {
+            Ok::<Value, stacked_errors::Error>(serde_json::json!("keyed"))
+        });
         router
             .handle()
             .send_outgoing(keyed)
@@ -479,7 +483,7 @@ fn handler_actions_run_without_creating_an_actor() {
         );
 
         let (global, global_result) = OutgoingAction::global(async {
-            Ok::<Value, String>(serde_json::json!("global"))
+            Ok::<Value, stacked_errors::Error>(serde_json::json!("global"))
         });
         router
             .handle()
@@ -509,16 +513,17 @@ fn unfenced_action_survives_a_generation_barrier() {
             Duration::from_secs(60),
         );
         let key = key();
-        inner.route_update(key.clone(), "one").expect("first update");
+        inner
+            .route_update(key.clone(), "one")
+            .expect("first update");
         let first_generation = inner.actors[&key].generation;
         inner.actors.get_mut(&key).expect("actor").state = ActorLifecycle::Draining;
         inner.route_update(key.clone(), "two").expect("replacement");
         assert_ne!(inner.actors[&key].generation, first_generation);
 
-        let (action, result) = OutgoingAction::unfenced(
-            key,
-            async { Ok::<Value, String>(serde_json::json!("handler")) },
-        );
+        let (action, result) = OutgoingAction::unfenced(key, async {
+            Ok::<Value, stacked_errors::Error>(serde_json::json!("handler"))
+        });
         inner.route_outgoing(action);
         assert_eq!(
             recv_within(&result).await.expect("handler result"),
@@ -529,7 +534,7 @@ fn unfenced_action_survives_a_generation_barrier() {
 }
 
 #[test]
-fn routing_error_returns_payload_to_caller() {
+fn routing_error_reports_closed_actor_channel() {
     smol::block_on(async {
         let (dropped_tx, dropped_rx) = smol::channel::unbounded();
         let router = Router::spawn(
@@ -542,18 +547,17 @@ fn routing_error_returns_payload_to_caller() {
             },
             Duration::from_secs(60),
         );
-        router
-            .handle()
-            .update(key(), "first")
-            .await
-            .ok();
+        router.handle().update(key(), "first").await.ok();
         dropped_rx.recv().await.expect("receiver dropped");
         let error = router
             .handle()
             .update(key(), "payload")
             .await
             .expect_err("closed actor channel");
-        assert_eq!(error.payload, Some("payload"));
+        assert!(
+            error.to_string().contains("Actor channel closed"),
+            "{error}"
+        );
         router.shutdown().await;
     });
 }

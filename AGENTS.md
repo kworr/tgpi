@@ -36,7 +36,7 @@ Three-layer design: CLI entry (`main.rs`, `cli.rs`) → Bot layer (`bot/`) → S
 | `status.rs` | `src/status.rs` | The pi status line from a session file: token totals, cache hit, cost, context use |
 | `title.rs` | `src/title.rs` | Names a session after its first prompt (`session_info` entry) |
 | `version.rs` | `src/version.rs` | Version plus git commit, stamped by `build.rs` |
-| `error.rs` | `src/error.rs` | Error types (thiserror + stacked_errors), friendly display |
+| `error.rs` | `src/error.rs` | `stacked_errors` result alias, root error types, friendly display |
 | `format.rs` | `src/format.rs` | Markdown → Telegram HTML for every answer |
 | `paths.rs` | `src/paths.rs` | Platform-aware path resolution |
 
@@ -50,7 +50,7 @@ Three-layer design: CLI entry (`main.rs`, `cli.rs`) → Bot layer (`bot/`) → S
 | Telegram Bot | tgbot | 0.49 |
 | HTTP Client | reqwest | 0.13 (json, multipart, socks, rustls) |
 | CLI | clap | 4 (derive) |
-| Error Handling | thiserror + stacked_errors | 2 + 0.8 |
+| Error Handling | stacked_errors | 0.8 |
 | Logging | log + env_logger | 0.4 + 0.11 |
 | Config | dotenvy + toml | 0.15 + 0.8 |
 
@@ -80,7 +80,7 @@ cp .env.example .env                     # Or use .env as fallback
 
 - **Config resolution**: `TGPI_CONFIG` env → `./tgpi.toml` → `~/.pi/tgpi/config.toml`; env vars override individual TOML fields
 - **Validation**: run tests after code changes. Do not block large refactors on Clippy lints; CI or a later clean session handles them. Never claim Clippy is clean without a fresh run.
-- **Error handling**: `thiserror` enum (`TgpiError`) with `to_friendly_error()`; `From<tgbot::api::ExecuteError>` for API errors; only `main()` uses `stacked_errors`
+- **Error handling**: every fallible function returns `stacked_errors::Result` (`crate::error::Result`) and wraps errors with `.stack()`/`.stack_err()`; no custom error enums or plain `Result<_, E>` error variants. Unhandled errors propagate with the stack intact.
 - **Session management**: per-topic actor-owned `SessionRegistry::fork`; root registry is control-only. Owner disposes before `Exited`; failed disposal retains the owner for retry. A panic is global by design (`panic = "abort"`) and is raised only when continuing is impossible — do not add per-actor panic recovery or `catch_unwind`. `pi::process::command` also arms a parent-death signal in the child, so a death without dispose (`panic = "abort"`, `SIGKILL`) still stops Pi: the signal reaches the direct child, and the child's stdin closes with the dead parent so it exits on EOF. Descendants are covered only as far as that shutdown and the dispose path reach; a descendant outside Pi's process group is not covered.
 - **Default model**: Pi global `settings.json` is the only source for new processes. General `/model` writes it under the Pi-compatible lock with readback; topic `/model` remains session-only. Legacy tgpi startup `pi.model` / `PI_MODEL` override is ignored.
 - **Conversation actors**: serialize updates per full chat/thread key; active text uses RPC steering. Session startup is payload-driven: restore for valid session-requiring updates, fresh-if-unbound for topic initialization, skip for control/invalid updates.

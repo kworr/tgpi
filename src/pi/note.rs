@@ -13,7 +13,9 @@ use std::path::Path;
 
 use log::info;
 use serde_json::{Value, json};
+use stacked_errors::StackableErr;
 
+use crate::error::Result;
 use crate::pi::session_file::{iso_timestamp, last_entry_id};
 
 /// What the model reads after the user stops a turn with `/abort`.
@@ -25,8 +27,8 @@ the cancelled task unless the user asks for it.";
 /// Append the abort note when pi recorded the last turn as aborted.
 ///
 /// Blocking: call it from `smol::unblock`. Returns whether a note was written.
-pub fn append_abort_note(path: &Path) -> std::io::Result<bool> {
-    let text = std::fs::read_to_string(path)?;
+pub fn append_abort_note(path: &Path) -> Result<bool> {
+    let text = std::fs::read_to_string(path).stack()?;
     // The last conversation message decides: a later `session_info` or `usage`
     // entry must not hide the aborted turn, and a new user message means the
     // next turn already started.
@@ -53,14 +55,17 @@ pub fn append_abort_note(path: &Path) -> std::io::Result<bool> {
         "parentId": last_entry_id(&text).map_or(Value::Null, Value::String),
         "timestamp": iso_timestamp(),
     });
-    let mut line = serde_json::to_string(&entry).unwrap_or_default();
+    let mut line = serde_json::to_string(&entry).stack()?;
     line.push('\n');
 
-    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .stack()?;
     if !text.is_empty() && !text.ends_with('\n') {
-        file.write_all(b"\n")?;
+        file.write_all(b"\n").stack()?;
     }
-    file.write_all(line.as_bytes())?;
+    file.write_all(line.as_bytes()).stack()?;
     info!("abort note appended: path={}", path.display());
     Ok(true)
 }
@@ -119,6 +124,12 @@ mod tests {
         )
         .expect("write");
         assert!(!append_abort_note(&path).expect("append"));
-        assert_eq!(std::fs::read_to_string(&path).expect("read").lines().count(), 1);
+        assert_eq!(
+            std::fs::read_to_string(&path)
+                .expect("read")
+                .lines()
+                .count(),
+            1
+        );
     }
 }

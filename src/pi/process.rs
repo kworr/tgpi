@@ -14,7 +14,11 @@
 use std::io;
 use std::path::Path;
 
+use stacked_errors::StackableErr;
+
 use smol::process::{Child, Command};
+
+use crate::error::Result;
 
 /// Signal delivered to Pi when tgpi exits without disposing it.
 #[cfg(any(target_os = "freebsd", target_os = "linux"))]
@@ -42,7 +46,10 @@ pub fn command(program: &Path) -> Command {
 /// FreeBSD and Linux deliver the signal through the kernel. Other platforms keep the
 /// same call site: the hook does nothing there, so cleaning up Pi depends on the
 /// dispose path running before tgpi exits.
-#[cfg_attr(not(any(target_os = "freebsd", target_os = "linux")), allow(unused_variables))]
+#[cfg_attr(
+    not(any(target_os = "freebsd", target_os = "linux")),
+    allow(unused_variables)
+)]
 fn arm_parent_death_signal(expected_parent: libc::pid_t) -> io::Result<()> {
     #[cfg(any(target_os = "freebsd", target_os = "linux"))]
     {
@@ -101,33 +108,33 @@ fn parent_death_signal() -> io::Result<libc::c_int> {
 ///
 /// The handle must not have been reaped yet: once the leader is reaped its numeric
 /// process group ID may be reused by an unrelated group.
-pub fn terminate(child: &mut Child) -> io::Result<()> {
+pub fn terminate(child: &mut Child) -> Result<()> {
     #[cfg(unix)]
     {
         signal(child, libc::SIGTERM)
     }
     #[cfg(not(unix))]
     {
-        child.kill()
+        child.kill().stack_err("failed to terminate child process")
     }
 }
 
 /// Kill the child's own process group on Unix, never the caller's group.
 ///
 /// Like [`terminate`], this must only be called before the child is reaped.
-pub fn kill(child: &mut Child) -> io::Result<()> {
+pub fn kill(child: &mut Child) -> Result<()> {
     #[cfg(unix)]
     {
         signal(child, libc::SIGKILL)
     }
     #[cfg(not(unix))]
     {
-        child.kill()
+        child.kill().stack_err("failed to kill child process")
     }
 }
 
 #[cfg(unix)]
-fn signal(child: &mut Child, signal: i32) -> io::Result<()> {
+fn signal(child: &mut Child, signal: i32) -> Result<()> {
     // Precondition from the public callers: a reaped child's group ID may belong to
     // another process, so never signal one.
     let pid = child.id() as i32;
@@ -139,18 +146,20 @@ fn signal(child: &mut Child, signal: i32) -> io::Result<()> {
 
     let group_error = io::Error::last_os_error();
     if group_error.raw_os_error() != Some(libc::ESRCH) {
-        return Err(group_error);
+        return Err(stacked_errors::Error::from_err(group_error)
+            .add_err("failed to signal pi process group"));
     }
 
     // The group is gone. Reap an exited leader instead of signalling a
     // potentially reused PID. A live leader may have changed its group.
-    if child.try_status()?.is_some() {
+    if child.try_status().stack()?.is_some() {
         return Ok(());
     }
     if unsafe { libc::kill(pid, signal) } == 0 {
         Ok(())
     } else {
-        Err(io::Error::last_os_error())
+        Err(stacked_errors::Error::from_err(io::Error::last_os_error())
+            .add_err("failed to signal child process"))
     }
 }
 

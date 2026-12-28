@@ -14,6 +14,7 @@ pub(super) struct EventMapper {
     last_answer: String,
     stream_error: Option<String>,
     usage_emitted: bool,
+    user_messages_seen: bool,
 }
 
 impl EventMapper {
@@ -53,6 +54,17 @@ impl EventMapper {
                 self.last_answer = text.clone();
                 events.push(PiEvent::TurnEnd { text });
                 events
+            }
+            JsonEvent::MessageStart { message } => {
+                if message.role.as_deref() != Some("user") {
+                    return Vec::new();
+                }
+                if self.user_messages_seen {
+                    vec![PiEvent::Steer]
+                } else {
+                    self.user_messages_seen = true;
+                    Vec::new()
+                }
             }
             JsonEvent::MessageEnd { message } => {
                 if message.role.as_deref() == Some("assistant") {
@@ -118,7 +130,6 @@ impl EventMapper {
             | JsonEvent::Session { .. }
             | JsonEvent::AgentStart
             | JsonEvent::AgentEnd
-            | JsonEvent::MessageStart { .. }
             | JsonEvent::Unknown => Vec::new(),
         }
     }

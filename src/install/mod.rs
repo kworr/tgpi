@@ -2,12 +2,13 @@ pub mod launchd;
 pub mod platform;
 pub mod systemd;
 
+use crate::error::{Result, fail};
 use crate::install::platform::{ExtensionStatus, Platform, ServiceStatus, TgpiStatus};
 
 /// Install and start the gateway service for the current platform.
-pub fn gateway_install(tgpi_bin: &str, config_path: &str, log_dir: &std::path::Path) -> Result<(), String> {
+pub fn gateway_install(tgpi_bin: &str, config_path: &str, log_dir: &std::path::Path) -> Result<()> {
     let platform = platform::detect_platform()
-        .ok_or("unsupported platform — only macOS and Linux are supported")?;
+        .ok_or_else(|| fail("unsupported platform — only macOS and Linux are supported"))?;
 
     match platform {
         Platform::MacOs => launchd::install(tgpi_bin, config_path, log_dir),
@@ -16,9 +17,8 @@ pub fn gateway_install(tgpi_bin: &str, config_path: &str, log_dir: &std::path::P
 }
 
 /// Stop the gateway service.
-pub fn gateway_stop() -> Result<(), String> {
-    let platform = platform::detect_platform()
-        .ok_or("unsupported platform")?;
+pub fn gateway_stop() -> Result<()> {
+    let platform = platform::detect_platform().ok_or_else(|| fail("unsupported platform"))?;
 
     match platform {
         Platform::MacOs => launchd::stop(),
@@ -27,9 +27,8 @@ pub fn gateway_stop() -> Result<(), String> {
 }
 
 /// Start the gateway service (without reinstalling).
-pub fn gateway_start() -> Result<(), String> {
-    let platform = platform::detect_platform()
-        .ok_or("unsupported platform")?;
+pub fn gateway_start() -> Result<()> {
+    let platform = platform::detect_platform().ok_or_else(|| fail("unsupported platform"))?;
 
     match platform {
         Platform::MacOs => launchd::start(),
@@ -38,9 +37,8 @@ pub fn gateway_start() -> Result<(), String> {
 }
 
 /// Uninstall the gateway service.
-pub fn gateway_uninstall() -> Result<(), String> {
-    let platform = platform::detect_platform()
-        .ok_or("unsupported platform")?;
+pub fn gateway_uninstall() -> Result<()> {
+    let platform = platform::detect_platform().ok_or_else(|| fail("unsupported platform"))?;
 
     match platform {
         Platform::MacOs => launchd::uninstall(),

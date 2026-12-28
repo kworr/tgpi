@@ -33,8 +33,6 @@ clap = { version = "4", default-features = false, features = ["std", "derive", "
 log = "0.4"
 env_logger = { version = "0.11", default-features = false, features = ["humantime"] }
 
-# Error handling
-thiserror = "2"
 
 # Config
 dotenvy = "0.15"

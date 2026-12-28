@@ -550,6 +550,34 @@ mod tests {
     }
 
     #[test]
+    fn user_messages_after_the_initial_prompt_mark_steering() {
+        let mut mapper = EventMapper::default();
+        let initial = mapper
+            .map(json!({
+                "type": "message_start",
+                "message": {"role": "user", "content": "initial prompt"}
+            }))
+            .expect("initial user message");
+        assert!(initial.is_empty());
+
+        let assistant = mapper
+            .map(json!({
+                "type": "message_start",
+                "message": {"role": "assistant", "content": []}
+            }))
+            .expect("assistant message start");
+        assert!(assistant.is_empty());
+
+        let steered = mapper
+            .map(json!({
+                "type": "message_start",
+                "message": {"role": "user", "content": "change direction"}
+            }))
+            .expect("steered user message");
+        assert!(matches!(&steered[..], [PiEvent::Steer]));
+    }
+
+    #[test]
     fn command_output_is_an_answer_and_provider_errors_are_returned() {
         let mut mapper = EventMapper::default();
         let output = mapper

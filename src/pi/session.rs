@@ -76,13 +76,13 @@ impl PromptGate {
     /// Close submission and report whether a prompt had already won the gate.
     pub fn cancel(&self) -> bool {
         let _guard = self.lock();
-        match self.state.try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
-            match state {
+        match self
+            .state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| match state {
                 Self::OPEN => Some(Self::CANCELLED),
                 Self::SUBMITTED => Some(Self::SUBMITTED_CANCELLED),
                 _ => None,
-            }
-        }) {
+            }) {
             Ok(Self::OPEN) => false,
             Ok(Self::SUBMITTED) => true,
             Ok(_) => unreachable!("invalid prompt gate transition"),
@@ -178,6 +178,8 @@ pub enum PiEvent {
     ThinkingDelta { delta: String },
     /// The current reasoning block ended; post what was accumulated.
     ThinkingEnd,
+    /// A user steering message was delivered into the running turn.
+    Steer,
     /// A new assistant turn started; answer text from earlier turns is complete.
     TurnStart,
     /// Text content (streaming delta).
@@ -189,7 +191,11 @@ pub enum PiEvent {
         summary: Option<String>,
     },
     /// Tool call output.
-    ToolOutput { tool_call_id: String, output: String, is_error: bool },
+    ToolOutput {
+        tool_call_id: String,
+        output: String,
+        is_error: bool,
+    },
     /// A tool call ended; `is_error` is `None` when the event carries no verdict.
     ToolEnd {
         tool_call_id: String,
@@ -197,7 +203,12 @@ pub enum PiEvent {
         duration_ms: Option<u64>,
     },
     /// Usage statistics (emitted at end).
-    Usage { tokens_in: u64, tokens_out: u64, cost: f64, model: String },
+    Usage {
+        tokens_in: u64,
+        tokens_out: u64,
+        cost: f64,
+        model: String,
+    },
     /// Turn ended with the final accumulated text.
     TurnEnd { text: String },
     /// Error during execution.

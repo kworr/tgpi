@@ -2885,7 +2885,6 @@ dependencies = [
  "stacked_errors",
  "tempfile",
  "tgbot",
- "thiserror",
  "toml",
  "ttl_cache",
  "turso",

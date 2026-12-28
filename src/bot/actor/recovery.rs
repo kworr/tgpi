@@ -1,30 +1,15 @@
 use std::future::Future;
 
 use crate::bot::handler::HandlerState;
+use crate::error::Result;
 use crate::pi::session::SessionContext;
 
 pub const MAX_RPC_RESTARTS: u32 = 3;
 
-#[derive(Debug)]
-pub struct RestartFailure {
-    pub attempts: u32,
-    pub error: stacked_errors::Error,
-}
-
-impl std::fmt::Display for RestartFailure {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "RPC restart failed after {} attempts: {}",
-            self.attempts, self.error
-        )
-    }
-}
-
-pub async fn restart_with<F, Fut>(mut attempt: F) -> Result<(), RestartFailure>
+pub async fn restart_with<F, Fut>(mut attempt: F) -> Result<()>
 where
     F: FnMut(u32) -> Fut,
-    Fut: Future<Output = stacked_errors::Result<()>>,
+    Fut: Future<Output = Result<()>>,
 {
     let mut last_error = None;
     for attempt_number in 1..=MAX_RPC_RESTARTS {
@@ -33,17 +18,15 @@ where
             Err(error) => last_error = Some(error),
         }
     }
-    Err(RestartFailure {
-        attempts: MAX_RPC_RESTARTS,
-        error: last_error.expect("at least one restart attempt"),
-    })
+    Err(last_error
+        .expect("at least one restart attempt")
+        .add_err(format!(
+            "RPC restart failed after {MAX_RPC_RESTARTS} attempts"
+        )))
 }
 
 /// Recreate the persistent RPC session, restoring its durable session path.
-pub async fn restart(
-    state: &HandlerState,
-    ctx: &SessionContext,
-) -> Result<(), RestartFailure> {
+pub async fn restart(state: &HandlerState, ctx: &SessionContext) -> Result<()> {
     restart_with(|_| {
         let state = state.clone();
         let ctx = ctx.clone();
@@ -73,8 +56,9 @@ mod tests {
 
             let failure = result.expect_err("restart must fail");
             assert_eq!(calls, 3);
-            assert_eq!(failure.attempts, 3);
-            assert!(failure.error.to_string().contains("pi process error: boom"));
+            let message = failure.to_string();
+            assert!(message.contains("RPC restart failed after 3 attempts"));
+            assert!(message.contains("pi process error: boom"));
         });
     }
 

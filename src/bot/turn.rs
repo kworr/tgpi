@@ -10,12 +10,12 @@ use std::time::{Duration, Instant};
 
 use log::warn;
 use smol::channel as mpsc;
-use tgbot::api::{Client, ExecuteError};
+use tgbot::api::Client;
 
 use crate::bot::progress::{self, ToolCall};
 use crate::bot::transport::{self, ChatId, MessageId, RichMedia, ThreadId};
 use crate::config::ToolVerbosity;
-use crate::error::{Result, fail};
+use crate::error::Result;
 
 /// Telegram rich message text limit (UTF-8 characters).
 pub(crate) const RICH_CHAR_LIMIT: usize = 32_768;
@@ -485,6 +485,7 @@ pub(crate) enum TurnUpdate {
     Finish {
         fallback_text: String,
     },
+    Steer,
 }
 
 #[derive(Debug, Clone)]
@@ -537,6 +538,7 @@ struct TurnState {
     media: HashMap<String, String>,
     text_seen: bool,
     no_more_content: bool,
+    force_new_message: bool,
 }
 
 impl TurnState {
@@ -553,6 +555,7 @@ impl TurnState {
             media: HashMap::new(),
             text_seen: false,
             no_more_content: false,
+            force_new_message: false,
         }
     }
 
@@ -604,9 +607,28 @@ impl TurnState {
         chars > RICH_CHAR_LIMIT || blocks > RICH_BLOCK_LIMIT
     }
 
+    fn start_new_message(&mut self) {
+        self.force_new_message = true;
+    }
+
     fn append_chunks_to_tail(&mut self, kind: MessageKind, ids: &[u64]) {
         if ids.is_empty() {
             return;
+        }
+        let force_new = std::mem::take(&mut self.force_new_message);
+        if force_new
+            && self
+                .messages
+                .last()
+                .is_some_and(|message| !message.chunks.is_empty())
+        {
+            self.messages.push(TrackedMessage {
+                kind,
+                id: None,
+                chunks: Vec::new(),
+                dirty: false,
+                sealed: false,
+            });
         }
         let mut tail = self.ensure_tail(kind);
         if self.overflows(tail, ids) {
@@ -861,27 +883,6 @@ impl TurnState {
     }
 }
 
-enum CallError {
-    RetryAfter(Duration),
-    TooLong,
-    Fatal(stacked_errors::Error),
-}
-
-fn classify(error: ExecuteError) -> CallError {
-    if let Some(seconds) = transport::retry_after(&error) {
-        return CallError::RetryAfter(Duration::from_secs(seconds.max(1)));
-    }
-    if transport::is_message_too_long(&error) {
-        return CallError::TooLong;
-    }
-    CallError::Fatal(stacked_errors::Error::from_err(error))
-}
-
-enum FlushError {
-    RetryAfter(Duration),
-    Fatal(stacked_errors::Error),
-}
-
 /// Prints one turn's updates as rich Telegram messages.
 ///
 /// The printer owns all Telegram I/O for the turn: it buffers updates while
@@ -971,6 +972,7 @@ impl TurnPrinter {
                 self.finish_requested = true;
                 self.force = true;
             }
+            TurnUpdate::Steer => self.state.start_new_message(),
         }
     }
 
@@ -1002,7 +1004,7 @@ impl TurnPrinter {
         Some(blocked.max(throttle))
     }
 
-    async fn flush_batch(&mut self) -> std::result::Result<(), FlushError> {
+    async fn flush_batch(&mut self) -> Result<()> {
         while let Some(index) = self
             .state
             .messages
@@ -1032,7 +1034,7 @@ impl TurnPrinter {
         }
     }
 
-    async fn sync_message(&mut self, index: usize) -> std::result::Result<(), FlushError> {
+    async fn sync_message(&mut self, index: usize) -> Result<()> {
         let Some(message) = self.state.messages.get(index) else {
             return Ok(());
         };
@@ -1058,11 +1060,10 @@ impl TurnPrinter {
                     self.state.messages[index].dirty = false;
                     Ok(())
                 }
-                Err(error) => match classify(error) {
-                    CallError::RetryAfter(delay) => Err(FlushError::RetryAfter(delay)),
-                    CallError::Fatal(error) => Err(FlushError::Fatal(error)),
-                    CallError::TooLong => self.handle_existing_too_long(index, chunks).await,
-                },
+                Err(error) if transport::is_message_too_long(&error) => {
+                    self.handle_existing_too_long(index, chunks).await
+                }
+                Err(error) => Err(error),
             }
         } else {
             match transport::send_rich(&self.bot, self.chat, self.thread, &markdown, &media).await {
@@ -1071,38 +1072,21 @@ impl TurnPrinter {
                     self.state.messages[index].dirty = false;
                     Ok(())
                 }
-                Err(error) => match classify(error) {
-                    CallError::RetryAfter(delay) => Err(FlushError::RetryAfter(delay)),
-                    CallError::Fatal(error) => Err(FlushError::Fatal(error)),
-                    CallError::TooLong => self.handle_new_too_long(index, chunks).await,
-                },
+                Err(error) if transport::is_message_too_long(&error) => {
+                    self.handle_new_too_long(index, chunks, error).await
+                }
+                Err(error) => Err(error),
             }
         }
     }
 
-    async fn edit_prefix(
-        &self,
-        id: MessageId,
-        chunks: &[u64],
-        count: usize,
-    ) -> std::result::Result<std::result::Result<(), CallError>, FlushError> {
+    async fn edit_prefix(&self, id: MessageId, chunks: &[u64], count: usize) -> Result<()> {
         let markdown = self.state.render_chunks(&chunks[..count]);
         let media = self.state.media_for(&markdown);
-        match transport::edit_rich(&self.bot, self.chat, id, &markdown, &media).await {
-            Ok(()) => Ok(Ok(())),
-            Err(error) => match classify(error) {
-                CallError::RetryAfter(delay) => Err(FlushError::RetryAfter(delay)),
-                CallError::Fatal(error) => Err(FlushError::Fatal(error)),
-                CallError::TooLong => Ok(Err(CallError::TooLong)),
-            },
-        }
+        transport::edit_rich(&self.bot, self.chat, id, &markdown, &media).await
     }
 
-    async fn binary_search_prefix(
-        &self,
-        id: MessageId,
-        chunks: &[u64],
-    ) -> std::result::Result<usize, FlushError> {
+    async fn binary_search_prefix(&self, id: MessageId, chunks: &[u64]) -> Result<usize> {
         let mut best = 1usize;
         if chunks.len() <= 2 {
             return Ok(best);
@@ -1111,16 +1095,15 @@ impl TurnPrinter {
         let mut high = chunks.len() - 1;
         while low <= high {
             let mid = (low + high) / 2;
-            match self.edit_prefix(id, chunks, mid).await? {
+            match self.edit_prefix(id, chunks, mid).await {
                 Ok(()) => {
                     best = mid;
                     low = mid + 1;
                 }
-                Err(CallError::TooLong) => {
+                Err(error) if transport::is_message_too_long(&error) => {
                     high = mid - 1;
                 }
-                Err(CallError::RetryAfter(delay)) => return Err(FlushError::RetryAfter(delay)),
-                Err(CallError::Fatal(error)) => return Err(FlushError::Fatal(error)),
+                Err(error) => return Err(error),
             }
         }
         Ok(best)
@@ -1130,11 +1113,10 @@ impl TurnPrinter {
         &mut self,
         index: usize,
         chunks: Vec<u64>,
-    ) -> std::result::Result<(), FlushError> {
+        original_error: stacked_errors::Error,
+    ) -> Result<()> {
         if chunks.len() <= 1 {
-            return Err(FlushError::Fatal(fail(
-                "rich message block does not fit a new message".to_string(),
-            )));
+            return Err(original_error.add_err("rich message block does not fit a new message"));
         }
         let first_markdown = self.state.render_chunks(&chunks[..1]);
         let first_media = self.state.media_for(&first_markdown);
@@ -1148,15 +1130,10 @@ impl TurnPrinter {
         .await
         {
             Ok(message) => message,
-            Err(error) => match classify(error) {
-                CallError::RetryAfter(delay) => return Err(FlushError::RetryAfter(delay)),
-                CallError::Fatal(error) => return Err(FlushError::Fatal(error)),
-                CallError::TooLong => {
-                    return Err(FlushError::Fatal(fail(
-                        "rich message block does not fit a new message".to_string(),
-                    )));
-                }
-            },
+            Err(error) if transport::is_message_too_long(&error) => {
+                return Err(error.add_err("rich message block does not fit a new message"));
+            }
+            Err(error) => return Err(error),
         };
         self.state.messages[index].id = Some(message.id);
         let best = self.binary_search_prefix(message.id, &chunks).await?;
@@ -1170,17 +1147,13 @@ impl TurnPrinter {
         Ok(())
     }
 
-    async fn handle_existing_too_long(
-        &mut self,
-        index: usize,
-        chunks: Vec<u64>,
-    ) -> std::result::Result<(), FlushError> {
+    async fn handle_existing_too_long(&mut self, index: usize, chunks: Vec<u64>) -> Result<()> {
         let Some(id) = self.state.messages[index].id else {
             return Ok(());
         };
-        match self.edit_prefix(id, &chunks, 1).await? {
+        match self.edit_prefix(id, &chunks, 1).await {
             Ok(()) => {}
-            Err(CallError::TooLong) => {
+            Err(error) if transport::is_message_too_long(&error) => {
                 // Not even one chunk fits the old message: post its whole
                 // content as a new message instead.
                 let kind = self.state.messages[index].kind;
@@ -1190,8 +1163,7 @@ impl TurnPrinter {
                 self.state.insert_new_message(index + 1, kind, chunks);
                 return Ok(());
             }
-            Err(CallError::RetryAfter(delay)) => return Err(FlushError::RetryAfter(delay)),
-            Err(CallError::Fatal(error)) => return Err(FlushError::Fatal(error)),
+            Err(error) => return Err(error),
         }
         let best = self.binary_search_prefix(id, &chunks).await?;
         self.state.messages[index].chunks = chunks[..best].to_vec();
@@ -1217,14 +1189,17 @@ impl TurnPrinter {
                     Ok(()) => {
                         self.force = false;
                     }
-                    Err(FlushError::RetryAfter(delay)) => {
-                        self.blocked_until = Some(Instant::now() + delay);
-                        warn!(
-                            "telegram rate limit: retrying turn update in {}s",
-                            delay.as_secs()
-                        );
-                    }
-                    Err(FlushError::Fatal(error)) => return Err(error),
+                    Err(error) => match transport::retry_after(error) {
+                        Ok(seconds) => {
+                            let delay = Duration::from_secs(seconds.max(1));
+                            self.blocked_until = Some(Instant::now() + delay);
+                            warn!(
+                                "telegram rate limit: retrying turn update in {}s",
+                                delay.as_secs()
+                            );
+                        }
+                        Err(error) => return Err(error),
+                    },
                 }
                 continue;
             }
@@ -1350,6 +1325,60 @@ mod tests {
             let marker = format!("block-{index}-");
             assert_eq!(rendered.matches(&marker).count(), 1, "marker {marker}");
         }
+    }
+
+    #[test]
+    fn steering_starts_a_new_message_for_the_next_block() {
+        let mut state = TurnState::new(ToolVerbosity::Summary);
+        state.add_thinking("before steer");
+        state.start_new_message();
+        state.add_thinking("after steer");
+
+        assert_eq!(state.messages.len(), 2);
+        assert_eq!(
+            state.render_chunks(&state.messages[0].chunks),
+            "<details><summary>💭 Thinking</summary>\n\nbefore steer\n\n</details>"
+        );
+        assert_eq!(
+            state.render_chunks(&state.messages[1].chunks),
+            "<details><summary>💭 Thinking</summary>\n\nafter steer\n\n</details>"
+        );
+    }
+
+    #[test]
+    fn steering_between_answers_starts_a_new_answer_message() {
+        let mut state = TurnState::new(ToolVerbosity::Summary);
+        state.add_text("first");
+        state.start_new_message();
+        state.add_text("second");
+
+        assert_eq!(state.messages.len(), 2);
+        assert_eq!(state.messages[0].kind, MessageKind::Answer);
+        assert_eq!(state.messages[1].kind, MessageKind::Answer);
+        assert_eq!(state.render_chunks(&state.messages[0].chunks), "first");
+        assert_eq!(state.render_chunks(&state.messages[1].chunks), "second");
+    }
+
+    #[test]
+    fn steering_before_any_block_does_not_create_an_empty_message() {
+        let mut state = TurnState::new(ToolVerbosity::Summary);
+        state.start_new_message();
+        state.add_thinking("first block");
+
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].chunks.len(), 1);
+    }
+
+    #[test]
+    fn steering_boundary_keeps_a_dirty_previous_message() {
+        let mut state = TurnState::new(ToolVerbosity::Summary);
+        state.add_thinking("before steer");
+        state.start_new_message();
+        state.add_thinking("after steer");
+
+        assert!(state.messages[0].dirty);
+        assert!(state.messages[1].dirty);
+        assert!(state.has_dirty());
     }
 
     #[test]
@@ -1531,6 +1560,48 @@ mod tests {
                 "expected multiple rich messages: {requests:?}"
             );
             server.cancel().await;
+        }));
+    }
+
+    #[test]
+    fn printer_propagates_unhandled_error_with_stack() {
+        smol::block_on(async_compat::Compat::new(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener");
+            let address = listener.local_addr().expect("address");
+            let server = smol::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("connection");
+                let request = read_raw_request(&mut stream).await;
+                assert!(request.contains("sendRichMessage"), "{request}");
+                write_json_response(
+                    &mut stream,
+                    r#"{"ok":false,"description":"Bad Request: RICH_MESSAGE_CONTENT_REQUIRED","error_code":400}"#,
+                )
+                .await;
+            });
+
+            let http = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(1))
+                .build()
+                .expect("HTTP client");
+            let bot = transport::client(http, "token").with_host(format!("http://{address}"));
+            let printer = TurnPrinter::new(bot, 1, None, ToolVerbosity::Summary);
+            let (tx, rx) = mpsc::unbounded();
+            let _ = tx.try_send(TurnUpdate::Thinking("hi".to_string()));
+            let _ = tx.try_send(TurnUpdate::Finish {
+                fallback_text: String::new(),
+            });
+            drop(tx);
+            let error = printer
+                .run(rx)
+                .await
+                .expect_err("fatal rejection must propagate");
+            let text = error.to_string();
+            assert!(text.contains("RICH_MESSAGE_CONTENT_REQUIRED"), "{text}");
+            assert!(text.contains("src/bot/transport.rs"), "{text}");
+            server.await;
         }));
     }
 

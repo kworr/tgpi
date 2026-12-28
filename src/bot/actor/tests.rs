@@ -16,6 +16,7 @@ use crate::store::ChatStore;
 
 use super::*;
 use smol::io::{AsyncReadExt, AsyncWriteExt};
+use stacked_errors::StackableErr;
 
 pub(crate) async fn read_json_request(stream: &mut smol::net::TcpStream) -> serde_json::Value {
     let mut request = Vec::new();
@@ -49,13 +50,13 @@ pub(crate) async fn read_json_request(stream: &mut smol::net::TcpStream) -> serd
 pub(crate) async fn write_json_response(
     stream: &mut smol::net::TcpStream,
     body: &str,
-) -> std::io::Result<()> {
+) -> Result<()> {
     let response = format!(
         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
         body.len(),
         body
     );
-    stream.write_all(response.as_bytes()).await
+    stream.write_all(response.as_bytes()).await.stack()
 }
 
 pub(super) async fn signaled(rx: &mpsc::Receiver<()>, wait: Duration) -> bool {

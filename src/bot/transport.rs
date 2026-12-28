@@ -5,7 +5,7 @@
 
 use log::warn;
 use serde::de::DeserializeOwned;
-use stacked_errors::StackableErr;
+use stacked_errors::{Error, StackableErr, StackedErrorDowncast};
 use tgbot::api::{Client, ExecuteError, Method};
 use tgbot::types::{
     ChatAction, ChatPeerId, DeleteMessage, EditMessageText, InlineKeyboardMarkup, InputFile,
@@ -15,7 +15,7 @@ use tgbot::types::{
 
 use crate::conversation::GENERAL_THREAD_ID;
 pub use crate::conversation::ThreadId;
-use crate::error::Result as TgpiResult;
+use crate::error::Result;
 
 /// Telegram message length limit.
 pub const TELEGRAM_MESSAGE_LIMIT: usize = 4096;
@@ -30,21 +30,31 @@ pub fn thread_field(chat_id: ChatId, thread_id: ThreadId) -> Option<ThreadId> {
     (chat_id >= 0 || thread_id != GENERAL_THREAD_ID).then_some(thread_id)
 }
 
-fn is_not_modified(err: &ExecuteError) -> bool {
-    err.to_string().contains("message is not modified")
+pub(crate) fn telegram_error(error: &Error) -> Option<&ExecuteError> {
+    error
+        .iter()
+        .find_map(|item| item.downcast_ref::<ExecuteError>())
 }
 
-fn is_parse_error(err: &ExecuteError) -> bool {
-    err.to_string().contains("can't parse entities")
+fn is_not_modified(error: &Error) -> bool {
+    error.to_string().contains("message is not modified")
 }
 
-/// Seconds Telegram asked us to wait before retrying a rate-limited call.
-pub(crate) fn retry_after(err: &ExecuteError) -> Option<u64> {
-    match err {
-        ExecuteError::Response(error) => error
+fn is_parse_error(error: &Error) -> bool {
+    error.to_string().contains("can't parse entities")
+}
+
+/// Extract Telegram's retry delay, returning the original error when it is not a rate limit.
+pub(crate) fn retry_after(error: Error) -> Result<u64> {
+    let seconds = telegram_error(&error).and_then(|err| match err {
+        ExecuteError::Response(response) => response
             .retry_after()
-            .or_else(|| (error.error_code() == Some(429)).then_some(1)),
+            .or_else(|| (response.error_code() == Some(429)).then_some(1)),
         _ => None,
+    });
+    match seconds {
+        Some(seconds) => Ok(seconds),
+        None => Err(error),
     }
 }
 
@@ -52,10 +62,7 @@ pub(crate) fn retry_after(err: &ExecuteError) -> Option<u64> {
 ///
 /// Rich turn messages are excluded: `TurnPrinter` owns their rate-limit scheduling so it can
 /// keep buffering updates while the chat is blocked.
-pub(crate) async fn execute_retrying<M, F>(
-    bot: &Client,
-    mut make_request: F,
-) -> Result<M::Response, ExecuteError>
+pub(crate) async fn execute_retrying<M, F>(bot: &Client, mut make_request: F) -> Result<M::Response>
 where
     M: Method,
     M::Response: DeserializeOwned + Send + 'static,
@@ -65,22 +72,31 @@ where
         match bot.execute(make_request()).await {
             Ok(response) => return Ok(response),
             Err(error) => {
-                let Some(seconds) = retry_after(&error) else {
-                    return Err(error);
-                };
-                warn!("telegram rate limit: retrying after {seconds}s: error={error}");
-                smol::Timer::after(std::time::Duration::from_secs(seconds)).await;
+                let error = Error::from_err(error);
+                let description = error.to_string();
+                match retry_after(error) {
+                    Ok(seconds) => {
+                        warn!(
+                            "telegram rate limit: retrying after {seconds}s: error={description}"
+                        );
+                        smol::Timer::after(std::time::Duration::from_secs(seconds)).await;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
     }
 }
 
 /// Whether Telegram rejected the message because its rich payload is too large.
-pub(crate) fn is_message_too_long(err: &ExecuteError) -> bool {
-    let ExecuteError::Response(error) = err else {
+pub(crate) fn is_message_too_long(error: &Error) -> bool {
+    let Some(ExecuteError::Response(response)) = telegram_error(error) else {
         return false;
     };
-    let description = error.description().to_ascii_lowercase().replace('_', " ");
+    let description = response
+        .description()
+        .to_ascii_lowercase()
+        .replace('_', " ");
     description.contains("message too long")
         || description.contains("message is too long")
         || description.contains("too long")
@@ -101,7 +117,7 @@ pub async fn send_in(
     chat: ChatId,
     thread: Option<ThreadId>,
     text: impl Into<String>,
-) -> Result<Message, ExecuteError> {
+) -> Result<Message> {
     send_input(bot, chat, thread, InputText::from(text.into())).await
 }
 
@@ -133,12 +149,12 @@ pub async fn send_rich(
     thread: Option<ThreadId>,
     markdown: &str,
     media: &[RichMedia],
-) -> Result<Message, ExecuteError> {
+) -> Result<Message> {
     let mut request = SendRichMessage::new(chat, rich_message(markdown, media));
     if let Some(thread) = thread {
         request = request.with_message_thread_id(thread);
     }
-    bot.execute(request).await
+    bot.execute(request).await.stack()
 }
 
 /// Edit a message with rich Markdown. A rejected payload is returned as an error.
@@ -148,7 +164,7 @@ pub async fn edit_rich(
     message_id: MessageId,
     markdown: &str,
     media: &[RichMedia],
-) -> Result<(), ExecuteError> {
+) -> Result<()> {
     let request = EditMessageText::for_chat_message_rich(
         ChatPeerId::from(chat),
         message_id,
@@ -156,8 +172,14 @@ pub async fn edit_rich(
     );
     match bot.execute(request).await {
         Ok(_) => Ok(()),
-        Err(error) if is_not_modified(&error) => Ok(()),
-        Err(error) => Err(error),
+        Err(error) => {
+            let error = Error::from_err(error);
+            if is_not_modified(&error) {
+                Ok(())
+            } else {
+                Err(error)
+            }
+        }
     }
 }
 
@@ -167,7 +189,7 @@ pub async fn send_in_html(
     chat: ChatId,
     thread: Option<ThreadId>,
     text: impl Into<String>,
-) -> Result<Message, ExecuteError> {
+) -> Result<Message> {
     let text = InputText::from(text.into()).with_format(ParseMode::Html);
     send_input(bot, chat, thread, text).await
 }
@@ -182,7 +204,7 @@ pub async fn send_error(
     chat: ChatId,
     thread: Option<ThreadId>,
     text: &str,
-) -> TgpiResult<Message> {
+) -> Result<Message> {
     let text = match crate::format::preformatted(text) {
         Ok(text) => text,
         Err(e) => {
@@ -194,7 +216,7 @@ pub async fn send_error(
     if let Err(e) = &result {
         eprintln!("cannot send Telegram error message {text:?}: {e:?}");
     }
-    result.stack()
+    result
 }
 
 /// Send one HTML message with an inline keyboard.
@@ -204,7 +226,7 @@ pub async fn send_in_markup(
     thread: Option<ThreadId>,
     text: impl Into<String>,
     markup: InlineKeyboardMarkup,
-) -> Result<Message, ExecuteError> {
+) -> Result<Message> {
     send_in_with_markup(
         bot,
         chat,
@@ -222,7 +244,7 @@ pub async fn send_in_with_markup(
     thread: Option<ThreadId>,
     text: impl Into<String>,
     markup: ReplyMarkup,
-) -> Result<Message, ExecuteError> {
+) -> Result<Message> {
     let text = text.into();
     execute_retrying(bot, || {
         let input = InputText::from(text.clone()).with_format(ParseMode::Html);
@@ -241,7 +263,7 @@ async fn send_input(
     chat: ChatId,
     thread: Option<ThreadId>,
     text: InputText,
-) -> Result<Message, ExecuteError> {
+) -> Result<Message> {
     execute_retrying(bot, || {
         let mut request = SendMessage::new(ChatPeerId::from(chat), text.clone());
         if let Some(thread) = thread {
@@ -259,7 +281,7 @@ pub async fn send_text(
     thread: Option<ThreadId>,
     reply_to: Option<MessageId>,
     text: &str,
-) -> Result<Message, ExecuteError> {
+) -> Result<Message> {
     let chunks = split_text(text, TELEGRAM_MESSAGE_LIMIT);
     let mut last = None;
 
@@ -294,7 +316,7 @@ pub async fn edit_text(
     chat: ChatId,
     message_id: MessageId,
     text: &str,
-) -> Result<(), ExecuteError> {
+) -> Result<()> {
     edit_text_and_markup(bot, chat, message_id, text, None).await
 }
 
@@ -305,7 +327,7 @@ pub async fn edit_text_markup(
     message_id: MessageId,
     text: &str,
     markup: InlineKeyboardMarkup,
-) -> Result<(), ExecuteError> {
+) -> Result<()> {
     edit_text_and_markup(bot, chat, message_id, text, Some(markup)).await
 }
 
@@ -315,7 +337,7 @@ async fn edit_text_and_markup(
     message_id: MessageId,
     text: &str,
     markup: Option<InlineKeyboardMarkup>,
-) -> Result<(), ExecuteError> {
+) -> Result<()> {
     let chunks = split_text(text, TELEGRAM_MESSAGE_LIMIT);
     let Some(first) = chunks.first() else {
         return Ok(());
@@ -352,11 +374,7 @@ async fn edit_text_and_markup(
 }
 
 /// Delete a message, returning Telegram's error when deletion is not possible.
-pub async fn delete_message(
-    bot: &Client,
-    chat: ChatId,
-    message_id: MessageId,
-) -> Result<(), ExecuteError> {
+pub async fn delete_message(bot: &Client, chat: ChatId, message_id: MessageId) -> Result<()> {
     execute_retrying(bot, || DeleteMessage::new(chat, message_id)).await?;
     Ok(())
 }
@@ -374,32 +392,19 @@ fn reaction_request(
 }
 
 /// Replace the bot's reaction on a message with `emoji`.
-pub async fn react(
-    bot: &Client,
-    chat: ChatId,
-    message_id: MessageId,
-    emoji: &str,
-) -> Result<(), ExecuteError> {
+pub async fn react(bot: &Client, chat: ChatId, message_id: MessageId, emoji: &str) -> Result<()> {
     execute_retrying(bot, || reaction_request(chat, message_id, Some(emoji))).await?;
     Ok(())
 }
 
 /// Remove the bot's reaction with an explicitly empty reaction list.
-pub async fn clear_reaction(
-    bot: &Client,
-    chat: ChatId,
-    message_id: MessageId,
-) -> Result<(), ExecuteError> {
+pub async fn clear_reaction(bot: &Client, chat: ChatId, message_id: MessageId) -> Result<()> {
     execute_retrying(bot, || reaction_request(chat, message_id, None)).await?;
     Ok(())
 }
 
 /// Send a "typing" chat action.
-pub async fn send_typing(
-    bot: &Client,
-    chat: ChatId,
-    thread: Option<ThreadId>,
-) -> Result<(), ExecuteError> {
+pub async fn send_typing(bot: &Client, chat: ChatId, thread: Option<ThreadId>) -> Result<()> {
     execute_retrying(bot, || {
         let mut request = SendChatAction::new(ChatPeerId::from(chat), ChatAction::Typing);
         if let Some(thread) = thread {
@@ -434,12 +439,12 @@ fn split_text(text: &str, limit: usize) -> Vec<String> {
                 .len_utf8();
         }
         if end < text.len()
-			&& let Some(newline_pos) = text[start..end].rfind('\n')
-		{
-			chunks.push(text[start..start + newline_pos + 1].to_string());
-			start += newline_pos + 1;
-			continue;
-		}
+            && let Some(newline_pos) = text[start..end].rfind('\n')
+        {
+            chunks.push(text[start..start + newline_pos + 1].to_string());
+            start += newline_pos + 1;
+            continue;
+        }
         chunks.push(text[start..end].to_string());
         start = end;
     }
@@ -595,7 +600,10 @@ mod tests {
                     body.len(),
                     body
                 );
-                stream.write_all(response.as_bytes()).await.expect("proxy response");
+                stream
+                    .write_all(response.as_bytes())
+                    .await
+                    .expect("proxy response");
                 request
             });
             let http = reqwest::Client::builder()
@@ -623,14 +631,9 @@ mod tests {
             let (address, server) = spawn_edit_server().await;
             let bot = edit_client(address);
 
-            edit_text(
-                &bot,
-                1,
-                10,
-                "<b>&lt;&gt;&amp;&#x1F600;&amp;lt;</b>",
-            )
-            .await
-            .expect("edit fallback");
+            edit_text(&bot, 1, 10, "<b>&lt;&gt;&amp;&#x1F600;&amp;lt;</b>")
+                .await
+                .expect("edit fallback");
 
             let requests = server.await;
             assert_eq!(requests.len(), 2);
@@ -647,9 +650,7 @@ mod tests {
             let prefix = "a".repeat(TELEGRAM_MESSAGE_LIMIT - 2);
             let text = format!("{prefix}<b>&lt;</b>");
 
-            edit_text(&bot, 1, 10, &text)
-                .await
-                .expect("edit fallback");
+            edit_text(&bot, 1, 10, &text).await.expect("edit fallback");
 
             let requests = server.await;
             assert_eq!(requests.len(), 2);
@@ -721,9 +722,10 @@ mod tests {
             .await;
             let bot = edit_client(address);
 
-            edit_rich(&bot, 1, 10, "**hi**", &[])
+            let error = edit_rich(&bot, 1, 10, "**hi**", &[])
                 .await
                 .expect_err("rich rejection must propagate");
+            assert!(!is_message_too_long(&error));
             let request = server.await;
             assert!(request.contains("editMessageText"), "{request}");
             assert!(request.contains("rich_message"), "{request}");
@@ -742,8 +744,7 @@ mod tests {
                 .await
                 .expect_err("rate limit must propagate");
             let _ = server.await;
-            assert_eq!(retry_after(&error), Some(7));
-            assert!(!is_message_too_long(&error));
+            assert_eq!(retry_after(error).expect("retry delay"), 7);
 
             let (address, server) = spawn_rich_error_server(
                 r#"{"ok":false,"description":"Too Many Requests","error_code":429}"#,
@@ -754,7 +755,7 @@ mod tests {
                 .await
                 .expect_err("rate limit must propagate");
             let _ = server.await;
-            assert_eq!(retry_after(&error), Some(1));
+            assert_eq!(retry_after(error).expect("retry delay"), 1);
 
             let (address, server) = spawn_rich_error_server(
                 r#"{"ok":false,"description":"Bad Request: MESSAGE_TOO_LONG","error_code":400}"#,
@@ -766,7 +767,8 @@ mod tests {
                 .expect_err("size error must propagate");
             let _ = server.await;
             assert!(is_message_too_long(&error));
-            assert_eq!(retry_after(&error), None);
+            let error = retry_after(error).expect_err("size error is not a rate limit");
+            assert!(error.to_string().contains("MESSAGE_TOO_LONG"), "{error}");
 
             let (address, server) = spawn_rich_error_server(
                 r#"{"ok":false,"description":"Bad Request: RICH_MESSAGE_TEXT_TOO_LONG","error_code":400}"#,
@@ -803,12 +805,7 @@ mod tests {
 
     #[test]
     fn test_split_never_splits_utf8_character() {
-        let text = format!(
-            "{}{}{}",
-            "&".repeat(800),
-            "x".repeat(95),
-            "é".repeat(1000)
-        );
+        let text = format!("{}{}{}", "&".repeat(800), "x".repeat(95), "é".repeat(1000));
         let text = crate::format::escape_html(&text);
         assert!(!text.is_char_boundary(TELEGRAM_MESSAGE_LIMIT));
 

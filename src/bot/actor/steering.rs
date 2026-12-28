@@ -4,10 +4,10 @@ use std::sync::Arc;
 use tgbot::api::Client;
 use tgbot::types::Message;
 
-use super::BotUpdate;
 use super::super::handler::HandlerState;
 use super::super::temp_file::TempFile;
 use super::super::{handler, state, tg, transport};
+use super::BotUpdate;
 use crate::error::{Result, fail};
 use crate::pi::session::PiSession;
 
@@ -57,7 +57,7 @@ async fn photo(
     let temp_file = TempFile::new("photo", "jpg");
     let path = temp_file.path().to_path_buf();
     let result = async {
-        temp_file.write(&bytes).await.stack()?;
+        temp_file.write(&bytes).await?;
         transport::send_typing(bot, tg::chat_id(message), tg::thread_id(message))
             .await
             .ok();
@@ -81,7 +81,7 @@ async fn voice(
     let bytes = handler::download_telegram_file(bot, state, file_id).await?;
     let temp_file = TempFile::new("voice", "ogg");
     let transcript = async {
-        temp_file.write(&bytes).await.stack()?;
+        temp_file.write(&bytes).await?;
         crate::voice::transcribe(temp_file.path()).await
     }
     .await;

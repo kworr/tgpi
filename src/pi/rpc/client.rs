@@ -1,6 +1,5 @@
 use stacked_errors::StackableErr;
 use std::collections::HashMap;
-use std::io;
 use std::process::{ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -24,7 +23,7 @@ const START_GRACE: Duration = Duration::from_millis(100);
 const STOP_GRACE: Duration = Duration::from_secs(1);
 const STDERR_GRACE: Duration = Duration::from_millis(500);
 
-type Pending = mpsc::Sender<std::result::Result<Value, String>>;
+type Pending = mpsc::Sender<Result<Value>>;
 
 struct WriteState {
     state: AtomicU8,
@@ -179,7 +178,7 @@ impl Shared {
 
     fn fail_pending(&self, message: &str) {
         for (_, pending) in lock(&self.pending).drain() {
-            pending.try_send(Err(message.to_string())).ok();
+            pending.try_send(Err(pi_process(message.to_string()))).ok();
         }
     }
 
@@ -294,20 +293,24 @@ impl RpcClient {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        let mut child = command
-            .spawn()
-            .stack_err(crate::error::PiProcessError(
-                "failed to spawn pi RPC".to_string(),
-            ))?;
-        let stdin = child.stdin.take().ok_or_else(|| {
-            pi_process("pi RPC did not provide stdin")
-        }).stack()?;
-        let stdout = child.stdout.take().ok_or_else(|| {
-            pi_process("pi RPC did not provide stdout")
-        }).stack()?;
-        let stderr = child.stderr.take().ok_or_else(|| {
-            pi_process("pi RPC did not provide stderr")
-        }).stack()?;
+        let mut child = command.spawn().stack_err(crate::error::PiProcessError(
+            "failed to spawn pi RPC".to_string(),
+        ))?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| pi_process("pi RPC did not provide stdin"))
+            .stack()?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| pi_process("pi RPC did not provide stdout"))
+            .stack()?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| pi_process("pi RPC did not provide stderr"))
+            .stack()?;
 
         let shared = Arc::new(Shared::default());
         let tasks = Arc::new(Mutex::new(Vec::new()));
@@ -397,7 +400,8 @@ impl RpcClient {
     }
 
     pub(crate) async fn request(&self, command: Value) -> Result<Value> {
-        self.request_with_timeout(command, self.request_timeout).await
+        self.request_with_timeout(command, self.request_timeout)
+            .await
     }
 
     pub(crate) async fn request_with_timeout(
@@ -459,13 +463,10 @@ impl RpcClient {
             let written = self.enqueue_write(line, write_state)?;
             (pending, written)
         };
-        let write_finished = smol::future::or(
-            async { Some(written.recv().await) },
-            async {
-                smol::Timer::after(deadline.saturating_duration_since(Instant::now())).await;
-                None
-            },
-        )
+        let write_finished = smol::future::or(async { Some(written.recv().await) }, async {
+            smol::Timer::after(deadline.saturating_duration_since(Instant::now())).await;
+            None
+        })
         .await;
         let Some(write_finished) = write_finished else {
             // Dropping the pending guard cancels a queued write. It kills our
@@ -483,17 +484,14 @@ impl RpcClient {
             }
         }
 
-        let received = smol::future::or(
-            async { Some(receiver.recv().await) },
-            async {
-                smol::Timer::after(deadline.saturating_duration_since(Instant::now())).await;
-                None
-            },
-        )
+        let received = smol::future::or(async { Some(receiver.recv().await) }, async {
+            smol::Timer::after(deadline.saturating_duration_since(Instant::now())).await;
+            None
+        })
         .await;
         match received {
             Some(Ok(Ok(response))) => parse_response(&kind, response).map(Some),
-            Some(Ok(Err(message))) => Err(pi_process(message)),
+            Some(Ok(Err(error))) => Err(error),
             Some(Err(_)) => Err(pi_process(
                 self.shared
                     .request_error()
@@ -511,7 +509,7 @@ impl RpcClient {
         }
     }
 
-    async fn wait_exit(&self) -> std::result::Result<(), String> {
+    async fn wait_exit(&self) -> Result<()> {
         if self.shared.exit_error().is_some() {
             return Ok(());
         }
@@ -527,7 +525,7 @@ impl RpcClient {
         receiver
             .recv()
             .await
-            .map_err(|_| "pi RPC exit notification dropped".to_string())
+            .map_err(|_| pi_process("pi RPC exit notification dropped"))
     }
 
     /// Close stdin, confirm process termination, then reap I/O tasks.
@@ -539,25 +537,19 @@ impl RpcClient {
             .try_send(WriterCommand::Stop { result: stopped })
             .is_ok()
         {
-            let acknowledged = smol::future::or(
-                async { Some(wait_stopped.recv().await) },
-                async {
-                    smol::Timer::after(STOP_GRACE).await;
-                    None
-                },
-            )
+            let acknowledged = smol::future::or(async { Some(wait_stopped.recv().await) }, async {
+                smol::Timer::after(STOP_GRACE).await;
+                None
+            })
             .await;
             if acknowledged.is_none() {
                 self.kill.try_send(()).ok();
             }
         }
-        let exited = smol::future::or(
-            async { Some(self.wait_exit().await) },
-            async {
-                smol::Timer::after(STOP_GRACE).await;
-                None
-            },
-        )
+        let exited = smol::future::or(async { Some(self.wait_exit().await) }, async {
+            smol::Timer::after(STOP_GRACE).await;
+            None
+        })
         .await;
         if exited.is_none() {
             self.kill.try_send(()).ok();
@@ -636,11 +628,7 @@ async fn read_records(stdout: ChildStdout, shared: Arc<Shared>) {
     // Clean EOF is reported by wait_for_exit with the real status and stderr.
 }
 
-async fn read_stderr(
-    mut stderr: ChildStderr,
-    shared: Arc<Shared>,
-    done: mpsc::Sender<()>,
-) {
+async fn read_stderr(mut stderr: ChildStderr, shared: Arc<Shared>, done: mpsc::Sender<()>) {
     let mut buffer = [0_u8; 8192];
     loop {
         match stderr.read(&mut buffer).await {
@@ -667,28 +655,22 @@ async fn wait_for_exit(
     stderr_done: mpsc::Receiver<()>,
     shared: Arc<Shared>,
 ) {
-    let first = smol::future::or(
-        async { Some(child.status().await) },
-        async {
-            kill.recv().await.ok();
-            None
-        },
-    )
+    let first = smol::future::or(async { Some(child.status().await) }, async {
+        kill.recv().await.ok();
+        None
+    })
     .await;
     let status = match first {
-        Some(status) => status,
+        Some(status) => status.stack(),
         None => match process_utils::kill(&mut child) {
-            Ok(()) => child.status().await,
+            Ok(()) => child.status().await.stack(),
             Err(error) => Err(error),
         },
     };
-    let _ = smol::future::or(
-        async { Some(stderr_done.recv().await) },
-        async {
-            smol::Timer::after(STDERR_GRACE).await;
-            None
-        },
-    )
+    let _ = smol::future::or(async { Some(stderr_done.recv().await) }, async {
+        smol::Timer::after(STDERR_GRACE).await;
+        None
+    })
     .await;
     let message = exit_message(status, &shared.stderr());
     *lock(&shared.exit_error) = Some(message.clone());
@@ -696,7 +678,7 @@ async fn wait_for_exit(
     shared.notify_exit();
 }
 
-fn exit_message(status: io::Result<ExitStatus>, stderr: &str) -> String {
+fn exit_message(status: Result<ExitStatus>, stderr: &str) -> String {
     match status {
         Ok(status) => {
             let code = status
@@ -705,10 +687,9 @@ fn exit_message(status: io::Result<ExitStatus>, stderr: &str) -> String {
             #[cfg(unix)]
             let signal = {
                 use std::os::unix::process::ExitStatusExt;
-                status.signal().map_or_else(
-                    || "null".to_string(),
-                    |signal| format!("SIG{signal}"),
-                )
+                status
+                    .signal()
+                    .map_or_else(|| "null".to_string(), |signal| format!("SIG{signal}"))
             };
             #[cfg(not(unix))]
             let signal = "null".to_string();

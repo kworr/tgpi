@@ -11,7 +11,7 @@
 use std::path::Path;
 
 use log::{info, warn};
-use tgbot::api::{Client, ExecuteError};
+use tgbot::api::Client;
 use tgbot::types::{DeleteMessage, Message, PinChatMessage};
 
 use crate::bot::handler::HandlerState;
@@ -20,6 +20,7 @@ use crate::bot::{
     tg, topic, transport,
     transport::{ChatId, MessageId, ThreadId},
 };
+use crate::error::Result;
 use crate::format::escape_html;
 use crate::status;
 use crate::store::ChatState;
@@ -83,11 +84,7 @@ pub fn session_tag(session_path: &Path) -> String {
     }
 }
 
-async fn update_store(
-    state: &HandlerState,
-    key: &ChatKey,
-    change: impl FnOnce(&mut ChatState),
-) {
+async fn update_store(state: &HandlerState, key: &ChatKey, change: impl FnOnce(&mut ChatState)) {
     if let Err(e) = state.store.update(key, change).await {
         warn!("cannot persist chat state: key={} error={}", key, e);
     }
@@ -242,7 +239,7 @@ pub async fn drop_pin_notice(bot: &Client, state: &HandlerState, msg: &Message, 
 }
 
 /// Pin a message without notifying the chat members.
-pub async fn pin(bot: &Client, chat: ChatId, message_id: MessageId) -> Result<(), ExecuteError> {
+pub async fn pin(bot: &Client, chat: ChatId, message_id: MessageId) -> Result<()> {
     transport::execute_retrying(bot, || {
         PinChatMessage::new(chat, message_id).with_disable_notification(true)
     })
@@ -284,11 +281,7 @@ pub struct StatusRefreshArgs<'a> {
 }
 
 /// Refresh the stored status message after the session moved on.
-pub async fn refresh(
-    bot: &Client,
-    state: &HandlerState,
-    args: StatusRefreshArgs<'_>,
-) {
+pub async fn refresh(bot: &Client, state: &HandlerState, args: StatusRefreshArgs<'_>) {
     let StatusRefreshArgs {
         key,
         chat,
@@ -330,7 +323,7 @@ async fn snapshot_of(state: &HandlerState, session_path: &Path) -> status::Statu
 }
 
 /// Whether Telegram says the message no longer exists.
-fn is_missing_message(err: &ExecuteError) -> bool {
+fn is_missing_message(err: &stacked_errors::Error) -> bool {
     let text = err.to_string();
     text.contains("message to edit not found") || text.contains("message can't be edited")
 }
@@ -382,9 +375,7 @@ mod tests {
     #[test]
     fn test_session_tag_is_stable_for_both_layouts() {
         assert_eq!(
-            session_tag(Path::new(
-                "/data/tgpi/sessions/01a260cc-fc4a/session.jsonl"
-            )),
+            session_tag(Path::new("/data/tgpi/sessions/01a260cc-fc4a/session.jsonl")),
             "01a260cc"
         );
         assert_eq!(

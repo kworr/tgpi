@@ -2,17 +2,17 @@ pub mod actor;
 pub mod commands;
 pub mod handler;
 pub mod keyboard;
-pub mod progress;
 pub mod picker;
+pub mod progress;
 pub mod router;
 pub mod state;
 pub mod status;
+mod temp_file;
 pub mod tg;
+mod tool_state;
 pub mod topic;
 pub mod transport;
 pub mod turn;
-mod temp_file;
-mod tool_state;
 mod update_handler;
 
 use std::future::Future;
@@ -25,6 +25,7 @@ use tgbot::types::{DeleteWebhook, GetBot};
 
 use crate::config::TgpiConfig;
 use crate::conversation::ThreadId;
+use crate::error::Result;
 use crate::pi::registry::SessionRegistry;
 use crate::store::ChatStore;
 
@@ -49,10 +50,10 @@ async fn report_recovery_with<F, Fut>(
     key: router::ConversationKey,
     reason: String,
     send: F,
-) -> Result<(), String>
+) -> Result<()>
 where
     F: FnOnce(i64, ThreadId, String) -> Fut,
-    Fut: Future<Output = Result<(), String>>,
+    Fut: Future<Output = Result<()>>,
 {
     let (chat_id, thread_id) = recovery_target(&key);
     let report = crate::error::fail(reason);
@@ -69,7 +70,7 @@ async fn report_recovery(
     bot: &tgbot::api::Client,
     key: router::ConversationKey,
     reason: String,
-) -> Result<(), String> {
+) -> Result<()> {
     let bot = bot.clone();
     report_recovery_with(key, reason, move |chat_id, thread_id, reason| {
         let bot = bot.clone();
@@ -80,9 +81,8 @@ async fn report_recovery(
                 transport::thread_field(chat_id, thread_id),
                 &reason,
             )
-                .await
-                .map(|_| ())
-                .map_err(|error| error.to_string())
+            .await
+            .map(drop)
         }
     })
     .await
@@ -174,9 +174,8 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
         .await;
     let sessions = SessionRegistry::new(config.clone(), store.clone());
     let chat_state = state::BotChatState::new();
-    let tool_state = tool_state::ToolStateStore::with_ttl(tool_state::tool_state_ttl(
-        config.pi_timeout_secs,
-    ));
+    let tool_state =
+        tool_state::ToolStateStore::with_ttl(tool_state::tool_state_ttl(config.pi_timeout_secs));
 
     let handler_state = HandlerState {
         config: config.clone(),
@@ -195,12 +194,8 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
     let stop_chat_state = chat_state.clone();
     let stop_bot = tg.clone();
     let report_bot = tg.clone();
-    let watchdog = std::time::Duration::from_secs(
-        config
-            .pi_timeout_secs
-            .saturating_mul(3)
-            .saturating_add(60),
-    );
+    let watchdog =
+        std::time::Duration::from_secs(config.pi_timeout_secs.saturating_mul(3).saturating_add(60));
     let router: router::Router<actor::BotUpdate> = router::Router::spawn_with_recovery(
         move |ctx, rx| {
             let bot = actor_bot.clone();
@@ -293,7 +288,7 @@ mod tests {
                 report_recovery_with(key, "boom".to_string(), |chat, thread, _| async move {
                     assert_eq!(chat, -1001);
                     assert_eq!(thread, 20);
-                    Err("Telegram unavailable".to_string())
+                    Err(crate::error::fail("Telegram unavailable"))
                 })
                 .await;
             assert!(result.is_ok());

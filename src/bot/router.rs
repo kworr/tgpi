@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(test)]
+use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use async_compat::Compat;
@@ -10,13 +12,14 @@ use log::{info, warn};
 use smol::channel as mpsc;
 
 use crate::conversation::{GENERAL_THREAD_ID, ThreadId};
+use crate::error::{Result, fail};
 
 mod context;
-mod recovery;
 mod outbound;
+mod recovery;
 
-pub use outbound::{OutgoingAction, OutgoingError};
 use outbound::OutboundWorker;
+pub use outbound::OutgoingAction;
 
 pub const DEFAULT_MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 const TASK_GRACE: Duration = Duration::from_secs(1);
@@ -133,43 +136,27 @@ impl ActorLifecycle {
     }
 }
 
-type SharedPayload<P> = Arc<Mutex<Option<P>>>;
-
 enum RouterControl<P> {
     Update {
         key: ConversationKey,
-        payload: SharedPayload<P>,
-        ack: mpsc::Sender<Result<(), String>>,
+        payload: P,
+        ack: mpsc::Sender<Result<()>>,
     },
     Status(ActorStatus),
     Outgoing(OutgoingAction),
     Shutdown,
 }
 
-#[derive(Debug)]
-pub struct UpdateError<P> {
-    pub payload: Option<P>,
-    pub reason: String,
+pub struct UpdateReceipt {
+    ack: mpsc::Receiver<Result<()>>,
 }
 
-pub struct UpdateReceipt<P> {
-    payload: SharedPayload<P>,
-    ack: mpsc::Receiver<Result<(), String>>,
-}
-
-impl<P> UpdateReceipt<P> {
+impl UpdateReceipt {
     /// Wait for the routing result without doing actor work on the caller.
-    pub async fn wait(self) -> Result<(), UpdateError<P>> {
+    pub async fn wait(self) -> Result<()> {
         match self.ack.recv().await {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(reason)) => Err(UpdateError {
-                payload: lock(&self.payload).take(),
-                reason,
-            }),
-            Err(_) => Err(UpdateError {
-                payload: lock(&self.payload).take(),
-                reason: "Router acknowledgement lost; delivery is unknown".to_string(),
-            }),
+            Ok(result) => result,
+            Err(_) => Err(fail("Router acknowledgement lost; delivery is unknown")),
         }
     }
 }
@@ -188,55 +175,31 @@ impl<P> Clone for RouterHandle<P> {
 
 impl<P: Send + 'static> RouterHandle<P> {
     /// Enqueue without waiting for Router, actor work, or Telegram I/O.
-    pub fn try_update(
-        &self,
-        key: ConversationKey,
-        payload: P,
-    ) -> Result<UpdateReceipt<P>, UpdateError<P>> {
-        let payload = Arc::new(Mutex::new(Some(payload)));
+    pub fn try_update(&self, key: ConversationKey, payload: P) -> Result<UpdateReceipt> {
         let (ack, ack_rx) = mpsc::bounded(1);
-        let control = RouterControl::Update {
-            key,
-            payload: payload.clone(),
-            ack,
-        };
-        if let Err(error) = self.control.try_send(control) {
-            let RouterControl::Update { payload, .. } = error.into_inner() else {
-                unreachable!("update control changed variant");
-            };
-            return Err(UpdateError {
-                payload: lock(&payload).take(),
-                reason: "Router is stopped".to_string(),
-            });
+        let control = RouterControl::Update { key, payload, ack };
+        if self.control.try_send(control).is_err() {
+            return Err(fail("Router is stopped"));
         }
-        Ok(UpdateReceipt {
-            payload,
-            ack: ack_rx,
-        })
+        Ok(UpdateReceipt { ack: ack_rx })
     }
 
     /// Enqueue and wait for Router's routing acknowledgment.
     /// LongPoll uses `try_update` and monitors the receipt independently.
-    pub async fn update(
-        &self,
-        key: ConversationKey,
-        payload: P,
-    ) -> Result<(), UpdateError<P>> {
+    pub async fn update(&self, key: ConversationKey, payload: P) -> Result<()> {
         self.try_update(key, payload)?.wait().await
     }
 
-    pub async fn send_outgoing(&self, action: OutgoingAction) -> Result<(), OutgoingError> {
+    pub async fn send_outgoing(&self, action: OutgoingAction) -> Result<()> {
         self.control
             .send(RouterControl::Outgoing(action))
             .await
-            .map_err(|_| OutgoingError::Stopped)
+            .map_err(|_| fail("Router is stopped"))?;
+        Ok(())
     }
 
     async fn emit(&self, status: ActorStatus) {
-        self.control
-            .send(RouterControl::Status(status))
-            .await
-            .ok();
+        self.control.send(RouterControl::Status(status)).await.ok();
     }
 
     async fn shutdown(&self) {
@@ -271,7 +234,7 @@ impl<P: Send + 'static> Router<P> {
         S: Fn(ActorContext<P>) -> SFut + Send + Sync + 'static,
         SFut: Future<Output = ()> + Send + 'static,
         R: Fn(ConversationKey, u64, String, Option<(u64, u64)>) -> RFut + Send + Sync + 'static,
-        RFut: Future<Output = Result<(), String>> + Send + 'static,
+        RFut: Future<Output = Result<()>> + Send + 'static,
     {
         Self::from_inner(RouterInner::new_with_recovery(
             factory,
@@ -352,15 +315,13 @@ struct RetiringTask {
     task: smol::Task<()>,
 }
 
-type ActorFactory<P, Fut> = Arc<
-    dyn Fn(ActorContext<P>, mpsc::Receiver<ActorUpdate<P>>) -> Fut + Send + Sync + 'static,
->;
+type ActorFactory<P, Fut> =
+    Arc<dyn Fn(ActorContext<P>, mpsc::Receiver<ActorUpdate<P>>) -> Fut + Send + Sync + 'static>;
 type StopFuture = Pin<Box<dyn Future<Output = ()> + Send + 'static>>;
 type StopFactory<P> = Arc<dyn Fn(ActorContext<P>) -> StopFuture + Send + Sync>;
-type ReportFuture = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'static>>;
-type ErrorReporter = Arc<
-    dyn Fn(ConversationKey, u64, String, Option<(u64, u64)>) -> ReportFuture + Send + Sync,
->;
+type ReportFuture = Pin<Box<dyn Future<Output = Result<()>> + Send + 'static>>;
+type ErrorReporter =
+    Arc<dyn Fn(ConversationKey, u64, String, Option<(u64, u64)>) -> ReportFuture + Send + Sync>;
 
 struct RouterInner<P, Fut> {
     factory: ActorFactory<P, Fut>,
@@ -383,16 +344,9 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
         F: Fn(ActorContext<P>, mpsc::Receiver<ActorUpdate<P>>) -> Fut + Send + Sync + 'static,
     {
         let stop_factory: StopFactory<P> = Arc::new(|_| Box::pin(async {}));
-        let reporter: ErrorReporter = Arc::new(|_, _, _, _| {
-            Box::pin(async { Err("no recovery reporter configured".to_string()) })
-        });
-        Self::with_parts(
-            factory,
-            maintenance,
-            Duration::MAX,
-            stop_factory,
-            reporter,
-        )
+        let reporter: ErrorReporter =
+            Arc::new(|_, _, _, _| Box::pin(async { Err(fail("no recovery reporter configured")) }));
+        Self::with_parts(factory, maintenance, Duration::MAX, stop_factory, reporter)
     }
 
     fn new_with_recovery<F, S, SFut, R, RFut>(
@@ -407,19 +361,13 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
         S: Fn(ActorContext<P>) -> SFut + Send + Sync + 'static,
         SFut: Future<Output = ()> + Send + 'static,
         R: Fn(ConversationKey, u64, String, Option<(u64, u64)>) -> RFut + Send + Sync + 'static,
-        RFut: Future<Output = Result<(), String>> + Send + 'static,
+        RFut: Future<Output = Result<()>> + Send + 'static,
     {
         let stop_factory: StopFactory<P> = Arc::new(move |context| Box::pin(stop(context)));
         let reporter: ErrorReporter = Arc::new(move |key, generation, reason, range| {
             Box::pin(report(key, generation, reason, range))
         });
-        Self::with_parts(
-            factory,
-            maintenance,
-            watchdog,
-            stop_factory,
-            reporter,
-        )
+        Self::with_parts(factory, maintenance, watchdog, stop_factory, reporter)
     }
 
     fn with_parts<F>(
@@ -467,11 +415,9 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
                     self.maintenance(rx.is_empty()).await;
                     next_tick = Instant::now() + self.maintenance;
                 }
-                Some(Ok(RouterControl::Update {
-                    key,
-                    payload,
-                    ack,
-                })) => self.route_shared(key, payload, ack).await,
+                Some(Ok(RouterControl::Update { key, payload, ack })) => {
+                    self.route_shared(key, payload, ack).await
+                }
                 Some(Ok(RouterControl::Status(status))) => self.handle_status(status).await,
                 Some(Ok(RouterControl::Outgoing(action))) => self.route_outgoing(action),
                 Some(Ok(RouterControl::Shutdown)) => {
@@ -489,34 +435,20 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
     async fn route_shared(
         &mut self,
         key: ConversationKey,
-        slot: SharedPayload<P>,
-        ack: mpsc::Sender<Result<(), String>>,
+        payload: P,
+        ack: mpsc::Sender<Result<()>>,
     ) {
-        let taken = lock(&slot).take();
-        let result = match taken {
-            Some(payload) => self.route_update(key, payload),
-            None => {
-                ack.try_send(Err("Router payload was already consumed".to_string()))
-                    .ok();
-                return;
-            }
-        };
-        match result {
+        match self.route_update(key, payload) {
             Ok(()) => {
                 ack.try_send(Ok(())).ok();
             }
-            Err((payload, reason)) => {
-                *lock(&slot) = Some(payload);
-                ack.try_send(Err(reason)).ok();
+            Err(error) => {
+                ack.try_send(Err(error)).ok();
             }
         }
     }
 
-    fn route_update(
-        &mut self,
-        key: ConversationKey,
-        payload: P,
-    ) -> Result<(), (P, String)> {
+    fn route_update(&mut self, key: ConversationKey, payload: P) -> Result<()> {
         if self
             .actors
             .get(&key)
@@ -537,14 +469,12 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
         let seq = handle.latest_sent;
         let generation = handle.generation;
         let update = ActorUpdate { seq, payload };
-        if let Err(error) = handle.sender.try_send(update) {
+        if handle.sender.try_send(update).is_err() {
             handle.state = ActorLifecycle::SuspectedDead;
-            let reason = format!(
-                "Actor channel closed: key={key:?} generation={generation} seq={seq}"
-            );
+            let reason =
+                format!("Actor channel closed: key={key:?} generation={generation} seq={seq}");
             handle.failure = Some(reason.clone());
-            let update = error.into_inner();
-            return Err((update.payload, reason));
+            return Err(fail(reason));
         }
         Ok(())
     }
@@ -633,7 +563,9 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
             handle.latest_reported = seq;
             match status {
                 ActorStatus::Failed { error, .. } => {
-                    warn!("actor failed: key={key:?} generation={generation} seq={seq} error={error}");
+                    warn!(
+                        "actor failed: key={key:?} generation={generation} seq={seq} error={error}"
+                    );
                     handle.state = ActorLifecycle::SuspectedDead;
                     handle.failure = Some(error.clone());
                     failure_reason = Some(error);
@@ -767,6 +699,7 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
     }
 }
 
+#[cfg(test)]
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|error| error.into_inner())
 }

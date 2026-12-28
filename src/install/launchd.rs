@@ -1,14 +1,14 @@
 use std::path::{Path, PathBuf};
 
+use stacked_errors::StackableErr;
+
+use crate::error::{Result, fail};
+
 /// launchd label for tgpi.
 pub const LABEL: &str = "com.tgpi";
 
 /// Build a launchd plist for tgpi.
-pub fn build_plist(
-    tgpi_bin: &str,
-    config_path: &str,
-    log_dir: &Path,
-) -> String {
+pub fn build_plist(tgpi_bin: &str, config_path: &str, log_dir: &Path) -> String {
     let out_log = log_dir.join("tgpi.out.log").display().to_string();
     let err_log = log_dir.join("tgpi.err.log").display().to_string();
 
@@ -64,35 +64,33 @@ pub fn installed_plist_path() -> PathBuf {
 }
 
 /// Install the launchd agent: write plist and load it.
-pub fn install(tgpi_bin: &str, config_path: &str, log_dir: &Path) -> Result<(), String> {
+pub fn install(tgpi_bin: &str, config_path: &str, log_dir: &Path) -> Result<()> {
     let plist_content = build_plist(tgpi_bin, config_path, log_dir);
     let plist_path = installed_plist_path();
 
     // Ensure parent directory exists
     if let Some(parent) = plist_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("failed to create LaunchAgents dir: {e}"))?;
+        std::fs::create_dir_all(parent).stack_err("failed to create LaunchAgents dir")?;
     }
 
-    std::fs::write(&plist_path, plist_content)
-        .map_err(|e| format!("failed to write plist: {e}"))?;
+    std::fs::write(&plist_path, plist_content).stack_err("failed to write plist")?;
 
     // Load the agent
     let status = std::process::Command::new("launchctl")
         .args(["load", "-w"])
         .arg(&plist_path)
         .status()
-        .map_err(|e| format!("failed to run launchctl: {e}"))?;
+        .stack_err("failed to run launchctl")?;
 
     if !status.success() {
-        return Err("launchctl load failed".into());
+        return Err(fail("launchctl load failed"));
     }
 
     Ok(())
 }
 
 /// Uninstall the launchd agent: unload and remove plist.
-pub fn uninstall() -> Result<(), String> {
+pub fn uninstall() -> Result<()> {
     let plist_path = installed_plist_path();
 
     if plist_path.exists() {
@@ -102,8 +100,7 @@ pub fn uninstall() -> Result<(), String> {
             .arg(&plist_path)
             .status();
 
-        std::fs::remove_file(&plist_path)
-            .map_err(|e| format!("failed to remove plist: {e}"))?;
+        std::fs::remove_file(&plist_path).stack_err("failed to remove plist")?;
     }
 
     Ok(())
@@ -123,40 +120,42 @@ pub fn is_running() -> bool {
 }
 
 /// Stop the agent (unload without removing the plist).
-pub fn stop() -> Result<(), String> {
+pub fn stop() -> Result<()> {
     let plist_path = installed_plist_path();
     if !plist_path.exists() {
-        return Err("service not installed".into());
+        return Err(fail("service not installed"));
     }
 
     let status = std::process::Command::new("launchctl")
         .args(["unload", "-w"])
         .arg(&plist_path)
         .status()
-        .map_err(|e| format!("failed to run launchctl: {e}"))?;
+        .stack_err("failed to run launchctl")?;
 
     if !status.success() {
-        return Err("launchctl unload failed".into());
+        return Err(fail("launchctl unload failed"));
     }
 
     Ok(())
 }
 
 /// Start the agent (load without reinstalling).
-pub fn start() -> Result<(), String> {
+pub fn start() -> Result<()> {
     let plist_path = installed_plist_path();
     if !plist_path.exists() {
-        return Err("service not installed — run `tgpi gateway start` first".into());
+        return Err(fail(
+            "service not installed — run `tgpi gateway start` first",
+        ));
     }
 
     let status = std::process::Command::new("launchctl")
         .args(["load", "-w"])
         .arg(&plist_path)
         .status()
-        .map_err(|e| format!("failed to run launchctl: {e}"))?;
+        .stack_err("failed to run launchctl")?;
 
     if !status.success() {
-        return Err("launchctl load failed".into());
+        return Err(fail("launchctl load failed"));
     }
 
     Ok(())

@@ -1,5 +1,9 @@
 use std::path::{Path, PathBuf};
 
+use stacked_errors::StackableErr;
+
+use crate::error::Result;
+
 /// A unique temporary media file removed on every return or cancellation path.
 pub(crate) struct TempFile {
     path: PathBuf,
@@ -17,11 +21,11 @@ impl TempFile {
         &self.path
     }
 
-    pub(crate) async fn write(&self, bytes: &[u8]) -> std::io::Result<()> {
+    pub(crate) async fn write(&self, bytes: &[u8]) -> Result<()> {
         if let Some(parent) = self.path.parent() {
-            smol::fs::create_dir_all(parent).await?;
+            smol::fs::create_dir_all(parent).await.stack()?;
         }
-        smol::fs::write(&self.path, bytes).await
+        smol::fs::write(&self.path, bytes).await.stack()
     }
 }
 

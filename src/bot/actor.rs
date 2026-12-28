@@ -21,7 +21,10 @@ mod steering;
 
 #[derive(Debug)]
 pub enum BotUpdate {
-    Command { message: Message, command: Command },
+    Command {
+        message: Message,
+        command: Command,
+    },
     Text(Message),
     Voice(Message),
     Photo(Message),
@@ -71,7 +74,8 @@ struct Actor {
 enum ActorEvent {
     Stop,
     Finished,
-    Update(Box<std::result::Result<ActorUpdate<BotUpdate>, mpsc::RecvError>>),
+    Update(Box<ActorUpdate<BotUpdate>>),
+    Closed,
 }
 
 pub async fn run(
@@ -187,15 +191,12 @@ impl Actor {
                 }
                 self.ctx.sleeping(latest_seq).await;
                 match self.idle_event(&rx).await {
-                    ActorEvent::Stop => break,
-                    ActorEvent::Update(result) => match *result {
-                        Ok(update) => {
-                            latest_seq = update.seq;
-                            self.ctx.running(latest_seq).await;
-                            running = Some(self.work(update));
-                        }
-                        Err(_) => break,
-                    },
+                    ActorEvent::Stop | ActorEvent::Closed => break,
+                    ActorEvent::Update(update) => {
+                        latest_seq = update.seq;
+                        self.ctx.running(latest_seq).await;
+                        running = Some(self.work(*update));
+                    }
                     ActorEvent::Finished => unreachable!("idle actor has no work"),
                 }
                 continue;
@@ -206,19 +207,16 @@ impl Actor {
                 continue;
             }
             match self.running_event(&rx, &mut running).await {
-                ActorEvent::Stop => break,
+                ActorEvent::Stop | ActorEvent::Closed => break,
                 ActorEvent::Finished => {
                     running = None;
                 }
-                ActorEvent::Update(result) => match *result {
-                    Ok(update) => {
-                        latest_seq = update.seq;
-                        self.ctx.running(latest_seq).await;
-                        self.handle_running(update, &mut pending, &mut running)
-                            .await;
-                    }
-                    Err(_) => break,
-                },
+                ActorEvent::Update(update) => {
+                    latest_seq = update.seq;
+                    self.ctx.running(latest_seq).await;
+                    self.handle_running(*update, &mut pending, &mut running)
+                        .await;
+                }
             }
         }
         let dropped = dropped_reason(
@@ -240,7 +238,12 @@ impl Actor {
                 self.ctx.stopped().await;
                 ActorEvent::Stop
             },
-            async { ActorEvent::Update(Box::new(rx.recv().await)) },
+            async {
+                match rx.recv().await {
+                    Ok(update) => ActorEvent::Update(Box::new(update)),
+                    Err(_) => ActorEvent::Closed,
+                }
+            },
         )
         .await
     }
@@ -261,7 +264,12 @@ impl Actor {
                     (&mut work.future).await;
                     ActorEvent::Finished
                 },
-                async { ActorEvent::Update(Box::new(rx.recv().await)) },
+                async {
+                    match rx.recv().await {
+                        Ok(update) => ActorEvent::Update(Box::new(update)),
+                        Err(_) => ActorEvent::Closed,
+                    }
+                },
             ),
         )
         .await
@@ -302,7 +310,9 @@ impl Actor {
                 match session.is_running().await {
                     Ok(_) => {}
                     Err(error) => {
-                        warn!("actor RPC state failed: key={key:?} generation={generation} error={error}");
+                        warn!(
+                            "actor RPC state failed: key={key:?} generation={generation} error={error}"
+                        );
                         rpc_error = Some(error);
                     }
                 }
@@ -339,7 +349,9 @@ impl Actor {
 
             match recovery::restart(&state, &session_ctx).await {
                 Ok(()) => {
-                    info!("RPC restarted: key={key:?} generation={generation}; current update and RPC-queued steering were not replayed");
+                    info!(
+                        "RPC restarted: key={key:?} generation={generation}; current update and RPC-queued steering were not replayed"
+                    );
                 }
                 Err(failure) => {
                     context
@@ -361,7 +373,9 @@ impl Actor {
         pending: &mut VecDeque<ActorUpdate<BotUpdate>>,
         running: &mut Option<RunningWork>,
     ) {
-        if running.as_ref().is_none_or(|work| work.kind != WorkKind::Prompt)
+        if running
+            .as_ref()
+            .is_none_or(|work| work.kind != WorkKind::Prompt)
             || pending.is_empty()
         {
             return;
@@ -457,7 +471,9 @@ impl Actor {
                     self.ctx.key(),
                     update.seq
                 );
-                if let Err(error) = steering::steer(&self.bot, &self.state, &update.payload, session).await {
+                if let Err(error) =
+                    steering::steer(&self.bot, &self.state, &update.payload, session).await
+                {
                     warn!("actor steering failed: error={error}");
                     if !self.ctx.is_stopped()
                         && let Some(message) = update_message(&update.payload)
@@ -556,9 +572,7 @@ impl Actor {
         self.state.chat_state.cancel_search_reply(&key).await;
         let session = self.abort_session().await;
         let result = match &session {
-            AbortSession::Active(session) | AbortSession::Unknown(session) => {
-                session.abort().await
-            }
+            AbortSession::Active(session) | AbortSession::Unknown(session) => session.abort().await,
             AbortSession::Idle(Some(session)) if submitted => session.abort().await,
             AbortSession::Idle(_) => Ok(()),
         };
@@ -767,9 +781,7 @@ async fn dispatch_work(
         BotUpdate::Command { message, command } => {
             commands::dispatch(bot, &message, command, state, prompt_gate).await
         }
-        BotUpdate::Text(message) => {
-            handler::text_handler(bot, &message, state, prompt_gate).await
-        }
+        BotUpdate::Text(message) => handler::text_handler(bot, &message, state, prompt_gate).await,
         BotUpdate::Voice(message) => {
             handler::voice_handler(bot, &message, state, prompt_gate).await
         }
