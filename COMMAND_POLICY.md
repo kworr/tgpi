@@ -1,6 +1,6 @@
 # Conversation actor command policy
 
-This table records the policies approved for the Stage 4 actor migration. Authorization happens in the update handler before an actor is created. Actors receive authorized data only. LongPoll and the handler do not wait for Pi or Telegram I/O; outbound requests go through Router or an outbound worker.
+This table records the policies approved for the conversation actor architecture. Authorization happens in the update handler before an actor is created. Actors receive authorized data only. LongPoll and the handler do not wait for Pi or Telegram I/O; outbound requests go through Router or an outbound worker.
 
 Conversation identity is the full `(chat_id, thread_id)` key with a concrete internal `ThreadId`. General has canonical ID `1`. Private chats are ignored; non-forum groups are rejected before actor creation. Telegram adapters may still use an optional wire field for General.
 

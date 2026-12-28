@@ -204,6 +204,10 @@ cargo test
 - **Status message** — one pinned message per chat mirrors pi's footer numbers
 - **Conversation tree** — view full session history with box-drawing rendering
 
+## Credits
+
+Originally started by a vibe-coder; since rewritten.
+
 ## License
 
 MIT

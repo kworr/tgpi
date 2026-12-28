@@ -378,14 +378,6 @@ fn session_id(path: &Path) -> String {
     }
 }
 
-fn session_origin(path: &Path) -> &'static str {
-    if path.to_string_lossy().contains("/telepi/") {
-        "telepi"
-    } else {
-        "tgpi"
-    }
-}
-
 /// Run a one-column, one-row query.
 async fn scalar<P: turso::IntoParams>(
     conn: &Connection,
@@ -582,7 +574,7 @@ async fn insert_session(conn: &Connection, path: &Path, stamp: i64) -> Result<()
         (
             path.to_string_lossy().to_string(),
             session_id(path),
-            session_origin(path),
+            "tgpi",
             stamp,
         ),
     )
