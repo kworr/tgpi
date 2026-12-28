@@ -569,7 +569,7 @@ async fn process_prompt(
     let session_for_prompt = session.clone();
     let prompt_owned = prompt.to_string();
     let session_task = async move {
-        let (tx, rx) = mpsc::bounded::<PiEvent>(256);
+        let (tx, rx) = mpsc::unbounded::<PiEvent>();
         let forward_tx = update_tx.clone();
         let abort_session = session_for_prompt.clone();
         let forward = async move {

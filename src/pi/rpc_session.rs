@@ -1,7 +1,7 @@
 use stacked_errors::StackableErr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use log::warn;
 use serde::Deserialize;
@@ -190,57 +190,52 @@ impl RpcSession {
             None => self.client.prompt(text, images).await?,
         };
         let mut mapper = EventMapper::default();
-        if disposition == PromptDisposition::Handled {
-            while let Ok(record) = records.try_recv() {
-                if let Err(error) = send_mapped(&mut mapper, record, tx).await {
-                    return self.fail_turn(error).await;
+        let timeout = self.timeout;
+        let events = async {
+            if disposition == PromptDisposition::Handled {
+                while let Ok(record) = records.try_recv() {
+                    send_mapped(&mut mapper, record, tx).await?;
+                }
+                return mapper.into_result();
+            }
+
+            loop {
+                match records.recv().await {
+                    Ok(record) => {
+                        let settled = record.get("type").and_then(Value::as_str)
+                            == Some("agent_settled");
+                        if !settled {
+                            send_mapped(&mut mapper, record, tx).await?;
+                        }
+                        if settled {
+                            if let Some(event) = mapper.finish() {
+                                tx.send(event).await.ok();
+                            }
+                            return mapper.into_result();
+                        }
+                    }
+                    Err(_) => {
+                        return Err(pi_process(self.client.exit_error().unwrap_or_else(|| {
+                            "RPC event stream closed before agent_settled".to_string()
+                        })));
+                    }
                 }
             }
-            return mapper.into_result();
-        }
-
-        let deadline = Instant::now() + self.timeout;
-        loop {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let received = smol::future::or(
-                async { Some(records.recv().await) },
-                async {
-                    smol::Timer::after(remaining).await;
-                    None
-                },
-            )
-            .await;
-            match received {
-                Some(Ok(record)) => {
-                    let settled =
-                        record.get("type").and_then(Value::as_str) == Some("agent_settled");
-                    if !settled
-                        && let Err(error) = send_mapped(&mut mapper, record, tx).await
-                    {
-                        return self.fail_turn(error).await;
-                    }
-                    if settled {
-                        if let Some(event) = mapper.finish() {
-                            tx.send(event).await.ok();
-                        }
-                        return mapper.into_result();
-                    }
-                }
-                Some(Err(_)) => {
-                    return self
-                        .fail_turn(pi_process(self.client.exit_error().unwrap_or_else(|| {
-                            "RPC event stream closed before agent_settled".to_string()
-                        })))
-                        .await;
-                }
-                None => {
-                    return self
-                        .fail_turn(pi_process(format!(
-                            "pi RPC turn timed out after {}s",
-                            self.timeout.as_secs_f64()
-                        )))
-                        .await;
-                }
+        };
+        let result = smol::future::or(async { Some(events.await) }, async {
+            smol::Timer::after(timeout).await;
+            None
+        })
+        .await;
+        match result {
+            Some(Ok(response)) => Ok(response),
+            Some(Err(error)) => self.fail_turn(error).await,
+            None => {
+                self.fail_turn(pi_process(format!(
+                    "pi RPC turn timed out after {}s",
+                    timeout.as_secs_f64()
+                )))
+                .await
             }
         }
     }
@@ -489,7 +484,7 @@ impl PiSession for RpcSession {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use serde_json::json;
 
@@ -807,6 +802,42 @@ mod tests {
             let log = std::fs::read_to_string(dir.path().join("rpc-commands.jsonl"))
                 .expect("command log");
             assert!(log.contains("\"type\":\"abort\""));
+        });
+    }
+
+    #[test]
+    fn turn_deadline_covers_event_forwarding() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let program = adapter_script(dir.path(), "adapter-slow-receiver.sh", ADAPTER_RPC);
+        smol::block_on(async {
+            let session = RpcSession::with_client(
+                RpcClientOptions {
+                    program,
+                    cwd: Some(dir.path().to_path_buf()),
+                    request_timeout: Duration::from_secs(1),
+                    ..RpcClientOptions::default()
+                },
+                SessionContext {
+                    chat_id: 1,
+                    message_thread_id: 20,
+                },
+                dir.path().to_path_buf(),
+                Duration::from_millis(50),
+                0,
+            )
+            .await
+            .expect("RPC session");
+
+            let (tx, _rx) = mpsc::bounded(1);
+            let error = session
+                .prompt_streaming("hello", tx)
+                .await
+                .expect_err("blocked forwarding must hit the turn deadline");
+            assert!(error.to_string().contains("timed out"), "{error}");
+            let log = std::fs::read_to_string(dir.path().join("rpc-commands.jsonl"))
+                .expect("command log");
+            assert!(log.contains("\"type\":\"abort\""));
+            session.dispose().await.expect("dispose");
         });
     }
 
