@@ -296,6 +296,17 @@ impl SessionRegistry {
         let initializing = self.initialization_lock(ctx).await;
         let _initializing = initializing.lock().await;
         let session = (self.factory)(self.config.clone(), ctx.clone(), None).await?;
+        let session_path = session.info().session_path.clone();
+        if let Err(error) = self
+            .store
+            .update(&ctx.to_string(), |chat| {
+                chat.session_path = Some(session_path);
+            })
+            .await
+        {
+            session.dispose().await.ok();
+            return Err(error);
+        }
         let old = self
             .inner
             .write()
@@ -305,13 +316,6 @@ impl SessionRegistry {
         if let Some(old) = old {
             old.dispose().await.ok();
         }
-
-        let session_path = session.info().session_path.clone();
-        self.store
-            .update(&ctx.to_string(), |chat| {
-                chat.session_path = Some(session_path);
-            })
-            .await?;
         Ok(session)
     }
 
@@ -694,6 +698,66 @@ mod tests {
             assert_eq!(
                 bootstraps[1].as_deref(),
                 Some(dir.path().join("session.jsonl").as_path())
+            );
+        });
+    }
+
+    #[test]
+    fn failed_create_new_keeps_previous_session_and_binding() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = Arc::new(ChatStore::load(dir.path().join("state.db")));
+        let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let factory_dir = dir.path().to_path_buf();
+        let factory_next = next.clone();
+        let factory: Arc<SessionFactory> = Arc::new(move |config, ctx, bootstrap| {
+            let dir = factory_dir.clone();
+            let next = factory_next.clone();
+            Box::pin(async move {
+                let n = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let path = bootstrap
+                    .unwrap_or_else(|| dir.join(format!("session-{}-{n}.jsonl", ctx.chat_id)));
+                std::fs::write(&path, "").expect("write session");
+                let session = CliSession::create(config, ctx, Some(path)).await?;
+                Ok(Arc::new(session) as Arc<dyn PiSession>)
+            })
+        });
+        let registry = SessionRegistry::with_factory(
+            test_config(dir.path()),
+            store.clone(),
+            factory,
+        );
+        let ctx = SessionContext {
+            chat_id: 1,
+            message_thread_id: 20,
+        };
+
+        smol::block_on(async {
+            let old = registry.get_or_create(&ctx).await.expect("first session");
+            let old_path = old.info().session_path;
+            assert_eq!(
+                store
+                    .get(&ctx.to_string())
+                    .await
+                    .and_then(|chat| chat.session_path),
+                Some(old_path.clone())
+            );
+            store.fail_updates(true);
+            let error = registry
+                .create_new(&ctx)
+                .await
+                .err()
+                .expect("binding save must fail");
+            store.fail_updates(false);
+            assert!(error.to_string().contains("injected"), "{error}");
+            let current = registry.get(&ctx).await.expect("previous session kept");
+            assert!(Arc::ptr_eq(&old, &current), "active session changed");
+            assert_eq!(
+                store
+                    .get(&ctx.to_string())
+                    .await
+                    .and_then(|chat| chat.session_path),
+                Some(old_path),
+                "stored binding changed"
             );
         });
     }

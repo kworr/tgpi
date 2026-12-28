@@ -58,6 +58,8 @@ pub struct ChatStore {
     /// Kept alive for the lifetime of the connection.
     _db: Database,
     conn: Mutex<Connection>,
+    #[cfg(test)]
+    fail_update: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for ChatStore {
@@ -120,6 +122,8 @@ impl ChatStore {
             sessions_root,
             _db: db,
             conn: Mutex::new(conn),
+            #[cfg(test)]
+            fail_update: std::sync::atomic::AtomicBool::new(false),
         };
         store.import_sessions();
         let sessions = store.session_count();
@@ -173,12 +177,22 @@ impl ChatStore {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_updates(&self, enabled: bool) {
+        self.fail_update
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Apply `change` to one chat's state and save it. Returns the updated state.
     pub async fn update(
         &self,
         key: &str,
         change: impl FnOnce(&mut ChatState),
     ) -> Result<ChatState> {
+        #[cfg(test)]
+        if self.fail_update.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(fail("injected chat state save failure"));
+        }
         let conn = self.conn.lock().await;
         let mut state = chat_by_key(&conn, key).await?.unwrap_or_else(|| ChatState {
             key: key.to_string(),
