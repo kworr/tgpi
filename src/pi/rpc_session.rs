@@ -548,6 +548,51 @@ mod tests {
     }
 
     #[test]
+    fn cumulative_tool_updates_emit_only_new_output() {
+        let mut mapper = EventMapper::default();
+        let update = |mapper: &mut EventMapper, id: &str, text: &str| {
+            mapper
+                .map(json!({
+                    "type": "tool_execution_update",
+                    "toolCallId": id,
+                    "partialResult": {"content": [{"type": "text", "text": text}]}
+                }))
+                .expect("tool update")
+        };
+
+        let first = update(&mut mapper, "call-1", "one");
+        assert!(matches!(&first[..], [PiEvent::ToolOutput { output, .. }] if output == "one"));
+        let second = update(&mut mapper, "call-1", "one\ntwo");
+        assert!(matches!(&second[..], [PiEvent::ToolOutput { output, .. }] if output == "\ntwo"));
+        let repeated = update(&mut mapper, "call-1", "one\ntwo");
+        assert!(repeated.is_empty());
+
+        let end = mapper
+            .map(json!({
+                "type": "tool_execution_end",
+                "toolCallId": "call-1",
+                "result": {"content": [{"type": "text", "text": "one\ntwo"}]},
+                "isError": false,
+                "durationMs": 5
+            }))
+            .expect("tool end");
+        assert!(matches!(&end[..], [PiEvent::ToolEnd { tool_call_id, .. }] if tool_call_id == "call-1"));
+
+        let delta_one = update(&mut mapper, "call-2", "one");
+        assert!(matches!(&delta_one[..], [PiEvent::ToolOutput { output, .. }] if output == "one"));
+        let delta_two = update(&mut mapper, "call-2", "two");
+        assert!(matches!(&delta_two[..], [PiEvent::ToolOutput { output, .. }] if output == "two"));
+        let delta_end = mapper
+            .map(json!({
+                "type": "tool_execution_end",
+                "toolCallId": "call-2",
+                "result": {"content": [{"type": "text", "text": "onetwo"}]}
+            }))
+            .expect("delta end");
+        assert!(matches!(&delta_end[..], [PiEvent::ToolEnd { tool_call_id, .. }] if tool_call_id == "call-2"));
+    }
+
+    #[test]
     fn user_messages_after_the_initial_prompt_mark_steering() {
         let mut mapper = EventMapper::default();
         let initial = mapper

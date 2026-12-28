@@ -1,4 +1,5 @@
 use stacked_errors::StackableErr;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
@@ -250,6 +251,36 @@ pub(crate) fn tool_result_text(value: &serde_json::Value) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+#[derive(Default)]
+pub(crate) struct ToolOutputTracker {
+    streamed: HashMap<String, String>,
+}
+
+impl ToolOutputTracker {
+    /// Return only the new suffix of a cumulative tool output snapshot.
+    /// A non-prefix update is treated as a delta and appended to the stream.
+    pub(crate) fn update(&mut self, tool_call_id: &str, text: &str) -> Option<String> {
+        let streamed = self.streamed.entry(tool_call_id.to_string()).or_default();
+        if let Some(suffix) = text.strip_prefix(streamed.as_str()) {
+            if suffix.is_empty() {
+                return None;
+            }
+            let suffix = suffix.to_string();
+            streamed.push_str(&suffix);
+            Some(suffix)
+        } else {
+            streamed.push_str(text);
+            Some(text.to_string())
+        }
+    }
+
+    pub(crate) fn finish(&mut self, tool_call_id: &str, text: Option<&str>) -> Option<String> {
+        let output = text.and_then(|text| self.update(tool_call_id, text));
+        self.streamed.remove(tool_call_id);
+        output
+    }
+}
+
 /// Information about an available AI model.
 #[derive(Debug, Clone)]
 pub struct ModelInfo {
@@ -434,6 +465,7 @@ impl CliSession {
             // deltas put the answer only here, and the answer must not be lost.
             let mut final_text: Option<String> = None;
             let mut turn = TurnBuffer::default();
+            let mut tool_outputs = ToolOutputTracker::default();
             let mut stream_error: Option<String> = None;
             let mut tokens_in: u64 = 0;
             let mut tokens_out: u64 = 0;
@@ -538,20 +570,24 @@ impl CliSession {
                             }).await.ok();
                         }
                         JsonEvent::ToolExecutionUpdate { tool_call_id, partial_result } => {
-                            if let Some(text) = partial_result.as_ref().and_then(tool_result_text) {
+                            let id = tool_call_id.unwrap_or_else(|| "unknown".into());
+                            if let Some(text) = partial_result.as_ref().and_then(tool_result_text)
+                                && let Some(output) = tool_outputs.update(&id, &text)
+                            {
                                 tx.send(PiEvent::ToolOutput {
-                                    tool_call_id: tool_call_id.unwrap_or_else(|| "unknown".into()),
-                                    output: text,
+                                    tool_call_id: id,
+                                    output,
                                     is_error: false,
                                 }).await.ok();
                             }
                         }
                         JsonEvent::ToolExecutionEnd { tool_call_id, result, is_error, duration_ms } => {
                             let id = tool_call_id.unwrap_or_else(|| "unknown".into());
-                            if let Some(text) = result.as_ref().and_then(tool_result_text) {
+                            let final_text = result.as_ref().and_then(tool_result_text);
+                            if let Some(output) = tool_outputs.finish(&id, final_text.as_deref()) {
                                 tx.send(PiEvent::ToolOutput {
                                     tool_call_id: id.clone(),
-                                    output: text,
+                                    output,
                                     is_error: is_error.unwrap_or(false),
                                 }).await.ok();
                             }

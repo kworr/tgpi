@@ -3,8 +3,8 @@ use stacked_errors::StackableErr;
 
 use crate::error::{Result, pi_session};
 use crate::pi::cli_session::{
-    AssistantMessageEvent, JsonEvent, JsonMessage, message_error, message_text, tool_result_text,
-    tool_summary,
+    AssistantMessageEvent, JsonEvent, JsonMessage, ToolOutputTracker, message_error, message_text,
+    tool_result_text, tool_summary,
 };
 use crate::pi::session::{PiEvent, PromptResponse, TurnBuffer};
 
@@ -12,6 +12,7 @@ use crate::pi::session::{PiEvent, PromptResponse, TurnBuffer};
 pub(super) struct EventMapper {
     turn: TurnBuffer,
     last_answer: String,
+    tool_outputs: ToolOutputTracker,
     stream_error: Option<String>,
     usage_emitted: bool,
     user_messages_seen: bool,
@@ -91,17 +92,21 @@ impl EventMapper {
             JsonEvent::ToolExecutionUpdate {
                 tool_call_id,
                 partial_result,
-            } => partial_result
-                .as_ref()
-                .and_then(tool_result_text)
-                .map(|output| {
-                    vec![PiEvent::ToolOutput {
-                        tool_call_id: tool_call_id.unwrap_or_else(|| "unknown".to_string()),
-                        output,
-                        is_error: false,
-                    }]
-                })
-                .unwrap_or_default(),
+            } => {
+                let id = tool_call_id.unwrap_or_else(|| "unknown".to_string());
+                partial_result
+                    .as_ref()
+                    .and_then(tool_result_text)
+                    .and_then(|text| self.tool_outputs.update(&id, &text))
+                    .map(|output| {
+                        vec![PiEvent::ToolOutput {
+                            tool_call_id: id,
+                            output,
+                            is_error: false,
+                        }]
+                    })
+                    .unwrap_or_default()
+            }
             JsonEvent::ToolExecutionEnd {
                 tool_call_id,
                 result,
@@ -109,8 +114,9 @@ impl EventMapper {
                 duration_ms,
             } => {
                 let id = tool_call_id.unwrap_or_else(|| "unknown".to_string());
+                let final_text = result.as_ref().and_then(tool_result_text);
                 let mut events = Vec::new();
-                if let Some(output) = result.as_ref().and_then(tool_result_text) {
+                if let Some(output) = self.tool_outputs.finish(&id, final_text.as_deref()) {
                     events.push(PiEvent::ToolOutput {
                         tool_call_id: id.clone(),
                         output,
