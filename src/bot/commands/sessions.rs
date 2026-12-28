@@ -31,13 +31,7 @@ pub async fn cmd_clear(
             .await;
             if posted.is_none() {
                 // Without a posted status message (feature off, or Telegram refused it),
-                // /clear still has to confirm itself.
-                state
-                    .store
-                    .update(&key, |chat| {
-                        chat.session_path = Some(info.session_path.clone())
-                    })
-                    .await?;
+                // /clear still has to confirm itself. The binding is already saved by create_new.
                 transport::send_in_html(
                     bot,
                     tg::chat_id(msg),
