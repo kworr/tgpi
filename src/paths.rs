@@ -25,7 +25,13 @@ pub fn resolve_from_cwd(path: &str) -> PathBuf {
     if p.is_absolute() {
         p
     } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(p)
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(p),
+            Err(error) => {
+                log::warn!("cannot determine current directory for path: path={path} error={error}");
+                PathBuf::from(".").join(p)
+            }
+        }
     }
 }
 

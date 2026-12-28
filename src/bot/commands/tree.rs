@@ -1,3 +1,4 @@
+use log::warn;
 use stacked_errors::StackableErr;
 use tgbot::api::Client;
 use tgbot::types::Message;
@@ -56,7 +57,12 @@ pub async fn cmd_tree(
         if let Some(jsonl_path) = tree::find_latest_session_file(dir) {
             match tree::parse_session_jsonl(&jsonl_path) {
                 Ok(entries) => all_entries.extend(entries),
-                Err(_) => continue,
+                Err(error) => {
+                    warn!(
+                        "cannot parse session tree file: path={} error={error}",
+                        jsonl_path.display()
+                    );
+                }
             }
         }
     }

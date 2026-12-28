@@ -393,10 +393,13 @@ impl ChatStore {
 
 /// Unix seconds, the unit of every timestamp in the database.
 fn now_secs() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
+    match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(duration) => duration.as_secs() as i64,
+        Err(error) => {
+            warn!("system clock precedes Unix epoch: error={error}");
+            0
+        }
+    }
 }
 
 fn file_stamp(path: &Path) -> Result<Option<i64>> {

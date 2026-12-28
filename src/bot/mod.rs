@@ -106,7 +106,7 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
     }
     let http_client = http_builder
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+        .stack_err("failed to build HTTP client")?;
 
     let tg = transport::client(http_client.clone(), &config.telegram_bot_token);
     let config = Arc::new(config);

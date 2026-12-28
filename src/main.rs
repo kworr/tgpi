@@ -6,6 +6,13 @@ use tgpi::cli::{Cli, Commands, GatewayCommand};
 use tgpi::config;
 use tgpi::version;
 
+fn current_exe_string() -> stacked_errors::Result<String> {
+    Ok(std::env::current_exe()
+        .stack_err("failed to determine current executable")?
+        .display()
+        .to_string())
+}
+
 fn main() -> stacked_errors::Result<()> {
     let cli = Cli::parse();
 
@@ -58,9 +65,7 @@ tool_verbosity = "summary"
         Some(Commands::Gateway { command }) => {
             match command {
                 GatewayCommand::Start => {
-                    let tgpi_bin = std::env::current_exe()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|_| "tgpi".into());
+                    let tgpi_bin = current_exe_string()?;
                     let config_path = tgpi::paths::default_config_path()
                         .display().to_string();
                     let log_dir = tgpi::paths::default_log_dir();
@@ -92,9 +97,7 @@ tool_verbosity = "summary"
                     }
                     std::thread::sleep(std::time::Duration::from_secs(1));
 
-                    let tgpi_bin = std::env::current_exe()
-                        .map(|p| p.display().to_string())
-                        .unwrap_or_else(|_| "tgpi".into());
+                    let tgpi_bin = current_exe_string()?;
                     let config_path = tgpi::paths::default_config_path()
                         .display().to_string();
                     let log_dir = tgpi::paths::default_log_dir();

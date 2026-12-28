@@ -93,7 +93,7 @@ async fn transcribe_openai(file_path: &Path) -> Result<TranscriptionResult> {
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(120))
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+        .stack_err("failed to build OpenAI HTTP client")?;
 
     let file_bytes = smol::fs::read(file_path).await.stack()?;
     let file_name = file_path
@@ -121,7 +121,10 @@ async fn transcribe_openai(file_path: &Path) -> Result<TranscriptionResult> {
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
+        let body = match response.text().await {
+            Ok(body) => body,
+            Err(error) => format!("<failed to read response body: {error}>"),
+        };
         return Err(fail(format!("OpenAI Whisper API error {status}: {body}")));
     }
 

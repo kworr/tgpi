@@ -488,22 +488,26 @@ mod tests {
         let second = prototype.fork();
 
         smol::block_on(async {
-            let _ = first
-                .get_or_create(&SessionContext {
-                    chat_id: 1,
-                    message_thread_id: 20,
-                })
-                .await
-                .err()
-                .expect("first creation must fail");
-            let _ = second
-                .get_or_create(&SessionContext {
-                    chat_id: 2,
-                    message_thread_id: 20,
-                })
-                .await
-                .err()
-                .expect("second creation must fail");
+            assert!(
+                first
+                    .get_or_create(&SessionContext {
+                        chat_id: 1,
+                        message_thread_id: 20,
+                    })
+                    .await
+                    .is_err(),
+                "first creation must fail"
+            );
+            assert!(
+                second
+                    .get_or_create(&SessionContext {
+                        chat_id: 2,
+                        message_thread_id: 20,
+                    })
+                    .await
+                    .is_err(),
+                "second creation must fail"
+            );
         });
 
         let calls = calls.lock().expect("call log");

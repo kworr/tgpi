@@ -49,7 +49,10 @@ pub fn build_plist(tgpi_bin: &str, config_path: &str, log_dir: &Path) -> String 
         label = LABEL,
         bin = tgpi_bin,
         config = config_path,
-        path = std::env::var("PATH").unwrap_or_default(),
+        path = std::env::var("PATH").unwrap_or_else(|error| {
+            warn!("cannot read PATH for launchd plist: error={error}");
+            String::new()
+        }),
         out_log = out_log,
         err_log = err_log,
     )
@@ -58,7 +61,10 @@ pub fn build_plist(tgpi_bin: &str, config_path: &str, log_dir: &Path) -> String 
 /// Get the installed plist path.
 pub fn installed_plist_path() -> PathBuf {
     dirs::home_dir()
-        .unwrap_or_default()
+        .unwrap_or_else(|| {
+            warn!("cannot determine home directory for launchd plist path");
+            PathBuf::from(".")
+        })
         .join("Library")
         .join("LaunchAgents")
         .join(format!("{LABEL}.plist"))
@@ -124,7 +130,10 @@ pub fn is_running() -> bool {
 
     match output {
         Ok(out) => out.status.success(),
-        Err(_) => false,
+        Err(error) => {
+            warn!("cannot query launchd service state: error={error}");
+            false
+        }
     }
 }
 

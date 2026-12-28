@@ -2,6 +2,7 @@ use stacked_errors::StackableErr;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use log::warn;
 use serde::Deserialize;
 
 use crate::error::Result;
@@ -180,7 +181,12 @@ pub fn parse_session_jsonl(path: &Path) -> Result<Vec<SessionEntry>> {
         }
         match serde_json::from_str::<SessionEntry>(trimmed) {
             Ok(entry) => entries.push(entry),
-            Err(_) => continue, // Skip unparseable lines
+            Err(error) => {
+                warn!(
+                    "skipping malformed session line: path={} error={error}",
+                    path.display()
+                );
+            }
         }
     }
 
@@ -294,12 +300,34 @@ pub fn find_session_dirs(workspace: &Path) -> Vec<PathBuf> {
         .join(&encoded);
 
     let mut dirs = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&sessions_base) {
-        for entry in entries.flatten() {
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                dirs.push(entry.path());
+    match std::fs::read_dir(&sessions_base) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        warn!(
+                            "cannot read session directory entry: path={} error={error}",
+                            sessions_base.display()
+                        );
+                        continue;
+                    }
+                };
+                match entry.file_type() {
+                    Ok(file_type) if file_type.is_dir() => dirs.push(entry.path()),
+                    Ok(_) => {}
+                    Err(error) => warn!(
+                        "cannot inspect session directory entry: path={} error={error}",
+                        entry.path().display()
+                    ),
+                }
             }
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => warn!(
+            "cannot scan sessions directory: path={} error={error}",
+            sessions_base.display()
+        ),
     }
 
     dirs.sort();
@@ -311,29 +339,85 @@ pub fn find_latest_session_file(session_dir: &Path) -> Option<PathBuf> {
     let mut latest: Option<(std::time::SystemTime, PathBuf)> = None;
 
     // Walk: session_dir/<uuid>/run-N/session.jsonl
-    if let Ok(entries) = std::fs::read_dir(session_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            // Look for run-N directories
-            if let Ok(runs) = std::fs::read_dir(&path) {
-                for run in runs.flatten() {
+    match std::fs::read_dir(session_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        warn!(
+                            "cannot read session directory entry: path={} error={error}",
+                            session_dir.display()
+                        );
+                        continue;
+                    }
+                };
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                // Look for run-N directories
+                let runs = match std::fs::read_dir(&path) {
+                    Ok(runs) => runs,
+                    Err(error) => {
+                        warn!(
+                            "cannot scan session run directory: path={} error={error}",
+                            path.display()
+                        );
+                        continue;
+                    }
+                };
+                for run in runs {
+                    let run = match run {
+                        Ok(run) => run,
+                        Err(error) => {
+                            warn!(
+                                "cannot read session run entry: path={} error={error}",
+                                path.display()
+                            );
+                            continue;
+                        }
+                    };
                     let run_path = run.path();
                     if !run_path.is_dir() {
                         continue;
                     }
                     let jsonl = run_path.join("session.jsonl");
-                    if jsonl.exists() && let Ok(meta) = std::fs::metadata(&jsonl) {
-						let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-						if latest.is_none() || modified > latest.as_ref().unwrap().0 {
-							latest = Some((modified, jsonl));
-						}
+                    if !jsonl.exists() {
+                        continue;
+                    }
+                    let meta = match std::fs::metadata(&jsonl) {
+                        Ok(meta) => meta,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(error) => {
+                            warn!(
+                                "cannot inspect session file: path={} error={error}",
+                                jsonl.display()
+                            );
+                            continue;
+                        }
+                    };
+                    let modified = match meta.modified() {
+                        Ok(modified) => modified,
+                        Err(error) => {
+                            warn!(
+                                "cannot read session modification time: path={} error={error}",
+                                jsonl.display()
+                            );
+                            continue;
+                        }
+                    };
+                    if latest.as_ref().is_none_or(|(latest, _)| modified > *latest) {
+                        latest = Some((modified, jsonl));
                     }
                 }
             }
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => warn!(
+            "cannot scan session directory: path={} error={error}",
+            session_dir.display()
+        ),
     }
 
     latest.map(|(_, path)| path)

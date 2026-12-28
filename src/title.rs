@@ -89,8 +89,12 @@ fn scan(text: &str) -> (bool, Option<String>) {
     let mut named = false;
     let mut prompt = None;
     for line in text.lines() {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            continue;
+        let value = match serde_json::from_str::<Value>(line) {
+            Ok(value) => value,
+            Err(error) => {
+                warn!("ignoring malformed session line while auto-naming: error={error}");
+                continue;
+            }
         };
         match value
             .get("type")
@@ -151,7 +155,13 @@ fn append_session_info(path: &Path, text: &str, name: &str) -> Result<()> {
 }
 
 fn json_string(text: &str) -> String {
-    serde_json::to_string(text).unwrap_or_else(|_| "\"\"".to_string())
+    match serde_json::to_string(text) {
+        Ok(text) => text,
+        Err(error) => {
+            warn!("cannot serialize JSON string: error={error}");
+            "\"\"".to_string()
+        }
+    }
 }
 
 #[cfg(test)]

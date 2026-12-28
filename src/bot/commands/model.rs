@@ -45,7 +45,14 @@ async fn global_default_model() -> String {
 }
 
 async fn is_global_default_model(model_id: &str) -> bool {
-    matches!(read_default().await, Ok(Some((provider, model))) if format!("{provider}/{model}") == model_id)
+    match read_default().await {
+        Ok(Some((provider, model))) => format!("{provider}/{model}") == model_id,
+        Ok(None) => false,
+        Err(error) => {
+            warn!("cannot read global default model: error={error}");
+            false
+        }
+    }
 }
 
 /// /model [filter] — show the model picker, filtered by `filter`.

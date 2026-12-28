@@ -77,13 +77,25 @@ pub fn snapshot(session_path: &Path, workspace: &Path) -> StatusSnapshot {
 /// The model comes from recorded Pi events, not tgpi's desired-model cache.
 pub fn read_session_status(session_path: &Path) -> StatusSnapshot {
     let mut snapshot = StatusSnapshot::default();
-    let Ok(text) = std::fs::read_to_string(session_path) else {
-        return snapshot;
+    let text = match std::fs::read_to_string(session_path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return snapshot,
+        Err(error) => {
+            warn!(
+                "cannot read session for status: path={} error={error}",
+                session_path.display()
+            );
+            return snapshot;
+        }
     };
 
     for line in text.lines() {
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            continue;
+        let value = match serde_json::from_str::<Value>(line) {
+            Ok(value) => value,
+            Err(error) => {
+                warn!("ignoring malformed session line while reading status: error={error}");
+                continue;
+            }
         };
         let Some(object) = value.as_object() else {
             continue;
