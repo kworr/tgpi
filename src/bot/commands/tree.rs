@@ -76,7 +76,10 @@ pub async fn cmd_tree(
     let tree_nodes = tree::build_tree(all_entries);
     let rendered = tree::render_tree(&tree_nodes, 4, 30);
 
-    let text = format!("🌳 <b>Session Tree</b>\n\n<pre>{rendered}</pre>");
+    let text = format!(
+        "🌳 <b>Session Tree</b>\n\n{}",
+        crate::format::preformatted(&rendered)?
+    );
 
     transport::send_text(
         bot,
