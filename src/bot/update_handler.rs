@@ -148,7 +148,11 @@ impl BotHandler {
         self.outgoing(None, async move {
             if let Err(error) = create_topic_and_route(&bot, &router, chat_id).await {
                 let report = error.add_err("Could not create topic");
-                let _ = handler::report_error(&bot, chat_id, thread_id, &report).await;
+                if let Err(report_error) =
+                    handler::report_error(&bot, chat_id, thread_id, &report).await
+                {
+                    error!("failed to report topic creation error: {report_error}");
+                }
             }
             Ok::<Value, stacked_errors::Error>(Value::Null)
         })
@@ -304,7 +308,11 @@ impl BotHandler {
         let chat_id = *chat_id;
         let thread_id = transport::thread_field(chat_id, *message_thread_id);
         self.outgoing(Some(key), async move {
-            let _ = handler::report_error(&bot, chat_id, thread_id, &report).await;
+            if let Err(report_error) =
+                handler::report_error(&bot, chat_id, thread_id, &report).await
+            {
+                error!("failed to report update delivery error: {report_error}");
+            }
             Ok::<Value, stacked_errors::Error>(Value::Null)
         })
         .await;

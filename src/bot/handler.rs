@@ -84,10 +84,8 @@ pub async fn text_handler(
         .await
         .ok();
 
-    let result = process_prompt(bot, msg, state, &key, &prompt_text, prompt_gate).await;
-
-    if let Err(e) = result {
-        let _ = report_error(bot, tg::chat_id(msg), tg::thread_id(msg), &e).await;
+    if let Err(e) = process_prompt(bot, msg, state, &key, &prompt_text, prompt_gate).await {
+        report_error(bot, tg::chat_id(msg), tg::thread_id(msg), &e).await?;
     }
 
     Ok(())
@@ -234,10 +232,10 @@ pub async fn voice_handler(
                 .await
                 .ok();
 
-            let result = process_prompt(bot, msg, state, &key, &transcript.text, prompt_gate).await;
-
-            if let Err(e) = result {
-                let _ = report_error(bot, tg::chat_id(msg), tg::thread_id(msg), &e).await;
+            if let Err(e) =
+                process_prompt(bot, msg, state, &key, &transcript.text, prompt_gate).await
+            {
+                report_error(bot, tg::chat_id(msg), tg::thread_id(msg), &e).await?;
             }
         }
         Err(e) => {
@@ -430,15 +428,17 @@ pub async fn photo_handler(
     };
 
     let ((work_result, work_error), printer_result) = smol::future::zip(work, printer).await;
+    let printer_result = match printer_result {
+        Ok(()) => Ok(()),
+        Err(error) => report_error(bot, chat_id, thread_id, &error).await,
+    };
     if let Some((session, status_id)) = work_result {
         finish_turn(bot, state, &key, chat_id, thread_id, &session, status_id).await;
     }
     if let Some(text) = work_error {
         error!("failed to process image prompt: {text}");
     }
-    if let Err(error) = printer_result {
-        let _ = report_error(bot, chat_id, thread_id, &error).await;
-    }
+    printer_result?;
 
     Ok(())
 }
@@ -756,6 +756,11 @@ async fn process_prompt(
     // Prompt production and Telegram printing run as two concurrent tasks.
     let (prompt_error, printer_result) = smol::future::zip(session_task, printer).await;
 
+    let printer_result = match printer_result {
+        Ok(()) => Ok(()),
+        Err(error) => report_error(bot, chat_id, thread_id, &error).await,
+    };
+
     // The turn is over: compact a large context and bring the status line up to date.
     finish_turn(bot, state, key, chat_id, thread_id, &session, status_id).await;
 
@@ -867,10 +872,8 @@ pub async fn retry_handler(
 
     info!("retrying last prompt: chat_key={}", key);
 
-    let result = process_prompt(bot, msg, state, &key, &last, prompt_gate).await;
-
-    if let Err(e) = result {
-        let _ = report_error(bot, tg::chat_id(msg), tg::thread_id(msg), &e).await;
+    if let Err(e) = process_prompt(bot, msg, state, &key, &last, prompt_gate).await {
+        report_error(bot, tg::chat_id(msg), tg::thread_id(msg), &e).await?;
     }
 
     Ok(())

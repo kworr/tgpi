@@ -512,13 +512,16 @@ impl Actor {
             chat_id,
             message_thread_id,
         } = self.ctx.key();
-        let _ = handler::report_error(
+        if let Err(error) = handler::report_error(
             &self.bot,
             *chat_id,
             transport::thread_field(*chat_id, *message_thread_id),
             &report,
         )
-        .await;
+        .await
+        {
+            warn!("failed to report dropped update: error={error}");
+        }
     }
 
     async fn session(&self) -> Option<Arc<dyn PiSession>> {
