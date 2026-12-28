@@ -780,7 +780,7 @@ impl PiSession for CliSession {
     }
 
     async fn prompt(&self, text: &str) -> Result<PromptResponse> {
-        let (tx, _rx) = mpsc::bounded(256);
+        let (tx, _rx) = mpsc::unbounded();
         let args = vec![
             "--mode".to_string(), "json".to_string(),
             "--print".to_string(),
@@ -808,7 +808,7 @@ impl PiSession for CliSession {
 
         // Image arguments are prepared before the submission gate below.
 
-        let (tx, _rx) = mpsc::bounded(256);
+        let (tx, _rx) = mpsc::unbounded();
 
         // Build args with @file syntax for images
         let mut args = vec![
