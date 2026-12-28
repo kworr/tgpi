@@ -144,6 +144,12 @@ enum RouterControl<P> {
     },
     Status(ActorStatus),
     Outgoing(OutgoingAction),
+    RecoveryFinished {
+        key: ConversationKey,
+        generation: u64,
+        result: Result<()>,
+        task: Option<smol::Task<()>>,
+    },
     Shutdown,
 }
 
@@ -297,6 +303,11 @@ impl<P> Clone for ActorContext<P> {
     }
 }
 
+struct PendingUpdate<P> {
+    payload: P,
+    ack: Option<mpsc::Sender<Result<()>>>,
+}
+
 struct ConversationHandle<P> {
     generation: u64,
     context: ActorContext<P>,
@@ -306,7 +317,9 @@ struct ConversationHandle<P> {
     latest_reported: u64,
     state: ActorLifecycle,
     last_status: Instant,
-    task: smol::Task<()>,
+    recovering: bool,
+    pending: Vec<PendingUpdate<P>>,
+    task: Option<smol::Task<()>>,
 }
 
 struct RetiringTask {
@@ -334,6 +347,7 @@ struct RouterInner<P, Fut> {
     outbound: HashMap<ConversationKey, OutboundWorker>,
     global_outbound: Option<OutboundWorker>,
     retiring: Vec<RetiringTask>,
+    recoveries: Vec<RetiringTask>,
     next_generation: u64,
     maintenance: Duration,
 }
@@ -392,6 +406,7 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
             outbound: HashMap::new(),
             global_outbound: None,
             retiring: Vec::new(),
+            recoveries: Vec::new(),
             next_generation: 0,
             maintenance,
         }
@@ -420,6 +435,12 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
                 }
                 Some(Ok(RouterControl::Status(status))) => self.handle_status(status).await,
                 Some(Ok(RouterControl::Outgoing(action))) => self.route_outgoing(action),
+                Some(Ok(RouterControl::RecoveryFinished {
+                    key,
+                    generation,
+                    result,
+                    task,
+                })) => self.finish_recovery(key, generation, result, task).await,
                 Some(Ok(RouterControl::Shutdown)) => {
                     self.shutdown().await;
                     break;
@@ -438,17 +459,26 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
         payload: P,
         ack: mpsc::Sender<Result<()>>,
     ) {
-        match self.route_update(key, payload) {
-            Ok(()) => {
-                ack.try_send(Ok(())).ok();
-            }
-            Err(error) => {
-                ack.try_send(Err(error)).ok();
-            }
-        }
+        let _ = self.route_update_pending(key, payload, Some(ack));
     }
 
+    #[cfg(test)]
     fn route_update(&mut self, key: ConversationKey, payload: P) -> Result<()> {
+        self.route_update_pending(key, payload, None)
+    }
+
+    fn route_update_pending(
+        &mut self,
+        key: ConversationKey,
+        payload: P,
+        ack: Option<mpsc::Sender<Result<()>>>,
+    ) -> Result<()> {
+        if let Some(handle) = self.actors.get_mut(&key)
+            && handle.recovering
+        {
+            handle.pending.push(PendingUpdate { payload, ack });
+            return Ok(());
+        }
         if self
             .actors
             .get(&key)
@@ -458,7 +488,7 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
             self.retiring.push(RetiringTask {
                 key: key.clone(),
                 generation: old.generation,
-                task: old.task,
+                task: old.task.expect("draining actor task"),
             });
         }
         if !self.actors.contains_key(&key) {
@@ -474,7 +504,15 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
             let reason =
                 format!("Actor channel closed: key={key:?} generation={generation} seq={seq}");
             handle.failure = Some(reason.clone());
-            return Err(fail(reason));
+            let error = fail(reason);
+            if let Some(ack) = ack {
+                ack.try_send(Err(error)).ok();
+                return Ok(());
+            }
+            return Err(error);
+        }
+        if let Some(ack) = ack {
+            ack.try_send(Ok(())).ok();
         }
         Ok(())
     }
@@ -521,7 +559,9 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
                 latest_reported: 0,
                 state: ActorLifecycle::Running,
                 last_status: Instant::now(),
-                task,
+                recovering: false,
+                pending: Vec::new(),
+                task: Some(task),
             },
         );
     }
@@ -539,6 +579,13 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
                 self.retire_outbound(&key, generation);
                 self.reap_retired(&key, generation).await;
             }
+            return;
+        }
+        if self
+            .actors
+            .get(&key)
+            .is_some_and(|handle| handle.recovering)
+        {
             return;
         }
 
@@ -589,8 +636,10 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
         }
         if exited {
             self.retire_outbound(&key, generation);
-            if let Some(handle) = self.actors.remove(&key) {
-                reap_task(handle.task).await;
+            if let Some(handle) = self.actors.remove(&key)
+                && let Some(task) = handle.task
+            {
+                reap_task(task).await;
             }
             self.reap_retired(&key, generation).await;
         }
@@ -618,7 +667,10 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
                     self.watchdog.as_secs()
                 ));
             }
-            if control_idle && handle.task.is_finished() && handle.failure.is_none() {
+            if control_idle
+                && handle.task.as_ref().is_some_and(|task| task.is_finished())
+                && handle.failure.is_none()
+            {
                 handle.state = ActorLifecycle::SuspectedDead;
                 handle.failure = Some("actor task completed unexpectedly".to_string());
             }
@@ -689,8 +741,9 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
         let tasks = self
             .actors
             .drain()
-            .map(|(_, handle)| handle.task)
+            .filter_map(|(_, handle)| handle.task)
             .chain(self.retiring.drain(..).map(|retiring| retiring.task))
+            .chain(self.recoveries.drain(..).map(|recovery| recovery.task))
             .collect::<Vec<_>>();
         for task in tasks {
             reap_task(task).await;

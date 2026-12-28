@@ -20,6 +20,35 @@ async fn recv_within<T>(rx: &smol::channel::Receiver<T>) -> T {
     .expect("channel receive timed out")
 }
 
+async fn complete_recovery<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static>(
+    inner: &mut RouterInner<P, Fut>,
+) {
+    loop {
+        let control = {
+            let rx = inner.control_rx.as_mut().expect("control rx");
+            smol::future::or(async { rx.recv().await.ok() }, async {
+                smol::Timer::after(Duration::from_millis(500)).await;
+                None
+            })
+            .await
+            .expect("recovery completion timed out")
+        };
+        match control {
+            RouterControl::RecoveryFinished {
+                key,
+                generation,
+                result,
+                task,
+            } => {
+                inner.finish_recovery(key, generation, result, task).await;
+                break;
+            }
+            RouterControl::Status(status) => inner.handle_status(status).await,
+            _ => panic!("unexpected control message during recovery"),
+        }
+    }
+}
+
 #[test]
 fn conversation_key_includes_chat_and_thread() {
     let first = key();
@@ -179,6 +208,7 @@ fn watchdog_reports_before_stop_and_allows_replacement() {
         inner.actors.get_mut(&key).expect("actor").last_status =
             Instant::now() - Duration::from_secs(120);
         inner.maintenance(true).await;
+        complete_recovery(&mut inner).await;
         assert!(!inner.actors.contains_key(&key));
         {
             let events = lock(&events);
@@ -234,6 +264,7 @@ fn failed_report_keeps_actor_and_channel_open() {
         inner.actors.get_mut(&key).expect("actor").last_status =
             Instant::now() - Duration::from_secs(120);
         inner.maintenance(true).await;
+        complete_recovery(&mut inner).await;
 
         let handle = &inner.actors[&key];
         assert_eq!(handle.state, ActorLifecycle::SuspectedDead);
@@ -245,6 +276,137 @@ fn failed_report_keeps_actor_and_channel_open() {
         assert_eq!(inner.actors[&key].latest_sent, 2);
         inner.actors.clear();
         inner.retiring.clear();
+    });
+}
+
+#[test]
+fn slow_recovery_does_not_block_other_conversations() {
+    smol::block_on(async {
+        let failed_key = key();
+        let other_key = ConversationKey::Telegram {
+            chat_id: 11,
+            message_thread_id: 20,
+        };
+        let (report_started_tx, report_started_rx) = smol::channel::unbounded();
+        let (release_tx, release_rx) = smol::channel::bounded(1);
+        let factory_failed = failed_key.clone();
+        let report_failed = failed_key.clone();
+        let router: Router<String> = Router::spawn_with_recovery(
+            move |ctx, rx| {
+                let factory_failed = factory_failed.clone();
+                async move {
+                    if let Ok(update) = rx.recv().await {
+                        if ctx.key() == &factory_failed {
+                            ctx.failed(update.seq, "boom".to_string()).await;
+                        } else {
+                            ctx.running(update.seq).await;
+                        }
+                    }
+                    while rx.recv().await.is_ok() {}
+                }
+            },
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            move |ctx| async move { ctx.stop() },
+            move |key, _generation, _reason, _range| {
+                let started = report_started_tx.clone();
+                let release = release_rx.clone();
+                let report_failed = report_failed.clone();
+                async move {
+                    if key == report_failed {
+                        started.try_send(()).ok();
+                        release.recv().await.ok();
+                    }
+                    Ok::<(), stacked_errors::Error>(())
+                }
+            },
+        );
+        router
+            .handle()
+            .update(failed_key, "one".to_string())
+            .await
+            .expect("failed update");
+        recv_within(&report_started_rx).await;
+        let other = smol::future::or(
+            async { Some(router.handle().update(other_key, "two".to_string()).await) },
+            async {
+                smol::Timer::after(Duration::from_millis(500)).await;
+                None
+            },
+        )
+        .await;
+        assert!(
+            matches!(other, Some(Ok(()))),
+            "other conversation blocked by recovery"
+        );
+        release_tx.try_send(()).ok();
+        router.shutdown().await;
+    });
+}
+
+#[test]
+fn update_during_recovery_waits_for_replacement() {
+    smol::block_on(async {
+        let key = key();
+        let seen = Arc::new(Mutex::new(Vec::<(u64, String)>::new()));
+        let actor_seen = seen.clone();
+        let (report_started_tx, report_started_rx) = smol::channel::unbounded();
+        let (release_tx, release_rx) = smol::channel::bounded(1);
+        let router: Router<String> = Router::spawn_with_recovery(
+            move |ctx: ActorContext<String>, rx: smol::channel::Receiver<ActorUpdate<String>>| {
+                let seen = actor_seen.clone();
+                async move {
+                    let generation = ctx.generation();
+                    while let Ok(update) = rx.recv().await {
+                        lock(&seen).push((generation, update.payload.clone()));
+                        if update.payload == "one" {
+                            ctx.failed(update.seq, "boom".to_string()).await;
+                        } else {
+                            ctx.running(update.seq).await;
+                        }
+                    }
+                }
+            },
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            move |ctx| async move { ctx.stop() },
+            move |_key, _generation, _reason, _range| {
+                let started = report_started_tx.clone();
+                let release = release_rx.clone();
+                async move {
+                    started.try_send(()).ok();
+                    release.recv().await.ok();
+                    Ok::<(), stacked_errors::Error>(())
+                }
+            },
+        );
+        router
+            .handle()
+            .update(key.clone(), "one".to_string())
+            .await
+            .expect("failed update");
+        recv_within(&report_started_rx).await;
+        let receipt = router
+            .handle()
+            .try_update(key.clone(), "two".to_string())
+            .expect("enqueue during recovery");
+        assert!(
+            lock(&seen).iter().all(|(_, payload)| payload != "two"),
+            "queued update reached failed actor"
+        );
+        release_tx.try_send(()).ok();
+        receipt.wait().await.expect("queued update routed");
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !lock(&seen).iter().any(|(_, payload)| payload == "two") && Instant::now() < deadline
+        {
+            smol::Timer::after(Duration::from_millis(5)).await;
+        }
+        let seen = lock(&seen).clone();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[0], (1, "one".to_string()));
+        assert_eq!(seen[1].1, "two");
+        assert_ne!(seen[1].0, 1, "update went to failed actor: {seen:?}");
+        router.shutdown().await;
     });
 }
 
@@ -321,6 +483,7 @@ fn recovery_retires_outgoing_generation() {
             .expect("first update");
         let generation = inner.actors[&key].generation;
         inner.recover(&key, "boom".to_string()).await;
+        complete_recovery(&mut inner).await;
         let (late, late_result) = OutgoingAction::new(key.clone(), generation, async {
             Ok::<Value, stacked_errors::Error>(serde_json::json!("late"))
         });
@@ -448,6 +611,7 @@ fn recovery_stop_signal_releases_actor_work() {
         recv_within(&started_rx).await;
 
         inner.recover(&key, "test stop".to_string()).await;
+        complete_recovery(&mut inner).await;
 
         recv_within(&released_rx).await;
         assert!(!inner.actors.contains_key(&key));

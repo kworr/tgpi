@@ -1,40 +1,121 @@
 use super::*;
 
 impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P, Fut> {
-    /// Recover one suspected actor. Failed reports leave it and its queue intact.
+    /// Recover one suspected actor outside the Router control loop.
     pub(super) async fn recover(&mut self, key: &ConversationKey, reason: String) {
-        let (generation, context, range, queued) = {
+        let (generation, context, range, queued, sender, task) = {
             let Some(handle) = self.actors.get_mut(key) else {
                 return;
             };
+            if handle.recovering {
+                return;
+            }
             handle.state = ActorLifecycle::SuspectedDead;
             let first = handle.latest_reported.max(1);
             let last = handle.latest_sent.max(first);
             let range = (handle.latest_sent > 0).then_some((first, last));
+            handle.recovering = true;
             (
                 handle.generation,
                 handle.context.clone(),
                 range,
                 handle.sender.len(),
+                handle.sender.clone(),
+                handle.task.take(),
             )
         };
         self.retire_outbound(key, generation);
         let reason = format!(
             "{reason}; key={key:?} generation={generation} queued={queued} range={range:?}"
         );
-        if let Err(error) = (self.reporter)(key.clone(), generation, reason, range).await {
-            warn!(
-                "cannot report actor failure; preserving actor and queue: key={key:?} generation={generation} error={error}"
-            );
-            return;
-        }
+        let reporter = self.reporter.clone();
+        let stop_factory = self.stop_factory.clone();
+        let control = self.control.clone();
+        let task_key = key.clone();
+        let recovery = smol::spawn(Compat::new(async move {
+            let mut task = task;
+            let result: Result<()> = async {
+                reporter(task_key.clone(), generation, reason, range).await?;
+                sender.close();
+                (stop_factory)(context).await;
+                if let Some(actor_task) = task.take() {
+                    reap_task(actor_task).await;
+                }
+                Ok(())
+            }
+            .await;
+            control
+                .send(RouterControl::RecoveryFinished {
+                    key: task_key,
+                    generation,
+                    result,
+                    task,
+                })
+                .await
+                .ok();
+        }));
+        self.recoveries.push(RetiringTask {
+            key: key.clone(),
+            generation,
+            task: recovery,
+        });
+    }
 
-        if let Some(handle) = self.actors.get_mut(key) {
-            handle.sender.close();
+    pub(super) async fn finish_recovery(
+        &mut self,
+        key: ConversationKey,
+        generation: u64,
+        result: Result<()>,
+        mut task: Option<smol::Task<()>>,
+    ) {
+        if let Some(index) = self
+            .recoveries
+            .iter()
+            .position(|recovery| recovery.key == key && recovery.generation == generation)
+        {
+            let recovery = self.recoveries.remove(index);
+            reap_task(recovery.task).await;
         }
-        (self.stop_factory)(context).await;
-        if let Some(handle) = self.actors.remove(key) {
-            reap_task(handle.task).await;
+        match result {
+            Ok(()) => {
+                if self.actors.get(&key).map(|handle| handle.generation) != Some(generation) {
+                    return;
+                }
+                let handle = self.actors.remove(&key).expect("recovered actor");
+                for pending in handle.pending {
+                    if let Err(error) =
+                        self.route_update_pending(key.clone(), pending.payload, pending.ack)
+                    {
+                        warn!(
+                            "cannot route queued update after recovery: key={key:?} error={error}"
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                warn!(
+                    "cannot report actor failure; preserving actor and queue: key={key:?} generation={generation} error={error}"
+                );
+                let mut pending = Vec::new();
+                if let Some(handle) = self.actors.get_mut(&key)
+                    && handle.generation == generation
+                {
+                    handle.recovering = false;
+                    handle.task = task.take();
+                    pending = std::mem::take(&mut handle.pending);
+                } else if let Some(task) = task.take() {
+                    reap_task(task).await;
+                }
+                for pending in pending {
+                    if let Err(error) =
+                        self.route_update_pending(key.clone(), pending.payload, pending.ack)
+                    {
+                        warn!(
+                            "cannot route queued update after failed recovery: key={key:?} error={error}"
+                        );
+                    }
+                }
+            }
         }
     }
 }
