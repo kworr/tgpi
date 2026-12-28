@@ -60,6 +60,29 @@ pub(crate) async fn report_error(
     Ok(())
 }
 
+/// Send a typing indicator without failing the turn if Telegram rejects it.
+pub(crate) async fn send_typing_best_effort(
+    bot: &Client,
+    chat_id: ChatId,
+    thread: Option<ThreadId>,
+) {
+    if let Err(error) = transport::send_typing(bot, chat_id, thread).await {
+        warn!("failed to send typing indicator: chat_id={chat_id} error={error}");
+    }
+}
+
+/// Edit a progress message without failing the turn if Telegram rejects it.
+async fn edit_status_message(
+    bot: &Client,
+    chat_id: ChatId,
+    message_id: MessageId,
+    text: &str,
+) {
+    if let Err(error) = transport::edit_text(bot, chat_id, message_id, text).await {
+        warn!("failed to update progress message: chat_id={chat_id} message_id={message_id} error={error}");
+    }
+}
+
 /// Teloxide endpoint: handle plain text messages (not commands).
 pub async fn text_handler(
     bot: &Client,
@@ -80,9 +103,7 @@ pub async fn text_handler(
     );
 
     state.chat_state.record_prompt(&key, &prompt_text).await;
-    transport::send_typing(bot, tg::chat_id(msg), tg::thread_id(msg))
-        .await
-        .ok();
+    send_typing_best_effort(bot, tg::chat_id(msg), tg::thread_id(msg)).await;
 
     if let Err(e) = process_prompt(bot, msg, state, &key, &prompt_text, prompt_gate).await {
         report_error(bot, tg::chat_id(msg), tg::thread_id(msg), &e).await?;
@@ -165,14 +186,13 @@ pub async fn voice_handler(
     let file_id = if let Some(id) = tg::voice_file_id(msg) {
         id.to_string()
     } else {
-        transport::edit_text(
+        edit_status_message(
             bot,
             tg::chat_id(msg),
             status_msg.id,
             "❌ No voice data found.",
         )
-        .await
-        .ok();
+        .await;
         return Ok(());
     };
 
@@ -183,18 +203,14 @@ pub async fn voice_handler(
         Ok(b) => b,
         Err(e) => {
             let text = format!("❌ Download failed: {e}");
-            transport::edit_text(bot, tg::chat_id(msg), status_msg.id, &text)
-                .await
-                .ok();
+            edit_status_message(bot, tg::chat_id(msg), status_msg.id, &text).await;
             error!("{text}");
             return Ok(());
         }
     };
     if let Err(e) = temp_file.write(&resp).await {
         let text = format!("❌ File write failed: {e}");
-        transport::edit_text(bot, tg::chat_id(msg), status_msg.id, &text)
-            .await
-            .ok();
+        edit_status_message(bot, tg::chat_id(msg), status_msg.id, &text).await;
         error!("{text}");
         return Ok(());
     }
@@ -202,9 +218,13 @@ pub async fn voice_handler(
     info!("voice file downloaded: path={}", ogg_path.display());
 
     // Transcribe
-    transport::edit_text(bot, tg::chat_id(msg), status_msg.id, "🎙️ Transcribing...")
-        .await
-        .ok();
+    edit_status_message(
+        bot,
+        tg::chat_id(msg),
+        status_msg.id,
+        "🎙️ Transcribing...",
+    )
+    .await;
 
     match crate::voice::transcribe(&ogg_path).await {
         Ok(transcript) => {
@@ -217,20 +237,17 @@ pub async fn voice_handler(
             } else {
                 transcript.text.clone()
             };
-            transport::edit_text(
+            edit_status_message(
                 bot,
                 tg::chat_id(msg),
                 status_msg.id,
                 &format!("🎙️ <b>Transcribed:</b>\n{}", escape_html(&preview)),
             )
-            .await
-            .ok();
+            .await;
 
             // Now process the transcript as a prompt
             state.chat_state.record_prompt(&key, &transcript.text).await;
-            transport::send_typing(bot, tg::chat_id(msg), tg::thread_id(msg))
-                .await
-                .ok();
+            send_typing_best_effort(bot, tg::chat_id(msg), tg::thread_id(msg)).await;
 
             if let Err(e) =
                 process_prompt(bot, msg, state, &key, &transcript.text, prompt_gate).await
@@ -240,15 +257,10 @@ pub async fn voice_handler(
         }
         Err(e) => {
             let text = format!("❌ Transcription failed: {e}");
-            transport::edit_text(bot, tg::chat_id(msg), status_msg.id, &text)
-                .await
-                .ok();
+            edit_status_message(bot, tg::chat_id(msg), status_msg.id, &text).await;
             error!("{text}");
         }
     }
-
-    // Cleanup temp file
-    smol::fs::remove_file(&ogg_path).await.ok();
 
     Ok(())
 }
@@ -285,7 +297,7 @@ pub async fn photo_handler(
     let chat_id = tg::chat_id(msg);
     let thread_id = tg::thread_id(msg);
     let (update_tx, update_rx) = mpsc::unbounded::<TurnUpdate>();
-    let _ = send_update(
+    send_update(
         &update_tx,
         TurnUpdate::Photo {
             id: "photo".to_string(),
@@ -314,8 +326,8 @@ pub async fn photo_handler(
             Ok(bytes) => bytes,
             Err(e) => {
                 let text = format!("Download failed: {e}");
-                let _ = send_update(&update_tx, TurnUpdate::Error(text.clone()));
-                let _ = send_update(
+                send_update(&update_tx, TurnUpdate::Error(text.clone()));
+                send_update(
                     &update_tx,
                     TurnUpdate::Finish {
                         fallback_text: String::new(),
@@ -326,8 +338,8 @@ pub async fn photo_handler(
         };
         if let Err(e) = temp_file.write(&resp).await {
             let text = format!("File write failed: {e}");
-            let _ = send_update(&update_tx, TurnUpdate::Error(text.clone()));
-            let _ = send_update(
+            send_update(&update_tx, TurnUpdate::Error(text.clone()));
+            send_update(
                 &update_tx,
                 TurnUpdate::Finish {
                     fallback_text: String::new(),
@@ -341,23 +353,20 @@ pub async fn photo_handler(
             .chat_state
             .record_prompt(&work_key, &work_caption)
             .await;
-        transport::send_typing(&work_bot, chat_id, thread_id)
-            .await
-            .ok();
+        send_typing_best_effort(&work_bot, chat_id, thread_id).await;
 
         let ctx = state::chat_key_to_context(&work_key);
         let session = match work_state.sessions.get_or_create(&ctx).await {
             Ok(session) => session,
             Err(e) => {
                 let text = format!("Session error: {e}");
-                let _ = send_update(&update_tx, TurnUpdate::Error(text.clone()));
-                let _ = send_update(
+                send_update(&update_tx, TurnUpdate::Error(text.clone()));
+                send_update(
                     &update_tx,
                     TurnUpdate::Finish {
                         fallback_text: String::new(),
                     },
                 );
-                smol::fs::remove_file(&img_path).await.ok();
                 return (None, Some(text));
             }
         };
@@ -403,22 +412,20 @@ pub async fn photo_handler(
             }
         };
 
-        smol::fs::remove_file(&img_path).await.ok();
-
         let mut work_error = None;
         match result {
             Ok(response) => {
                 if !response.text.trim().is_empty() {
-                    let _ = send_update(&update_tx, TurnUpdate::Text(response.text));
+                    send_update(&update_tx, TurnUpdate::Text(response.text));
                 }
             }
             Err(e) => {
                 let text = to_friendly_error(&e);
-                let _ = send_update(&update_tx, TurnUpdate::Error(text.clone()));
+                send_update(&update_tx, TurnUpdate::Error(text.clone()));
                 work_error = Some(text);
             }
         }
-        let _ = send_update(
+        send_update(
             &update_tx,
             TurnUpdate::Finish {
                 fallback_text: String::new(),
@@ -509,19 +516,16 @@ fn apply_turn_event(pending: &mut TurnBuffer, event: PiEvent) -> TurnEventOutcom
     }
 }
 
-fn send_update(tx: &mpsc::Sender<TurnUpdate>, update: TurnUpdate) -> bool {
+fn send_update(tx: &mpsc::Sender<TurnUpdate>, update: TurnUpdate) {
     if tx.try_send(update).is_err() {
         warn!("turn update dropped: printer stopped");
-        false
-    } else {
-        true
     }
 }
 
 fn flush_thinking(tx: &mpsc::Sender<TurnUpdate>, buffer: &mut String) {
     let text = std::mem::take(buffer);
     if !text.trim().is_empty() {
-        let _ = send_update(tx, TurnUpdate::Thinking(text));
+        send_update(tx, TurnUpdate::Thinking(text));
     }
 }
 
@@ -620,7 +624,7 @@ async fn process_prompt(
                     TurnEventOutcome::Answer(text) => {
                         flush_thinking(&forward_tx, &mut thinking);
                         if !text.trim().is_empty() {
-                            let _ = send_update(&forward_tx, TurnUpdate::Text(text));
+                            send_update(&forward_tx, TurnUpdate::Text(text));
                         }
                         continue;
                     }
@@ -646,7 +650,7 @@ async fn process_prompt(
                             tool_name.clone(),
                             summary.clone(),
                         );
-                        let _ = send_update(
+                        send_update(
                             &forward_tx,
                             TurnUpdate::ToolStart {
                                 id: tool_call_id,
@@ -669,7 +673,7 @@ async fn process_prompt(
                             tool.call.is_error = is_error;
                             tool.call.duration_ms = duration_ms;
                         }
-                        let _ = send_update(
+                        send_update(
                             &forward_tx,
                             TurnUpdate::ToolEnd {
                                 id: tool_call_id.clone(),
@@ -685,7 +689,7 @@ async fn process_prompt(
                         ..
                     } => {
                         tool_state::output(&mut tools, &tool_call_id, &output);
-                        let _ = send_update(
+                        send_update(
                             &forward_tx,
                             TurnUpdate::ToolOutput {
                                 id: tool_call_id,
@@ -698,7 +702,7 @@ async fn process_prompt(
                     }
                     PiEvent::Steer => {
                         flush_thinking(&forward_tx, &mut thinking);
-                        let _ = send_update(&forward_tx, TurnUpdate::Steer);
+                        send_update(&forward_tx, TurnUpdate::Steer);
                     }
                     PiEvent::TurnStart | PiEvent::TextDelta { .. } | PiEvent::TurnEnd { .. } => {
                         unreachable!("answer events are handled before tool dispatch");
@@ -707,9 +711,9 @@ async fn process_prompt(
                         flush_thinking(&forward_tx, &mut thinking);
                         let pending_text = pending.take_partial();
                         if !pending_text.trim().is_empty() {
-                            let _ = send_update(&forward_tx, TurnUpdate::Text(pending_text));
+                            send_update(&forward_tx, TurnUpdate::Text(pending_text));
                         }
-                        let _ = send_update(&forward_tx, TurnUpdate::Error(message));
+                        send_update(&forward_tx, TurnUpdate::Error(message));
                     }
                 }
             }
@@ -721,7 +725,7 @@ async fn process_prompt(
             flush_thinking(&forward_tx, &mut thinking);
             let pending_text = pending.take_partial();
             if !pending_text.trim().is_empty() {
-                let _ = send_update(&forward_tx, TurnUpdate::Text(pending_text));
+                send_update(&forward_tx, TurnUpdate::Text(pending_text));
             }
         };
 
@@ -732,7 +736,7 @@ async fn process_prompt(
         .await;
         match result {
             Ok(response) => {
-                let _ = send_update(
+                send_update(
                     &update_tx,
                     TurnUpdate::Finish {
                         fallback_text: response.text,
@@ -741,8 +745,8 @@ async fn process_prompt(
                 None
             }
             Err(e) => {
-                let _ = send_update(&update_tx, TurnUpdate::Error(to_friendly_error(&e)));
-                let _ = send_update(
+                send_update(&update_tx, TurnUpdate::Error(to_friendly_error(&e)));
+                send_update(
                     &update_tx,
                     TurnUpdate::Finish {
                         fallback_text: String::new(),

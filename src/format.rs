@@ -67,10 +67,16 @@ fn decode_entity(text: &str) -> Option<(char, usize)> {
                 .strip_prefix("#x")
                 .or_else(|| other.strip_prefix("#X"))
             {
-                u32::from_str_radix(hex, 16).ok()?
+                match u32::from_str_radix(hex, 16) {
+                    Ok(code) => code,
+                    Err(_) => return None,
+                }
             } else {
                 let decimal = other.strip_prefix('#')?;
-                decimal.parse().ok()?
+                match decimal.parse() {
+                    Ok(code) => code,
+                    Err(_) => return None,
+                }
             };
             char::from_u32(code)?
         }

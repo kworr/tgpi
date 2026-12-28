@@ -220,7 +220,9 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
                     false
                 },
                 async {
-                    tool_maintenance_stop_rx.recv().await.ok();
+                    if let Err(error) = tool_maintenance_stop_rx.recv().await {
+                        warn!("tool maintenance stop channel closed: error={error}");
+                    }
                     true
                 },
             )
@@ -255,7 +257,9 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
         smol::Timer::after(POLL_RETRY_DELAY).await;
     }
 
-    tool_maintenance_stop_tx.try_send(()).ok();
+    if let Err(error) = tool_maintenance_stop_tx.try_send(()) {
+        warn!("cannot stop tool maintenance task: error={error}");
+    }
     tool_maintenance_task.await;
     router.shutdown().await;
     Ok(())

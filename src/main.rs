@@ -87,7 +87,9 @@ tool_verbosity = "summary"
                     }
                 }
                 GatewayCommand::Restart => {
-                    let _ = tgpi::install::gateway_stop();
+                    if let Err(e) = tgpi::install::gateway_stop() {
+                        eprintln!("❌ failed to stop gateway before restart: {e}");
+                    }
                     std::thread::sleep(std::time::Duration::from_secs(1));
 
                     let tgpi_bin = std::env::current_exe()

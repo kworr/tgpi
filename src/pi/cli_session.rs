@@ -20,6 +20,12 @@ use crate::pi::session::*;
 
 const CHILD_STOP_GRACE: Duration = Duration::from_secs(1);
 
+async fn send_event(tx: &mpsc::Sender<PiEvent>, event: PiEvent) -> Result<()> {
+    tx.send(event)
+        .await
+        .map_err(|_| pi_session("pi event receiver stopped"))
+}
+
 /// Pi session backed by the `pi` CLI subprocess.
 ///
 /// Uses `pi --mode json --print` for structured streaming output.
@@ -489,32 +495,32 @@ impl CliSession {
                         JsonEvent::MessageUpdate { assistant_message_event: Some(ame) } => {
                             match ame {
                                 AssistantMessageEvent::ThinkingDelta { delta, .. } => {
-                                    tx.send(PiEvent::ThinkingDelta { delta }).await.ok();
+                                    send_event(tx, PiEvent::ThinkingDelta { delta }).await?;
                                 }
                                 AssistantMessageEvent::ThinkingEnd { .. } => {
-                                    tx.send(PiEvent::ThinkingEnd).await.ok();
+                                    send_event(tx, PiEvent::ThinkingEnd).await?;
                                 }
                                 AssistantMessageEvent::TextDelta { delta, .. } => {
                                     accumulated_text.push_str(&delta);
                                     turn.push_delta(&delta);
-                                    tx.send(PiEvent::TextDelta { delta }).await.ok();
+                                    send_event(tx, PiEvent::TextDelta { delta }).await?;
                                 }
                                 AssistantMessageEvent::ToolStart { tool_name, tool_call_id, .. } => {
                                     let name = tool_name.unwrap_or_else(|| "unknown".into());
                                     let id = tool_call_id.unwrap_or_else(|| "unknown".into());
-                                    tx.send(PiEvent::ToolStart {
+                                    send_event(tx, PiEvent::ToolStart {
                                         tool_name: name,
                                         tool_call_id: id,
                                         summary: None,
-                                    }).await.ok();
+                                    }).await?;
                                 }
                                 AssistantMessageEvent::ToolEnd { tool_call_id, .. } => {
                                     let id = tool_call_id.unwrap_or_else(|| "unknown".into());
-                                    tx.send(PiEvent::ToolEnd {
+                                    send_event(tx, PiEvent::ToolEnd {
                                         tool_call_id: id,
                                         is_error: None,
                                         duration_ms: None,
-                                    }).await.ok();
+                                    }).await?;
                                 }
                                 _ => {
                                     // thinking_start, thinking_end, text_start, text_end,
@@ -555,47 +561,47 @@ impl CliSession {
                                 }
                             }
                             let text = turn.finish();
-                            tx.send(PiEvent::TurnEnd { text }).await.ok();
+                            send_event(tx, PiEvent::TurnEnd { text }).await?;
                         }
                         JsonEvent::TurnStart => {
                             turn.start();
-                            tx.send(PiEvent::TurnStart).await.ok();
+                            send_event(tx, PiEvent::TurnStart).await?;
                         }
                         JsonEvent::ToolExecutionStart { tool_call_id, tool_name, args } => {
                             let name = tool_name.unwrap_or_else(|| "unknown".into());
-                            tx.send(PiEvent::ToolStart {
+                            send_event(tx, PiEvent::ToolStart {
                                 summary: tool_summary(&name, args.as_ref()),
                                 tool_name: name,
                                 tool_call_id: tool_call_id.unwrap_or_else(|| "unknown".into()),
-                            }).await.ok();
+                            }).await?;
                         }
                         JsonEvent::ToolExecutionUpdate { tool_call_id, partial_result } => {
                             let id = tool_call_id.unwrap_or_else(|| "unknown".into());
                             if let Some(text) = partial_result.as_ref().and_then(tool_result_text)
                                 && let Some(output) = tool_outputs.update(&id, &text)
                             {
-                                tx.send(PiEvent::ToolOutput {
+                                send_event(tx, PiEvent::ToolOutput {
                                     tool_call_id: id,
                                     output,
                                     is_error: false,
-                                }).await.ok();
+                                }).await?;
                             }
                         }
                         JsonEvent::ToolExecutionEnd { tool_call_id, result, is_error, duration_ms } => {
                             let id = tool_call_id.unwrap_or_else(|| "unknown".into());
                             let final_text = result.as_ref().and_then(tool_result_text);
                             if let Some(output) = tool_outputs.finish(&id, final_text.as_deref()) {
-                                tx.send(PiEvent::ToolOutput {
+                                send_event(tx, PiEvent::ToolOutput {
                                     tool_call_id: id.clone(),
                                     output,
                                     is_error: is_error.unwrap_or(false),
-                                }).await.ok();
+                                }).await?;
                             }
-                            tx.send(PiEvent::ToolEnd {
+                            send_event(tx, PiEvent::ToolEnd {
                                 tool_call_id: id,
                                 is_error: Some(is_error.unwrap_or(false)),
                                 duration_ms,
-                            }).await.ok();
+                            }).await?;
                         }
                         JsonEvent::Session { .. }
                         | JsonEvent::AgentStart
@@ -643,12 +649,12 @@ impl CliSession {
             }
 
         // Send usage event
-        tx.send(PiEvent::Usage {
+        send_event(tx, PiEvent::Usage {
             tokens_in,
             tokens_out,
             cost,
             model: model_name,
-        }).await.ok();
+        }).await?;
 
         // The final message text wins: some providers stream no text deltas, and a
         // streamed message and its final copy always say the same thing.
@@ -659,7 +665,7 @@ impl CliSession {
         // Preserve the old fallback for a process that ends mid-turn. A real
         // turn_end has already cleared the active buffer, so it cannot duplicate.
         if let Some(text) = turn.finish_active() {
-            tx.send(PiEvent::TurnEnd { text }).await.ok();
+            send_event(tx, PiEvent::TurnEnd { text }).await?;
         }
 
         info!("streaming complete: text_len={} tokens_in={} tokens_out={}", answer_text.len(), tokens_in, tokens_out);

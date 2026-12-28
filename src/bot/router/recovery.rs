@@ -44,7 +44,7 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
                 Ok(())
             }
             .await;
-            control
+            if let Err(error) = control
                 .send(RouterControl::RecoveryFinished {
                     key: task_key,
                     generation,
@@ -52,7 +52,9 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
                     task,
                 })
                 .await
-                .ok();
+            {
+                warn!("cannot report recovery result to router: error={error}");
+            }
         }));
         self.recoveries.push(RetiringTask {
             key: key.clone(),

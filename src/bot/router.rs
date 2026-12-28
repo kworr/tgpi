@@ -205,11 +205,15 @@ impl<P: Send + 'static> RouterHandle<P> {
     }
 
     async fn emit(&self, status: ActorStatus) {
-        self.control.send(RouterControl::Status(status)).await.ok();
+        if let Err(error) = self.control.send(RouterControl::Status(status)).await {
+            warn!("cannot send actor status to router: error={error}");
+        }
     }
 
     async fn shutdown(&self) {
-        self.control.send(RouterControl::Shutdown).await.ok();
+        if let Err(error) = self.control.send(RouterControl::Shutdown).await {
+            warn!("cannot send shutdown to router: error={error}");
+        }
     }
 }
 
@@ -459,7 +463,9 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
         payload: P,
         ack: mpsc::Sender<Result<()>>,
     ) {
-        let _ = self.route_update_pending(key, payload, Some(ack));
+        if let Err(error) = self.route_update_pending(key, payload, Some(ack)) {
+            warn!("cannot route update: error={error}");
+        }
     }
 
     #[cfg(test)]
@@ -506,13 +512,21 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
             handle.failure = Some(reason.clone());
             let error = fail(reason);
             if let Some(ack) = ack {
-                ack.try_send(Err(error)).ok();
+                if let Err(send_error) = ack.try_send(Err(error)) {
+                    warn!(
+                        "cannot deliver routing error to requester: key={key:?} generation={generation} seq={seq} error={send_error}"
+                    );
+                }
                 return Ok(());
             }
             return Err(error);
         }
-        if let Some(ack) = ack {
-            ack.try_send(Ok(())).ok();
+        if let Some(ack) = ack
+            && let Err(send_error) = ack.try_send(Ok(()))
+        {
+            warn!(
+                "cannot acknowledge routed update: key={key:?} generation={generation} seq={seq} error={send_error}"
+            );
         }
         Ok(())
     }

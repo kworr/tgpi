@@ -477,15 +477,15 @@ impl Actor {
                     warn!("actor steering failed: error={error}");
                     if !self.ctx.is_stopped()
                         && let Some(message) = update_message(&update.payload)
-                    {
-                        transport::send_error(
+                        && let Err(report_error) = transport::send_error(
                             &self.bot,
                             tg::chat_id(message),
                             tg::thread_id(message),
                             &format!("❌ {error}"),
                         )
                         .await
-                        .ok();
+                    {
+                        warn!("failed to report steering error: error={report_error}");
                     }
                 }
             }
@@ -598,24 +598,28 @@ impl Actor {
         }
         match result {
             Ok(()) => {
-                transport::send_in(
+                if let Err(error) = transport::send_in(
                     &self.bot,
                     tg::chat_id(message),
                     tg::thread_id(message),
                     "🛑 Aborted.",
                 )
                 .await
-                .ok();
+                {
+                    warn!("failed to confirm abort: error={error}");
+                }
             }
             Err(error) => {
-                transport::send_error(
+                if let Err(report_error) = transport::send_error(
                     &self.bot,
                     tg::chat_id(message),
                     tg::thread_id(message),
                     &format!("❌ Abort failed: {error}"),
                 )
                 .await
-                .ok();
+                {
+                    warn!("failed to report abort error: error={report_error}");
+                }
             }
         }
     }
@@ -632,14 +636,16 @@ impl Actor {
             Command::Retry => "/retry",
             _ => return,
         };
-        transport::send_in(
+        if let Err(error) = transport::send_in(
             &self.bot,
             tg::chat_id(message),
             tg::thread_id(message),
             format!("⏳ Agent is busy. {name} is available when the run finishes."),
         )
         .await
-        .ok();
+        {
+            warn!("failed to report busy command: error={error}");
+        }
     }
 }
 

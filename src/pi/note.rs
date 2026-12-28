@@ -11,7 +11,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use log::info;
+use log::{info, warn};
 use serde_json::{Value, json};
 use stacked_errors::StackableErr;
 
@@ -33,7 +33,13 @@ pub fn append_abort_note(path: &Path) -> Result<bool> {
     // entry must not hide the aborted turn, and a new user message means the
     // next turn already started.
     let last_message = text.lines().rev().find_map(|line| {
-        let entry = serde_json::from_str::<Value>(line).ok()?;
+        let entry = match serde_json::from_str::<Value>(line) {
+            Ok(entry) => entry,
+            Err(error) => {
+                warn!("ignoring malformed session line: error={error}");
+                return None;
+            }
+        };
         (entry.get("type").and_then(Value::as_str) == Some("message")).then_some(entry)
     });
     let aborted = last_message

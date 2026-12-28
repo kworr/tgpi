@@ -690,13 +690,16 @@ pub async fn consume_filter_reply(bot: &Client, msg: &Message, state: &HandlerSt
     let models = match CliSession::list_models().await {
         Ok(models) => models,
         Err(e) => {
-            let _ = transport::send_in_html(
+            if let Err(send_error) = transport::send_in_html(
                 bot,
                 chat_id,
                 thread_id,
                 format!("❌ Could not list models: {}", escape_html(&e.to_string())),
             )
-            .await;
+            .await
+            {
+                warn!("failed to report model list error: error={send_error}");
+            }
             return true;
         }
     };
@@ -706,7 +709,7 @@ pub async fn consume_filter_reply(bot: &Client, msg: &Message, state: &HandlerSt
     drop(operation);
     if let Err(e) = result {
         warn!("failed to send model picker: error={e}");
-        let _ = transport::send_in_html(
+        if let Err(send_error) = transport::send_in_html(
             bot,
             chat_id,
             thread_id,
@@ -715,7 +718,10 @@ pub async fn consume_filter_reply(bot: &Client, msg: &Message, state: &HandlerSt
                 escape_html(&e.to_string())
             ),
         )
-        .await;
+        .await
+        {
+            warn!("failed to report model picker error: error={send_error}");
+        }
     }
     true
 }
@@ -923,7 +929,10 @@ async fn current_model(
             .model
             .clone()
             .unwrap_or_else(|| "default".to_string()),
-        Err(_) => "default".to_string(),
+        Err(error) => {
+            warn!("cannot read current model: error={error}");
+            "default".to_string()
+        }
     }
 }
 
@@ -1087,10 +1096,13 @@ async fn expire_picker_callback(
 
 /// Acknowledge a callback without displaying a toast.
 async fn answer_silent(bot: &Client, query: &CallbackQuery) {
-    let _ = bot
+    if let Err(error) = bot
         .execute(AnswerCallbackQuery::new(query.id.clone()))
         .await
-        .map(|_: bool| ());
+        .map(|_: bool| ())
+    {
+        warn!("failed to acknowledge callback query: error={error}");
+    }
 }
 
 /// Accessible picker taps report their result.

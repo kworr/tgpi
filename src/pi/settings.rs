@@ -3,6 +3,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use log::warn;
 use serde_json::{Map, Value};
 use smol::io::AsyncWriteExt;
 
@@ -93,7 +94,14 @@ impl SettingsLock {
 
 impl Drop for SettingsLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir(&self.dir);
+        if let Err(error) = std::fs::remove_dir(&self.dir)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(
+                "cannot release settings lock: path={} error={error}",
+                self.dir.display()
+            );
+        }
     }
 }
 
@@ -177,7 +185,11 @@ where
         std::process::id(),
         TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    let existing = smol::fs::metadata(path).await.ok();
+    let existing = match smol::fs::metadata(path).await {
+        Ok(metadata) => Some(metadata),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).stack(),
+    };
     let mut options = smol::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -193,24 +205,35 @@ where
     .await;
     drop(file);
     if let Err(error) = written {
-        let _ = smol::fs::remove_file(&tmp).await;
+        remove_temp_file(&tmp).await;
         return Err(error).stack();
     }
     if let Some(metadata) = existing
         && let Err(error) = smol::fs::set_permissions(&tmp, metadata.permissions()).await
     {
-        let _ = smol::fs::remove_file(&tmp).await;
+        remove_temp_file(&tmp).await;
         return Err(error).stack();
     }
     if let Err(error) = before_rename(&tmp) {
-        let _ = smol::fs::remove_file(&tmp).await;
+        remove_temp_file(&tmp).await;
         return Err(error);
     }
     if let Err(error) = smol::fs::rename(&tmp, path).await {
-        let _ = smol::fs::remove_file(&tmp).await;
+        remove_temp_file(&tmp).await;
         return Err(error).stack();
     }
     Ok(())
+}
+
+async fn remove_temp_file(path: &Path) {
+    if let Err(error) = smol::fs::remove_file(path).await
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        warn!(
+            "cannot remove settings temp file: path={} error={error}",
+            path.display()
+        );
+    }
 }
 
 pub(crate) async fn write_default_to(

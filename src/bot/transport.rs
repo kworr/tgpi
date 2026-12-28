@@ -743,7 +743,7 @@ mod tests {
             let error = send_rich(&bot, 1, None, "hi", &[])
                 .await
                 .expect_err("rate limit must propagate");
-            let _ = server.await;
+            drop(server.await);
             assert_eq!(retry_after(error).expect("retry delay"), 7);
 
             let (address, server) = spawn_rich_error_server(
@@ -754,7 +754,7 @@ mod tests {
             let error = send_rich(&bot, 1, None, "hi", &[])
                 .await
                 .expect_err("rate limit must propagate");
-            let _ = server.await;
+            drop(server.await);
             assert_eq!(retry_after(error).expect("retry delay"), 1);
 
             let (address, server) = spawn_rich_error_server(
@@ -765,7 +765,7 @@ mod tests {
             let error = send_rich(&bot, 1, None, "hi", &[])
                 .await
                 .expect_err("size error must propagate");
-            let _ = server.await;
+            drop(server.await);
             assert!(is_message_too_long(&error));
             let error = retry_after(error).expect_err("size error is not a rate limit");
             assert!(error.to_string().contains("MESSAGE_TOO_LONG"), "{error}");
@@ -778,7 +778,7 @@ mod tests {
             let error = send_rich(&bot, 1, None, "hi", &[])
                 .await
                 .expect_err("rich size error must propagate");
-            let _ = server.await;
+            drop(server.await);
             assert!(is_message_too_long(&error));
         }));
     }

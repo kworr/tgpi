@@ -350,7 +350,10 @@ mod tests {
             let (done_tx, done_rx) = mpsc::bounded(1);
             let task = smol::spawn(async move {
                 let submitted = other.cancel();
-                done_tx.send(submitted).await.ok();
+                done_tx
+                    .send(submitted)
+                    .await
+                    .expect("send cancel result");
             });
 
             smol::Timer::after(Duration::from_millis(20)).await;

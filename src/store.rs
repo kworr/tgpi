@@ -142,7 +142,13 @@ impl ChatStore {
     /// State of one chat, if it has any.
     pub async fn get(&self, key: &str) -> Option<ChatState> {
         let conn = self.conn.lock().await;
-        chat_by_key(&conn, key).await.ok().flatten()
+        match chat_by_key(&conn, key).await {
+            Ok(chat) => chat,
+            Err(error) => {
+                warn!("cannot read chat state: key={key} error={error}");
+                None
+            }
+        }
     }
 
     /// Whether another chat already owns this session path.
@@ -163,17 +169,26 @@ impl ChatStore {
     /// The chat whose status message is `message_id`, if any.
     pub async fn status_owner(&self, message_id: i64) -> Option<ChatState> {
         let conn = self.conn.lock().await;
-        let key = text_scalar(
+        let key = match text_scalar(
             &conn,
             "SELECT key FROM chats WHERE status_message_id = ?1 LIMIT 1",
             (message_id,),
         )
         .await
-        .ok()
-        .flatten();
-        match key {
-            Some(key) => chat_by_key(&conn, &key).await.ok().flatten(),
-            None => None,
+        {
+            Ok(key) => key,
+            Err(error) => {
+                warn!("cannot find status message owner: message_id={message_id} error={error}");
+                return None;
+            }
+        };
+        let key = key?;
+        match chat_by_key(&conn, &key).await {
+            Ok(chat) => chat,
+            Err(error) => {
+                warn!("cannot read status owner chat: key={key} error={error}");
+                None
+            }
         }
     }
 
@@ -223,11 +238,14 @@ impl ChatStore {
     pub fn session_count(&self) -> i64 {
         smol::block_on(async {
             let conn = self.conn.lock().await;
-            scalar(&conn, "SELECT count(*) FROM sessions", ())
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or(0)
+            match scalar(&conn, "SELECT count(*) FROM sessions", ()).await {
+                Ok(Some(count)) => count,
+                Ok(None) => 0,
+                Err(error) => {
+                    warn!("cannot count sessions: error={error}");
+                    0
+                }
+            }
         })
     }
 
@@ -260,7 +278,14 @@ impl ChatStore {
             // Every prompt appends to the session file, so its modification time is the
             // real last use. A row stamped before the file was written (for example while
             // status updates were off) must not authorize deleting a live transcript.
-            if let Some(stamp) = file_stamp(session_path)
+            let stamp = match file_stamp(session_path) {
+                Ok(stamp) => stamp,
+                Err(error) => {
+                    warn!("cannot read expired session timestamp: path={path} error={error}");
+                    continue;
+                }
+            };
+            if let Some(stamp) = stamp
                 && stamp >= cutoff
             {
                 if let Err(e) = record_session(&conn, session_path, stamp).await {
@@ -290,29 +315,64 @@ impl ChatStore {
     fn import_sessions(&self) {
         let entries = match std::fs::read_dir(&self.sessions_root) {
             Ok(entries) => entries,
-            Err(_) => return,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return,
+            Err(error) => {
+                warn!(
+                    "cannot scan sessions directory: path={} error={error}",
+                    self.sessions_root.display()
+                );
+                return;
+            }
         };
         let mut imported = 0;
         smol::block_on(async {
             let conn = self.conn.lock().await;
-            for entry in entries.flatten() {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        warn!(
+                            "cannot read sessions directory entry: path={} error={error}",
+                            self.sessions_root.display()
+                        );
+                        continue;
+                    }
+                };
                 let path = entry.path().join("session.jsonl");
                 if !path.is_file() {
                     continue;
                 }
-                let known = scalar(
+                let known = match scalar(
                     &conn,
                     "SELECT count(*) FROM sessions WHERE path = ?1",
                     (path.to_string_lossy().to_string(),),
                 )
                 .await
-                .ok()
-                .flatten()
-                .unwrap_or(0);
+                {
+                    Ok(Some(count)) => count,
+                    Ok(None) => 0,
+                    Err(error) => {
+                        warn!(
+                            "cannot check recorded session: path={} error={error}",
+                            path.display()
+                        );
+                        continue;
+                    }
+                };
                 if known > 0 {
                     continue;
                 }
-                let stamp = file_stamp(&path).unwrap_or_else(now_secs);
+                let stamp = match file_stamp(&path) {
+                    Ok(Some(stamp)) => stamp,
+                    Ok(None) => now_secs(),
+                    Err(error) => {
+                        warn!(
+                            "cannot read session timestamp: path={} error={error}",
+                            path.display()
+                        );
+                        now_secs()
+                    }
+                };
                 match insert_session(&conn, &path, stamp).await {
                     Ok(()) => imported += 1,
                     Err(e) => warn!(
@@ -339,12 +399,19 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn file_stamp(path: &Path) -> Option<i64> {
-    std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|modified| modified.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs() as i64)
+fn file_stamp(path: &Path) -> Result<Option<i64>> {
+    let metadata = match std::fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).stack_err("cannot read session metadata"),
+    };
+    let modified = metadata
+        .modified()
+        .stack_err("cannot read session modification time")?;
+    let stamp = modified
+        .duration_since(UNIX_EPOCH)
+        .stack_err("session modification time precedes Unix epoch")?;
+    Ok(Some(stamp.as_secs() as i64))
 }
 
 /// Whether two paths point at the same existing file, falling back to lexical equality.
@@ -455,7 +522,17 @@ fn remove_session_files(path: &Path) -> Result<()> {
     let Some(dir) = path.parent() else {
         return Ok(());
     };
-    let empty = std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none());
+    let empty = match std::fs::read_dir(dir) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => {
+            warn!(
+                "cannot inspect expired session directory: path={} error={error}",
+                dir.display()
+            );
+            false
+        }
+    };
     if !empty {
         return Ok(());
     }

@@ -4,9 +4,20 @@
 //! conversation it belongs to, and what it carries — and tgbot spreads those
 //! over `sender`, `chat`/`message_thread_id` and the `MessageData` enum.
 
+use log::warn;
 use tgbot::types::{
     CallbackQuery, Chat, MaybeInaccessibleMessage, Message, MessageData, MessageSender,
 };
+
+fn telegram_id_to_u64(id: i64, source: &str) -> Option<u64> {
+    match u64::try_from(id) {
+        Ok(id) => Some(id),
+        Err(error) => {
+            warn!("invalid Telegram ID from {source}: id={id} error={error}");
+            None
+        }
+    }
+}
 
 /// Chat id of the message.
 pub fn chat_id(msg: &Message) -> i64 {
@@ -37,7 +48,7 @@ pub fn user_id(msg: &Message) -> Option<i64> {
 pub fn sender_user_id(msg: &Message) -> Option<u64> {
     match &msg.sender {
         MessageSender::User(user) if !user.is_bot => {
-            u64::try_from(i64::from(user.id)).ok()
+            telegram_id_to_u64(i64::from(user.id), "message sender")
         }
         _ => None,
     }
@@ -50,9 +61,10 @@ pub fn sender_user_id(msg: &Message) -> Option<u64> {
 pub fn message_sender_allowed(msg: &Message, allowed_ids: &[u64], service: bool) -> bool {
     match &msg.sender {
         MessageSender::User(user) if user.is_bot => service,
-        MessageSender::User(user) => u64::try_from(i64::from(user.id))
-            .ok()
-            .is_some_and(|id| allowed_ids.contains(&id)),
+        MessageSender::User(user) => {
+            telegram_id_to_u64(i64::from(user.id), "message sender")
+                .is_some_and(|id| allowed_ids.contains(&id))
+        }
         MessageSender::Chat(_) => false,
         MessageSender::Unknown => service,
     }
@@ -63,8 +75,7 @@ pub fn callback_sender_allowed(query: &CallbackQuery, allowed_ids: &[u64]) -> bo
     if query.from.is_bot {
         return false;
     }
-    u64::try_from(i64::from(query.from.id))
-        .ok()
+    telegram_id_to_u64(i64::from(query.from.id), "callback sender")
         .is_some_and(|id| allowed_ids.contains(&id))
 }
 

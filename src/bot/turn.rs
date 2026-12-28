@@ -1852,11 +1852,13 @@ mod tests {
             let (tx, rx) = mpsc::unbounded();
             let block = "a".repeat(500);
             for _ in 0..3 {
-                let _ = tx.try_send(TurnUpdate::Thinking(block.clone()));
+                tx.try_send(TurnUpdate::Thinking(block.clone()))
+                    .expect("enqueue thinking update");
             }
-            let _ = tx.try_send(TurnUpdate::Finish {
+            tx.try_send(TurnUpdate::Finish {
                 fallback_text: String::new(),
-            });
+            })
+            .expect("enqueue finish update");
             drop(tx);
             printer.run(rx).await.expect("printer");
 
@@ -1897,10 +1899,12 @@ mod tests {
             let bot = transport::client(http, "token").with_host(format!("http://{address}"));
             let printer = TurnPrinter::new(bot, 1, None, ToolVerbosity::Summary);
             let (tx, rx) = mpsc::unbounded();
-            let _ = tx.try_send(TurnUpdate::Thinking("hi".to_string()));
-            let _ = tx.try_send(TurnUpdate::Finish {
+            tx.try_send(TurnUpdate::Thinking("hi".to_string()))
+                .expect("enqueue thinking update");
+            tx.try_send(TurnUpdate::Finish {
                 fallback_text: String::new(),
-            });
+            })
+            .expect("enqueue finish update");
             drop(tx);
             let error = printer
                 .run(rx)

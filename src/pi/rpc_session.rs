@@ -209,7 +209,7 @@ impl RpcSession {
                         }
                         if settled {
                             if let Some(event) = mapper.finish() {
-                                tx.send(event).await.ok();
+                                send_event(tx, event).await?;
                             }
                             return mapper.into_result();
                         }
@@ -257,13 +257,19 @@ impl RpcSession {
     }
 }
 
+async fn send_event(tx: &mpsc::Sender<PiEvent>, event: PiEvent) -> Result<()> {
+    tx.send(event)
+        .await
+        .map_err(|_| pi_session("pi event receiver stopped"))
+}
+
 async fn send_mapped(
     mapper: &mut EventMapper,
     record: Value,
     tx: &mpsc::Sender<PiEvent>,
 ) -> Result<()> {
     for event in mapper.map(record)? {
-        tx.send(event).await.ok();
+        send_event(tx, event).await?;
     }
     Ok(())
 }

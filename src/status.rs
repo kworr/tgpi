@@ -13,6 +13,7 @@
 
 use std::path::{Path, PathBuf};
 
+use log::warn;
 use serde_json::Value;
 
 use crate::paths;
@@ -350,8 +351,27 @@ pub fn auto_compact_enabled(workspace: &Path) -> bool {
 }
 
 fn read_json_object(path: &Path) -> Option<Value> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let value: Value = serde_json::from_str(&text).ok()?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            warn!(
+                "cannot read settings file for auto-compaction: path={} error={error}",
+                path.display()
+            );
+            return None;
+        }
+    };
+    let value: Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(error) => {
+            warn!(
+                "cannot parse settings file for auto-compaction: path={} error={error}",
+                path.display()
+            );
+            return None;
+        }
+    };
     value.is_object().then_some(value)
 }
 

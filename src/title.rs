@@ -26,7 +26,17 @@ const TITLE_LIMIT: usize = 60;
 /// Blocking: reads and appends to the session file. Call it from `smol::unblock`.
 /// Failures are logged and leave the session unnamed; they never fail the turn.
 pub fn auto_title(path: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(path).ok()?;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            warn!(
+                "cannot read session for auto-naming: path={} error={error}",
+                path.display()
+            );
+            return None;
+        }
+    };
     let (named, prompt) = scan(&text);
     if named {
         return None;

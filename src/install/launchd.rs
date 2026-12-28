@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use log::warn;
 use stacked_errors::StackableErr;
 
 use crate::error::{Result, fail};
@@ -96,11 +97,17 @@ pub fn uninstall() -> Result<()> {
     let plist_path = installed_plist_path();
 
     if plist_path.exists() {
-        // Unload first (ignore errors if already unloaded)
-        let _ = std::process::Command::new("launchctl")
+        let status = std::process::Command::new("launchctl")
             .args(["unload", "-w"])
             .arg(&plist_path)
-            .status();
+            .status()
+            .stack_err("failed to run launchctl")?;
+        if !status.success() {
+            warn!(
+                "launchctl unload failed while uninstalling: path={} status={status}",
+                plist_path.display()
+            );
+        }
 
         std::fs::remove_file(&plist_path).stack_err("failed to remove plist")?;
     }

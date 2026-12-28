@@ -1,3 +1,4 @@
+use log::warn;
 use smol::lock::{Mutex, RwLock};
 use std::collections::HashMap;
 use std::future::Future;
@@ -256,7 +257,9 @@ impl SessionRegistry {
         }
         .await;
         if let Err(error) = result {
-            session.dispose().await.ok();
+            if let Err(dispose_error) = session.dispose().await {
+                warn!("failed to dispose session after setup error: error={dispose_error}");
+            }
             return Err(error);
         }
         if let Some(reservation) = reservation {
@@ -304,7 +307,9 @@ impl SessionRegistry {
             })
             .await
         {
-            session.dispose().await.ok();
+            if let Err(dispose_error) = session.dispose().await {
+                warn!("failed to dispose session after binding save error: error={dispose_error}");
+            }
             return Err(error);
         }
         let old = self
@@ -313,8 +318,10 @@ impl SessionRegistry {
             .await
             .sessions
             .insert(ctx.clone(), session.clone());
-        if let Some(old) = old {
-            old.dispose().await.ok();
+        if let Some(old) = old
+            && let Err(error) = old.dispose().await
+        {
+            warn!("failed to dispose replaced session: error={error}");
         }
         Ok(session)
     }
@@ -776,8 +783,8 @@ mod tests {
             let dir = factory_dir.clone();
             Box::pin(async move {
                 if ctx.chat_id == 1 {
-                    entered_tx.try_send(()).ok();
-                    release_rx.recv().await.ok();
+                    entered_tx.try_send(()).expect("signal entered");
+                    release_rx.recv().await.expect("wait for release");
                 }
                 let session_path = dir.join(format!("session-{}.jsonl", ctx.chat_id));
                 std::fs::write(&session_path, "").expect("write session");
@@ -816,7 +823,7 @@ mod tests {
                 },
             )
             .await;
-            release_tx.try_send(()).ok();
+            release_tx.try_send(()).expect("release first creation");
             first.await.expect("first session");
 
             assert!(

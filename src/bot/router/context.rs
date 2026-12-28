@@ -12,7 +12,9 @@ impl<P: Send + 'static> ActorContext<P> {
     /// Signal the owning actor to drop its current work and exit.
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::Relaxed);
-        self.stop_tx.try_send(()).ok();
+        if let Err(error) = self.stop_tx.try_send(()) {
+            log::debug!("cannot queue actor stop signal: error={error}");
+        }
     }
 
     /// Wait until Router requests actor termination.
@@ -21,7 +23,9 @@ impl<P: Send + 'static> ActorContext<P> {
         if self.is_stopped() {
             return;
         }
-        self.stop_rx.recv().await.ok();
+        if let Err(error) = self.stop_rx.recv().await {
+            log::debug!("actor stop channel closed: error={error}");
+        }
     }
 
     pub fn is_stopped(&self) -> bool {

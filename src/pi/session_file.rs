@@ -5,6 +5,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use log::warn;
 use serde_json::Value;
 
 /// Id of the last entry, the leaf a new entry must be a child of.
@@ -12,7 +13,13 @@ use serde_json::Value;
 /// The `session` header is not an entry, so it never becomes the parent.
 pub fn last_entry_id(text: &str) -> Option<String> {
     text.lines().rev().find_map(|line| {
-        let value = serde_json::from_str::<Value>(line).ok()?;
+        let value = match serde_json::from_str::<Value>(line) {
+            Ok(value) => value,
+            Err(error) => {
+                warn!("ignoring malformed session line: error={error}");
+                return None;
+            }
+        };
         if value.get("type").and_then(Value::as_str) == Some("session") {
             return None;
         }

@@ -25,6 +25,12 @@ const STDERR_GRACE: Duration = Duration::from_millis(500);
 
 type Pending = mpsc::Sender<Result<Value>>;
 
+fn signal_kill(kill: &mpsc::Sender<()>, context: &str) {
+    if let Err(error) = kill.try_send(()) {
+        warn!("cannot signal pi RPC child kill ({context}): error={error:?}");
+    }
+}
+
 struct WriteState {
     state: AtomicU8,
 }
@@ -48,12 +54,15 @@ impl WriteState {
     }
 
     fn finish(&self) {
-        self.state
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| match state {
-                Self::WRITING | Self::WRITING_CANCELLED => Some(Self::WRITTEN),
-                _ => None,
-            })
-            .ok();
+        if let Err(state) =
+            self.state
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |state| match state {
+                    Self::WRITING | Self::WRITING_CANCELLED => Some(Self::WRITTEN),
+                    _ => None,
+                })
+        {
+            warn!("unexpected RPC write state after successful write: state={state}");
+        }
     }
 
     /// Cancel before write when possible. Return true only when a partial write
@@ -105,12 +114,14 @@ async fn write_requests(
                 state,
             } => {
                 if !state.start() {
-                    result
+                    if let Err(error) = result
                         .send(Err(pi_process(
                             "pi RPC request cancelled before write".to_string(),
                         )))
                         .await
-                        .ok();
+                    {
+                        log::debug!("RPC request waiter dropped before cancellation: error={error}");
+                    }
                     continue;
                 }
                 let outcome = async {
@@ -127,14 +138,18 @@ async fn write_requests(
                     }),
                 ));
                 let failed = outcome.is_err();
-                result.send(outcome).await.ok();
+                if let Err(error) = result.send(outcome).await {
+                    warn!("RPC request waiter dropped before write result: error={error}");
+                }
                 if failed {
                     return;
                 }
             }
             WriterCommand::Stop { result } => {
                 drop(stdin);
-                result.send(()).await.ok();
+                if let Err(error) = result.send(()).await {
+                    warn!("RPC stop waiter dropped before acknowledgement: error={error}");
+                }
                 return;
             }
         }
@@ -158,8 +173,10 @@ impl Shared {
                 .get("id")
                 .and_then(Value::as_str)
                 .and_then(|id| lock(&self.pending).remove(id));
-            if let Some(pending) = pending {
-                pending.try_send(Ok(record)).ok();
+            if let Some(pending) = pending
+                && let Err(error) = pending.try_send(Ok(record))
+            {
+                log::debug!("RPC response receiver dropped before delivery: error={error:?}");
             }
             // A response without a live request is late. Never expose it as an event.
             return;
@@ -178,7 +195,9 @@ impl Shared {
 
     fn fail_pending(&self, message: &str) {
         for (_, pending) in lock(&self.pending).drain() {
-            pending.try_send(Err(pi_process(message.to_string()))).ok();
+            if let Err(error) = pending.try_send(Err(pi_process(message.to_string()))) {
+                log::debug!("RPC failure receiver dropped before delivery: error={error:?}");
+            }
         }
     }
 
@@ -210,7 +229,9 @@ impl Shared {
 
     fn notify_exit(&self) {
         for listener in lock(&self.exit_listeners).drain(..) {
-            listener.try_send(()).ok();
+            if let Err(error) = listener.try_send(()) {
+                log::debug!("RPC exit listener dropped before notification: error={error:?}");
+            }
         }
     }
 }
@@ -249,7 +270,7 @@ impl Drop for PendingRequest {
         if self.write_state.cancel() {
             // Only our own child can have a partial line. Queued and fully
             // written requests never kill the shared process.
-            self.kill.try_send(()).ok();
+            signal_kill(&self.kill, "cancelled request");
         }
         lock(&self.shared.pending).remove(&self.id);
     }
@@ -532,19 +553,19 @@ impl RpcClient {
     pub async fn stop(&self) {
         let _stop = self.stop_lock.lock().await;
         let (stopped, wait_stopped) = mpsc::bounded(1);
-        if self
-            .writer
-            .try_send(WriterCommand::Stop { result: stopped })
-            .is_ok()
-        {
-            let acknowledged = smol::future::or(async { Some(wait_stopped.recv().await) }, async {
-                smol::Timer::after(STOP_GRACE).await;
-                None
-            })
-            .await;
-            if acknowledged.is_none() {
-                self.kill.try_send(()).ok();
+        match self.writer.try_send(WriterCommand::Stop { result: stopped }) {
+            Ok(()) => {
+                let acknowledged =
+                    smol::future::or(async { Some(wait_stopped.recv().await) }, async {
+                        smol::Timer::after(STOP_GRACE).await;
+                        None
+                    })
+                    .await;
+                if acknowledged.is_none() {
+                    signal_kill(&self.kill, "writer stop timeout");
+                }
             }
+            Err(error) => warn!("cannot stop pi RPC writer: error={error:?}"),
         }
         let exited = smol::future::or(async { Some(self.wait_exit().await) }, async {
             smol::Timer::after(STOP_GRACE).await;
@@ -552,8 +573,10 @@ impl RpcClient {
         })
         .await;
         if exited.is_none() {
-            self.kill.try_send(()).ok();
-            self.wait_exit().await.ok();
+            signal_kill(&self.kill, "stop timeout");
+            if let Err(error) = self.wait_exit().await {
+                warn!("pi RPC exit notification failed after stop: error={error}");
+            }
         }
 
         let tasks = std::mem::take(&mut *lock(&self.tasks));
@@ -579,7 +602,7 @@ impl RpcClient {
 impl Drop for RpcClient {
     fn drop(&mut self) {
         if Arc::strong_count(&self.owners) == 1 {
-            self.kill.try_send(()).ok();
+            signal_kill(&self.kill, "client drop");
             // Task handles cancel on drop. Let the wait task consume the kill
             // signal, reap the child, and publish the confirmed exit status.
             for task in lock(&self.tasks).drain(..) {
@@ -646,7 +669,9 @@ async fn read_stderr(mut stderr: ChildStderr, shared: Arc<Shared>, done: mpsc::S
             }
         }
     }
-    done.try_send(()).ok();
+    if let Err(error) = done.try_send(()) {
+        log::debug!("RPC stderr completion receiver dropped: error={error:?}");
+    }
 }
 
 async fn wait_for_exit(
@@ -656,7 +681,9 @@ async fn wait_for_exit(
     shared: Arc<Shared>,
 ) {
     let first = smol::future::or(async { Some(child.status().await) }, async {
-        kill.recv().await.ok();
+        if let Err(error) = kill.recv().await {
+            warn!("pi RPC kill channel closed before child exit: error={error}");
+        }
         None
     })
     .await;
@@ -667,11 +694,16 @@ async fn wait_for_exit(
             Err(error) => Err(error),
         },
     };
-    let _ = smol::future::or(async { Some(stderr_done.recv().await) }, async {
+    match smol::future::or(async { Some(stderr_done.recv().await) }, async {
         smol::Timer::after(STDERR_GRACE).await;
         None
     })
-    .await;
+    .await
+    {
+        Some(Ok(())) => {}
+        Some(Err(error)) => warn!("pi RPC stderr reader did not signal completion: error={error}"),
+        None => warn!("timed out waiting for pi RPC stderr reader"),
+    }
     let message = exit_message(status, &shared.stderr());
     *lock(&shared.exit_error) = Some(message.clone());
     shared.fail(message);

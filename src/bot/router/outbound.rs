@@ -2,7 +2,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use async_compat::Compat;
-use log::error;
+use log::{error, warn};
 use serde_json::Value;
 use smol::channel as mpsc;
 
@@ -124,7 +124,9 @@ impl OutboundWorker {
     }
 
     pub(super) async fn shutdown(self) {
-        let _ = self.send(OutboundControl::Shutdown);
+        if self.send(OutboundControl::Shutdown).is_some() {
+            warn!("cannot queue outbound shutdown control: worker is stopped");
+        }
         reap_task(self.task).await;
     }
 }
@@ -184,12 +186,16 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
             .outbound
             .entry(key.clone())
             .or_insert_with(OutboundWorker::spawn);
-        let _ = worker.send(OutboundControl::Barrier(generation));
+        if worker.send(OutboundControl::Barrier(generation)).is_some() {
+            warn!("cannot queue outbound barrier: generation={generation} worker is stopped");
+        }
     }
 
     pub(super) fn retire_outbound(&self, key: &ConversationKey, generation: u64) {
-        if let Some(worker) = self.outbound.get(key) {
-            let _ = worker.send(OutboundControl::Retire(generation));
+        if let Some(worker) = self.outbound.get(key)
+            && worker.send(OutboundControl::Retire(generation)).is_some()
+        {
+            warn!("cannot retire outbound worker: generation={generation} worker is stopped");
         }
     }
 

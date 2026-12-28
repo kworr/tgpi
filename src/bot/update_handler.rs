@@ -319,7 +319,13 @@ impl BotHandler {
     }
 
     async fn reject_message(&self, message: &Message) {
-        let key = conversation_key(&message.chat, tg::thread_id(message)).ok();
+        let key = match conversation_key(&message.chat, tg::thread_id(message)) {
+            Ok(key) => Some(key),
+            Err(error) => {
+                warn!("rejecting unauthorized message without a conversation key: error={error}");
+                None
+            }
+        };
         let bot = self.tg.clone();
         let chat_id = tg::chat_id(message);
         let thread_id = tg::thread_id(message);
@@ -637,7 +643,10 @@ mod tests {
                     async move {
                         while let Ok(update) = rx.recv().await {
                             if matches!(update.payload, BotUpdate::InitializeSession) {
-                                initialized_tx.send(ctx.key().clone()).await.ok();
+                                initialized_tx
+                                    .send(ctx.key().clone())
+                                    .await
+                                    .expect("send initialized session");
                             }
                         }
                     }
@@ -649,10 +658,20 @@ mod tests {
                 .await
                 .expect("create and route topic");
 
-            let key = smol::future::or(async { initialized_rx.recv().await.ok() }, async {
-                smol::Timer::after(std::time::Duration::from_secs(1)).await;
-                None
-            })
+            let key = smol::future::or(
+                async {
+                    Some(
+                        initialized_rx
+                            .recv()
+                            .await
+                            .expect("receive initialized session"),
+                    )
+                },
+                async {
+                    smol::Timer::after(std::time::Duration::from_secs(1)).await;
+                    None
+                },
+            )
             .await
             .expect("InitializeSession reached new actor");
             assert_eq!(key.chat_id(), 10);
