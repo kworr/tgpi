@@ -460,10 +460,13 @@ impl PiSession for RpcSession {
 
     async fn abort(&self) -> Result<()> {
         let mut records = self.client.subscribe();
-        let streaming = self.client.get_state().await?.is_streaming;
         self.client.abort().await?;
-        if !streaming {
+        let state = self.client.get_state().await;
+        if matches!(&state, Ok(state) if !state.is_streaming) {
             return Ok(());
+        }
+        if let Err(error) = state {
+            warn!("cannot confirm RPC state after abort; waiting for agent_settled: {error}");
         }
         collect_until_settled(&mut records, ABORT_CONFIRM_TIMEOUT)
             .await
@@ -804,6 +807,120 @@ mod tests {
             let log = std::fs::read_to_string(dir.path().join("rpc-commands.jsonl"))
                 .expect("command log");
             assert!(log.contains("\"type\":\"abort\""));
+        });
+    }
+
+    #[test]
+    fn process_exit_fails_turn_with_exit_message() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let body = r#"
+while IFS= read -r line; do
+    printf '%s\n' "$line" >> rpc-commands.jsonl
+    rest=${line#*\"id\":\"}
+    id=${rest%%\"*}
+    case "$line" in
+        *'"type":"set_steering_mode"'*)
+            printf '{"id":"%s","type":"response","command":"set_steering_mode","success":true}\n' "$id" ;;
+        *'"type":"get_state"'*)
+            printf '{"id":"%s","type":"response","command":"get_state","success":true,"data":{"sessionId":"session-1","sessionFile":"/tmp/session.jsonl","sessionName":"named","isStreaming":false,"model":{"id":"m","provider":"p"}}}\n' "$id" ;;
+        *'"type":"prompt"'*)
+            printf '{"id":"%s","type":"response","command":"prompt","success":true,"data":{"disposition":"started","agentInvoked":true}}\n' "$id"
+            exit 1 ;;
+        *)
+            printf '{"id":"%s","type":"response","success":false,"error":"unexpected command"}\n' "$id" ;;
+    esac
+done
+"#;
+        let program = adapter_script(dir.path(), "adapter-exit.sh", body);
+        smol::block_on(async {
+            let session = RpcSession::with_client(
+                RpcClientOptions {
+                    program,
+                    cwd: Some(dir.path().to_path_buf()),
+                    request_timeout: Duration::from_secs(1),
+                    ..RpcClientOptions::default()
+                },
+                SessionContext {
+                    chat_id: 1,
+                    message_thread_id: 20,
+                },
+                dir.path().to_path_buf(),
+                Duration::from_secs(5),
+                0,
+            )
+            .await
+            .expect("RPC session");
+
+            let (tx, _rx) = mpsc::unbounded();
+            let started = Instant::now();
+            let error = session
+                .prompt_streaming("hello", tx)
+                .await
+                .expect_err("process exit must fail the turn");
+            assert!(
+                error.to_string().contains("Agent process exited"),
+                "{error}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "turn waited for its timeout"
+            );
+            session.dispose().await.expect("dispose");
+        });
+    }
+
+    #[test]
+    fn abort_attempts_cancellation_when_state_query_fails() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let body = ADAPTER_RPC
+            .replace(
+                r#"        *'"type":"get_state"'*)
+            printf '{"id":"%s","type":"response","command":"get_state","success":true,"data":{"sessionId":"session-1","sessionFile":"/tmp/session.jsonl","sessionName":"named","isStreaming":false,"model":{"id":"m","provider":"p"}}}\n' "$id" ;;"#,
+                r#"        *'"type":"get_state"'*)
+            if [ -f abort-sent ]; then
+                printf '{"id":"%s","type":"response","command":"get_state","success":false,"error":"state unavailable"}\n' "$id"
+            else
+                printf '{"id":"%s","type":"response","command":"get_state","success":true,"data":{"sessionId":"session-1","sessionFile":"/tmp/session.jsonl","sessionName":"named","isStreaming":false,"model":{"id":"m","provider":"p"}}}\n' "$id"
+            fi ;;"#,
+            )
+            .replace(
+                r#"        *'"type":"abort"'*)
+            printf '{"id":"%s","type":"response","command":"abort","success":true}\n' "$id" ;;"#,
+                r#"        *'"type":"abort"'*)
+            printf '{"id":"%s","type":"response","command":"abort","success":true}\n' "$id"
+            : > abort-sent
+            printf '{"type":"agent_settled","aborted":true}\n' ;;"#,
+            );
+        assert!(body.contains("abort-sent"));
+        let program = adapter_script(dir.path(), "adapter-abort-state-error.sh", &body);
+        smol::block_on(async {
+            let session = RpcSession::with_client(
+                RpcClientOptions {
+                    program,
+                    cwd: Some(dir.path().to_path_buf()),
+                    request_timeout: Duration::from_secs(1),
+                    ..RpcClientOptions::default()
+                },
+                SessionContext {
+                    chat_id: 1,
+                    message_thread_id: 20,
+                },
+                dir.path().to_path_buf(),
+                Duration::from_secs(1),
+                0,
+            )
+            .await
+            .expect("RPC session");
+
+            session
+                .abort()
+                .await
+                .expect("abort despite the state query failure");
+            assert!(dir.path().join("abort-sent").exists());
+            let log = std::fs::read_to_string(dir.path().join("rpc-commands.jsonl"))
+                .expect("command log");
+            assert!(log.contains("\"type\":\"abort\""));
+            session.dispose().await.expect("dispose");
         });
     }
 

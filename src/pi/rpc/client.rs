@@ -675,6 +675,8 @@ async fn wait_for_exit(
     let message = exit_message(status, &shared.stderr());
     *lock(&shared.exit_error) = Some(message.clone());
     shared.fail(message);
+    // Drop the senders so waiting subscribers observe the closed event stream.
+    lock(&shared.listeners).clear();
     shared.notify_exit();
 }
 
