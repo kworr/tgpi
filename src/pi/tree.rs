@@ -159,10 +159,10 @@ fn extract_text_preview(msg: &EntryMessage) -> String {
 
 fn truncate(s: &str, max_len: usize) -> String {
     let s = s.trim();
-    if s.len() <= max_len {
+    if s.chars().count() <= max_len {
         s.to_string()
     } else {
-        format!("{}…", &s[..max_len])
+        format!("{}…", s.chars().take(max_len).collect::<String>())
     }
 }
 
@@ -360,6 +360,8 @@ mod tests {
     fn test_truncate() {
         assert_eq!(truncate("hello", 10), "hello");
         assert_eq!(truncate("hello world", 5), "hello…");
+        assert_eq!(truncate(&format!("{}é", "a".repeat(60)), 60), format!("{}…", "a".repeat(60)));
+        assert_eq!(truncate(&format!("{}é", "a".repeat(59)), 60), format!("{}é", "a".repeat(59)));
     }
 
     #[test]
