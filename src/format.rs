@@ -103,37 +103,6 @@ pub fn plain_from_html(html: &str) -> String {
     decode_entities(&TAG_RE.replace_all(html, ""))
 }
 
-/// Split raw text into chunks whose escaped form fits `limit` bytes, preferring
-/// a line break when there is one.
-pub(crate) fn split_escaped(text: &str, limit: usize) -> Vec<String> {
-    let mut chunks = Vec::new();
-    let mut start = 0;
-    while start < text.len() {
-        let mut escaped_len = 0;
-        let mut end = start;
-        let mut last_newline = None;
-        for (index, ch) in text[start..].char_indices() {
-            let escaped = escape_html(&ch.to_string()).len();
-            if escaped_len + escaped > limit && index > 0 {
-                break;
-            }
-            if ch == '\n' {
-                last_newline = Some(start + index + ch.len_utf8());
-            }
-            escaped_len += escaped;
-            end = start + index + ch.len_utf8();
-        }
-        if end < text.len()
-            && let Some(newline) = last_newline
-        {
-            end = newline;
-        }
-        chunks.push(text[start..end].to_string());
-        start = end;
-    }
-    chunks
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -166,11 +135,4 @@ mod tests {
         );
     }
 
-    #[test]
-    fn split_escaped_splits_on_newlines() {
-        let text = format!("{}\n{}", "a".repeat(10), "b".repeat(10));
-        let chunks = split_escaped(&text, 12);
-        assert_eq!(chunks[0], format!("{}\n", "a".repeat(10)));
-        assert_eq!(chunks[1], "b".repeat(10));
-    }
 }

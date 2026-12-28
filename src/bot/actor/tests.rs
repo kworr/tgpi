@@ -354,17 +354,12 @@ fn handler_state_clones_share_picker_and_search_state() {
             .picker_cache
             .insert(10, 99, Some(20), ModelPicker::default())
             .await;
-        state.picker_cache.retire(10, 99, Some(20)).await;
+        assert!(replacement.picker_cache.get(10, 99).await.is_some());
+        state.picker_cache.remove(10, 99).await;
+        assert!(replacement.picker_cache.get(10, 99).await.is_none());
         let key = "10::20".to_string();
         state.chat_state.begin_search_reply(&key).await;
 
-        assert!(
-            replacement
-                .picker_cache
-                .get(10, 99)
-                .await
-                .is_some_and(|picker| picker.retired)
-        );
         assert!(replacement.chat_state.has_search_reply(&key).await);
     });
 }

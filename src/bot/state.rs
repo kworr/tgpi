@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::conversation::{GENERAL_THREAD_ID, ThreadId};
+use crate::bot::transport::{ChatId, MessageId, ThreadId};
+use crate::conversation::GENERAL_THREAD_ID;
 use crate::pi::session::SessionContext;
 
 /// Key identifying a unique Telegram conversation context.
@@ -11,7 +12,9 @@ use crate::pi::session::SessionContext;
 pub type ChatKey = String;
 
 /// How long a search prompt waits for one user text message.
-const SEARCH_REPLY_TTL: Duration = Duration::from_secs(60 * 60);
+pub const SEARCH_REPLY_TTL: Duration = Duration::from_secs(60 * 60);
+/// How long the "Make this model default?" prompt stays in the chat.
+pub const DEFAULT_QUESTION_TTL: Duration = Duration::from_secs(5 * 60);
 
 /// Build a canonical chat key. Telegram adapters may still supply `None` for
 /// General; internal session contexts always contain a concrete thread ID.
@@ -43,9 +46,40 @@ pub struct BotChatState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchReplyToken(u64);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchPrompt {
+    pub chat_id: ChatId,
+    pub message_id: MessageId,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchReply {
+    pub prompt: Option<SearchPrompt>,
+    pub expired: bool,
+}
+
 #[derive(Debug)]
 struct SearchReplyWait {
     token: SearchReplyToken,
+    expires_at: Instant,
+    prompt: Option<SearchPrompt>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DefaultQuestionToken(u64);
+
+#[derive(Debug, Clone)]
+pub struct DefaultQuestion {
+    pub chat_id: ChatId,
+    pub message_id: MessageId,
+    pub thread_id: Option<ThreadId>,
+    pub model_id: String,
+    pub token: DefaultQuestionToken,
+}
+
+#[derive(Debug)]
+struct DefaultQuestionWait {
+    question: DefaultQuestion,
     expires_at: Instant,
 }
 
@@ -56,6 +90,9 @@ struct BotChatStateInner {
     /// Presence means WaitingForSearchReply; absence means Normal.
     search_waiting: HashMap<ChatKey, SearchReplyWait>,
     next_search_reply_token: u64,
+    /// At most one pending "Make this model default?" prompt per chat.
+    default_questions: HashMap<ChatId, DefaultQuestionWait>,
+    next_default_question_token: u64,
 }
 
 impl BotChatState {
@@ -68,55 +105,183 @@ impl BotChatState {
     /// Wait for one search reply in this chat and topic.
     pub async fn begin_search_reply(&self, key: &ChatKey) -> SearchReplyToken {
         let mut inner = self.inner.lock().await;
-        let now = Instant::now();
-        Self::purge_search_replies(&mut inner, now);
         inner.next_search_reply_token = inner.next_search_reply_token.wrapping_add(1);
         let token = SearchReplyToken(inner.next_search_reply_token);
         inner.search_waiting.insert(
             key.clone(),
             SearchReplyWait {
                 token,
-                expires_at: now + SEARCH_REPLY_TTL,
+                expires_at: Instant::now() + SEARCH_REPLY_TTL,
+                prompt: None,
             },
         );
         token
     }
 
+    /// Attach the sent prompt message to a live search wait.
+    pub async fn set_search_prompt(
+        &self,
+        key: &ChatKey,
+        token: SearchReplyToken,
+        chat_id: ChatId,
+        message_id: MessageId,
+    ) -> bool {
+        let mut inner = self.inner.lock().await;
+        let Some(wait) = inner.search_waiting.get_mut(key) else {
+            return false;
+        };
+        if wait.token != token {
+            return false;
+        }
+        wait.prompt = Some(SearchPrompt {
+            chat_id,
+            message_id,
+        });
+        true
+    }
+
     /// Check for a live search reply without consuming it.
     pub async fn has_search_reply(&self, key: &ChatKey) -> bool {
-        let mut inner = self.inner.lock().await;
-        Self::purge_search_replies(&mut inner, Instant::now());
-        inner.search_waiting.contains_key(key)
+        let inner = self.inner.lock().await;
+        inner
+            .search_waiting
+            .get(key)
+            .is_some_and(|wait| wait.expires_at > Instant::now())
     }
 
     /// Consume the pending search reply, if it has not expired.
-    pub async fn take_search_reply(&self, key: &ChatKey) -> bool {
+    pub async fn take_search_reply(&self, key: &ChatKey) -> Option<SearchReply> {
         let mut inner = self.inner.lock().await;
-        Self::purge_search_replies(&mut inner, Instant::now());
-        inner.search_waiting.remove(key).is_some()
+        let wait = inner.search_waiting.remove(key)?;
+        Some(SearchReply {
+            prompt: wait.prompt,
+            expired: wait.expires_at <= Instant::now(),
+        })
     }
 
     /// Leave search mode without consuming a reply.
-    pub async fn cancel_search_reply(&self, key: &ChatKey) {
-        self.inner.lock().await.search_waiting.remove(key);
+    pub async fn cancel_search_reply(&self, key: &ChatKey) -> Option<SearchPrompt> {
+        self.inner
+            .lock()
+            .await
+            .search_waiting
+            .remove(key)
+            .and_then(|wait| wait.prompt)
     }
 
-    /// Cancel a failed request without removing a newer request's wait.
-    pub async fn cancel_search_reply_if_owner(&self, key: &ChatKey, token: SearchReplyToken) {
+    /// Cancel a failed request or expire a timer without removing a newer wait.
+    pub async fn cancel_search_reply_if_owner(
+        &self,
+        key: &ChatKey,
+        token: SearchReplyToken,
+    ) -> Option<SearchPrompt> {
         let mut inner = self.inner.lock().await;
         if inner
             .search_waiting
             .get(key)
             .is_some_and(|wait| wait.token == token)
         {
-            inner.search_waiting.remove(key);
+            inner
+                .search_waiting
+                .remove(key)
+                .and_then(|wait| wait.prompt)
+        } else {
+            None
         }
     }
 
-    fn purge_search_replies(inner: &mut BotChatStateInner, now: Instant) {
-        inner
-            .search_waiting
-            .retain(|_, wait| wait.expires_at > now);
+    /// Store the single pending default-model question for a chat.
+    pub async fn set_default_question(
+        &self,
+        chat_id: ChatId,
+        message_id: MessageId,
+        thread_id: Option<ThreadId>,
+        model_id: String,
+    ) -> DefaultQuestionToken {
+        let mut inner = self.inner.lock().await;
+        inner.next_default_question_token = inner.next_default_question_token.wrapping_add(1);
+        let token = DefaultQuestionToken(inner.next_default_question_token);
+        inner.default_questions.insert(
+            chat_id,
+            DefaultQuestionWait {
+                question: DefaultQuestion {
+                    chat_id,
+                    message_id,
+                    thread_id,
+                    model_id,
+                    token,
+                },
+                expires_at: Instant::now() + DEFAULT_QUESTION_TTL,
+            },
+        );
+        token
+    }
+
+    /// Remove and return the pending question for a chat, if any.
+    pub async fn take_default_question(&self, chat_id: ChatId) -> Option<DefaultQuestion> {
+        self.inner
+            .lock()
+            .await
+            .default_questions
+            .remove(&chat_id)
+            .map(|wait| wait.question)
+    }
+
+    /// Consume the pending question only for its own callback message.
+    pub async fn take_default_question_for_message(
+        &self,
+        chat_id: ChatId,
+        message_id: MessageId,
+    ) -> Option<DefaultQuestion> {
+        let mut inner = self.inner.lock().await;
+        let matches = inner
+            .default_questions
+            .get(&chat_id)
+            .is_some_and(|wait| wait.question.message_id == message_id);
+        if !matches {
+            return None;
+        }
+        let wait = inner.default_questions.remove(&chat_id)?;
+        if wait.expires_at <= Instant::now() {
+            return None;
+        }
+        Some(wait.question)
+    }
+
+    /// Remove a pending question when its timer fires.
+    pub async fn expire_default_question(
+        &self,
+        chat_id: ChatId,
+        token: DefaultQuestionToken,
+    ) -> Option<DefaultQuestion> {
+        let mut inner = self.inner.lock().await;
+        if inner
+            .default_questions
+            .get(&chat_id)
+            .is_some_and(|wait| wait.question.token == token)
+        {
+            inner
+                .default_questions
+                .remove(&chat_id)
+                .map(|wait| wait.question)
+        } else {
+            None
+        }
+    }
+
+    /// Resolve the thread of a live default question for inaccessible callbacks.
+    pub async fn default_question_thread(
+        &self,
+        chat_id: ChatId,
+        message_id: MessageId,
+    ) -> Option<Option<ThreadId>> {
+        self.inner
+            .lock()
+            .await
+            .default_questions
+            .get(&chat_id)
+            .filter(|wait| wait.question.message_id == message_id)
+            .map(|wait| wait.question.thread_id)
     }
 
     /// Track the Telegram reaction that needs cleanup after normal or recovered work.
@@ -165,14 +330,23 @@ mod tests {
             let first = chat_key(1, Some(2));
             let second = chat_key(1, Some(3));
 
-            state.begin_search_reply(&first).await;
+            let token = state.begin_search_reply(&first).await;
             assert!(state.has_search_reply(&first).await);
+            assert!(state.set_search_prompt(&first, token, 1, 50).await);
             let restarted = BotChatState::new();
-            assert!(!restarted.take_search_reply(&first).await);
-            assert!(!state.take_search_reply(&second).await);
-            assert!(state.take_search_reply(&first).await);
+            assert!(restarted.take_search_reply(&first).await.is_none());
+            assert!(state.take_search_reply(&second).await.is_none());
+            let reply = state.take_search_reply(&first).await.unwrap();
+            assert_eq!(
+                reply.prompt,
+                Some(SearchPrompt {
+                    chat_id: 1,
+                    message_id: 50
+                })
+            );
+            assert!(!reply.expired);
             assert!(!state.has_search_reply(&first).await);
-            assert!(!state.take_search_reply(&first).await);
+            assert!(state.take_search_reply(&first).await.is_none());
         });
     }
 
@@ -209,14 +383,32 @@ mod tests {
             let key = chat_key(1, None);
 
             let stale = state.begin_search_reply(&key).await;
+            state.set_search_prompt(&key, stale, 1, 10).await;
             let current = state.begin_search_reply(&key).await;
-            assert_ne!(stale, current);
-            state.cancel_search_reply_if_owner(&key, stale).await;
-            assert!(state.take_search_reply(&key).await);
+            state.set_search_prompt(&key, current, 1, 11).await;
+            assert_eq!(
+                state.cancel_search_reply_if_owner(&key, stale).await,
+                None
+            );
+            let reply = state.take_search_reply(&key).await.unwrap();
+            assert_eq!(
+                reply.prompt,
+                Some(SearchPrompt {
+                    chat_id: 1,
+                    message_id: 11
+                })
+            );
 
             let current = state.begin_search_reply(&key).await;
-            state.cancel_search_reply_if_owner(&key, current).await;
-            assert!(!state.take_search_reply(&key).await);
+            state.set_search_prompt(&key, current, 1, 12).await;
+            assert_eq!(
+                state.cancel_search_reply_if_owner(&key, current).await,
+                Some(SearchPrompt {
+                    chat_id: 1,
+                    message_id: 12
+                })
+            );
+            assert!(state.take_search_reply(&key).await.is_none());
         });
     }
 
@@ -226,19 +418,80 @@ mod tests {
             let state = BotChatState::new();
             let key = chat_key(1, None);
 
-            state.begin_search_reply(&key).await;
-            state.inner.lock().await.search_waiting.insert(
-                key.clone(),
-                SearchReplyWait {
-                    token: SearchReplyToken(0),
-                    expires_at: Instant::now() - Duration::from_secs(1),
-                },
+            let token = state.begin_search_reply(&key).await;
+            state.set_search_prompt(&key, token, 1, 50).await;
+            state
+                .inner
+                .lock()
+                .await
+                .search_waiting
+                .get_mut(&key)
+                .unwrap()
+                .expires_at = Instant::now() - Duration::from_secs(1);
+            assert!(!state.has_search_reply(&key).await);
+            let reply = state.take_search_reply(&key).await.unwrap();
+            assert!(reply.expired);
+            assert_eq!(
+                reply.prompt,
+                Some(SearchPrompt {
+                    chat_id: 1,
+                    message_id: 50
+                })
             );
-            assert!(!state.take_search_reply(&key).await);
 
-            state.begin_search_reply(&key).await;
-            state.cancel_search_reply(&key).await;
-            assert!(!state.take_search_reply(&key).await);
+            let token = state.begin_search_reply(&key).await;
+            state.set_search_prompt(&key, token, 1, 51).await;
+            assert_eq!(
+                state.cancel_search_reply(&key).await,
+                Some(SearchPrompt {
+                    chat_id: 1,
+                    message_id: 51
+                })
+            );
+            assert!(!state.has_search_reply(&key).await);
+        });
+    }
+
+    #[test]
+    fn default_question_is_single_per_chat_and_token_checked() {
+        smol::block_on(async {
+            let state = BotChatState::new();
+            let token = state
+                .set_default_question(-1001, 10, Some(20), "groq/a".to_string())
+                .await;
+            assert_eq!(
+                state.default_question_thread(-1001, 10).await,
+                Some(Some(20))
+            );
+            assert_eq!(state.default_question_thread(-1001, 11).await, None);
+            assert!(
+                state
+                    .take_default_question_for_message(-1001, 11)
+                    .await
+                    .is_none()
+            );
+            assert!(
+                state
+                    .take_default_question_for_message(-1001, 10)
+                    .await
+                    .is_some()
+            );
+            assert!(state.take_default_question(-1001).await.is_none());
+
+            let token2 = state
+                .set_default_question(-1001, 12, None, "groq/b".to_string())
+                .await;
+            assert!(
+                state.expire_default_question(-1001, token).await.is_none()
+            );
+            assert_eq!(
+                state
+                    .expire_default_question(-1001, token2)
+                    .await
+                    .unwrap()
+                    .message_id,
+                12
+            );
         });
     }
 }

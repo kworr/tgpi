@@ -569,7 +569,7 @@ impl Actor {
     async fn abort(&self, message: &Message, prompt_gate: &PromptGate) {
         let submitted = prompt_gate.cancel();
         let key = chat_key(self.ctx.key());
-        self.state.chat_state.cancel_search_reply(&key).await;
+        commands::model::cancel_search_prompt(&self.bot, &self.state, &key).await;
         let session = self.abort_session().await;
         let result = match &session {
             AbortSession::Active(session) | AbortSession::Unknown(session) => session.abort().await,
@@ -619,7 +619,7 @@ impl Actor {
 
     async fn busy(&self, message: &Message, command: Command) {
         let key = chat_key(self.ctx.key());
-        self.state.chat_state.cancel_search_reply(&key).await;
+        commands::model::cancel_search_prompt(&self.bot, &self.state, &key).await;
         if self.ctx.is_stopped() {
             return;
         }

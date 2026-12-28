@@ -1,10 +1,8 @@
 //! Inline keyboards: the paginated `/model` picker with catalog refresh.
 
-use serde::{Deserialize, Serialize};
 use tgbot::types::{InlineKeyboardButton, InlineKeyboardMarkup};
 
 use crate::error::{Result, fail};
-use stacked_errors::StackableErr;
 use crate::pi::cli_session::ModelInfo;
 
 /// Models shown on one picker page.
@@ -14,20 +12,21 @@ pub const MAX_CALLBACK_DATA_LEN: usize = 64;
 
 /// Callback data is self-describing and versioned.
 ///
-/// Model selection uses the model ID rather than a list index, so an old and a
-/// new picker produce the same callback for the same model. Page and refresh
-/// callbacks also carry the view generation to reject stale redraws.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Model selection encodes the index in the picker's in-memory model list, so
+/// callback size does not depend on model ID length. Page and refresh callbacks
+/// carry the view generation to reject stale redraws.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ModelCallback {
-    Pick(u8, String),
+    Pick(u8, usize),
     Page(u8, u64, usize),
     Search(u8),
     Refresh(u8, u64),
+    Default(u8, bool),
 }
 
 impl ModelCallback {
-    pub fn pick(model_id: impl Into<String>) -> Self {
-        Self::Pick(CALLBACK_VERSION, model_id.into())
+    pub fn pick(index: usize) -> Self {
+        Self::Pick(CALLBACK_VERSION, index)
     }
 
     pub fn page(generation: u64, page: usize) -> Self {
@@ -42,14 +41,23 @@ impl ModelCallback {
         Self::Refresh(CALLBACK_VERSION, generation)
     }
 
+    pub fn default_choice(yes: bool) -> Self {
+        Self::Default(CALLBACK_VERSION, yes)
+    }
+
     pub fn encode(&self) -> Result<String> {
         if self.version() != CALLBACK_VERSION {
             return Err(fail("unsupported callback version"));
         }
-        let encoded = toml::to_string(self).stack_err("cannot encode callback")?;
-        if encoded.is_empty() {
-            return Err(fail("callback data is empty"));
-        }
+        let encoded = match self {
+            Self::Pick(version, index) => format!("p{version}:{index}"),
+            Self::Page(version, generation, page) => format!("g{version}:{generation}:{page}"),
+            Self::Search(version) => format!("s{version}"),
+            Self::Refresh(version, generation) => format!("r{version}:{generation}"),
+            Self::Default(version, yes) => {
+                format!("d{version}:{}", if *yes { 'y' } else { 'n' })
+            }
+        };
         if encoded.len() > MAX_CALLBACK_DATA_LEN {
             return Err(fail(format!(
                 "callback data is {} bytes, limit is {MAX_CALLBACK_DATA_LEN}",
@@ -65,7 +73,49 @@ impl ModelCallback {
                 "callback data length must be 1..={MAX_CALLBACK_DATA_LEN} bytes"
             )));
         }
-        let callback: Self = toml::from_str(data).stack_err("invalid callback")?;
+        let callback = if let Some(rest) = data.strip_prefix('p') {
+            let (version, index) = rest.split_once(':').ok_or_else(|| fail("invalid callback"))?;
+            Self::Pick(
+                parse_version(version)?,
+                index.parse::<usize>().map_err(|_| fail("invalid callback"))?,
+            )
+        } else if let Some(rest) = data.strip_prefix('g') {
+            let mut parts = rest.splitn(3, ':');
+            let version = parse_version(parts.next().ok_or_else(|| fail("invalid callback"))?)?;
+            let generation = parts
+                .next()
+                .ok_or_else(|| fail("invalid callback"))?
+                .parse::<u64>()
+                .map_err(|_| fail("invalid callback"))?;
+            let page = parts
+                .next()
+                .ok_or_else(|| fail("invalid callback"))?
+                .parse::<usize>()
+                .map_err(|_| fail("invalid callback"))?;
+            Self::Page(version, generation, page)
+        } else if let Some(rest) = data.strip_prefix('s') {
+            Self::Search(parse_version(rest)?)
+        } else if let Some(rest) = data.strip_prefix('r') {
+            let (version, generation) = rest
+                .split_once(':')
+                .ok_or_else(|| fail("invalid callback"))?;
+            Self::Refresh(
+                parse_version(version)?,
+                generation
+                    .parse::<u64>()
+                    .map_err(|_| fail("invalid callback"))?,
+            )
+        } else if let Some(rest) = data.strip_prefix('d') {
+            let (version, choice) = rest.split_once(':').ok_or_else(|| fail("invalid callback"))?;
+            let yes = match choice {
+                "y" => true,
+                "n" => false,
+                _ => return Err(fail("invalid callback")),
+            };
+            Self::Default(parse_version(version)?, yes)
+        } else {
+            return Err(fail("invalid callback"));
+        };
         if callback.version() != CALLBACK_VERSION {
             return Err(fail("unsupported callback version"));
         }
@@ -78,8 +128,13 @@ impl ModelCallback {
             Self::Page(version, ..) => *version,
             Self::Search(version) => *version,
             Self::Refresh(version, ..) => *version,
+            Self::Default(version, ..) => *version,
         }
     }
+}
+
+fn parse_version(value: &str) -> Result<u8> {
+    value.parse::<u8>().map_err(|_| fail("invalid callback"))
 }
 
 /// Resolve one page of `total` models.
@@ -109,8 +164,10 @@ pub fn matches_filter(model: &ModelInfo, filter: &str) -> bool {
 }
 
 /// Build the picker keyboard for the models on one page.
+///
+/// Each entry carries its index in the full picker model list.
 pub fn model_keyboard(
-    models: &[&ModelInfo],
+    models: &[(usize, &ModelInfo)],
     page: usize,
     total_pages: usize,
     current: &str,
@@ -118,14 +175,14 @@ pub fn model_keyboard(
 ) -> Result<InlineKeyboardMarkup> {
     let mut rows = models
         .iter()
-        .map(|model| {
+        .map(|(index, model)| {
             let id = model.to_string();
             let label = if id == current {
                 format!("✅ {id} ({})", model.context_window)
             } else {
                 format!("{id} ({})", model.context_window)
             };
-            let callback = ModelCallback::pick(id).encode()?;
+            let callback = ModelCallback::pick(*index).encode()?;
             Ok(vec![InlineKeyboardButton::for_callback_data(label, callback)])
         })
         .collect::<Result<Vec<_>>>()?;
@@ -148,6 +205,21 @@ pub fn model_keyboard(
         ),
     ]);
 
+    Ok(InlineKeyboardMarkup::from(rows))
+}
+
+/// Yes/No keyboard for the "Make this model default?" prompt.
+pub fn default_question_keyboard() -> Result<InlineKeyboardMarkup> {
+    let rows = vec![vec![
+        InlineKeyboardButton::for_callback_data(
+            "Yes",
+            ModelCallback::default_choice(true).encode()?,
+        ),
+        InlineKeyboardButton::for_callback_data(
+            "No",
+            ModelCallback::default_choice(false).encode()?,
+        ),
+    ]];
     Ok(InlineKeyboardMarkup::from(rows))
 }
 
@@ -197,41 +269,53 @@ mod tests {
     #[test]
     fn callback_roundtrip_and_length_limit() {
         let callbacks = [
-            ModelCallback::pick("groq/a"),
+            ModelCallback::pick(0),
+            ModelCallback::pick(50),
             ModelCallback::page(0, 1),
             ModelCallback::search(),
             ModelCallback::refresh(0),
-            ModelCallback::pick("openrouter/deepseek/deepseek-v4.1-flash-1017"),
+            ModelCallback::default_choice(true),
+            ModelCallback::default_choice(false),
         ];
         for callback in callbacks {
             let encoded = callback.encode().unwrap();
             assert!(encoded.len() <= MAX_CALLBACK_DATA_LEN);
             assert_eq!(ModelCallback::decode(&encoded).unwrap(), callback);
         }
-        assert!(ModelCallback::pick("x".repeat(100)).encode().is_err());
-
-        let mut exact = ModelCallback::pick("groq/a").encode().unwrap();
-        exact.push_str(&" ".repeat(MAX_CALLBACK_DATA_LEN - exact.len()));
-        assert_eq!(exact.len(), MAX_CALLBACK_DATA_LEN);
-        assert!(ModelCallback::decode(&exact).is_ok());
-        assert!(ModelCallback::decode(&format!("{exact} ")).is_err());
+        assert_eq!(
+            ModelCallback::decode("p0:50").unwrap(),
+            ModelCallback::pick(50)
+        );
+        assert_eq!(
+            ModelCallback::decode("d0:y").unwrap(),
+            ModelCallback::default_choice(true)
+        );
+        assert!(ModelCallback::decode("p0").is_err());
+        assert!(ModelCallback::decode("p0:x").is_err());
+        assert!(ModelCallback::decode("d0:maybe").is_err());
+        assert!(ModelCallback::decode("s1").is_err());
         assert!(ModelCallback::decode("model_0").is_err());
+        assert!(ModelCallback::decode(&"x".repeat(MAX_CALLBACK_DATA_LEN + 1)).is_err());
     }
 
     #[test]
     fn keyboard_has_one_row_per_model_and_a_nav_row() {
         let a = model("groq", "a");
         let b = model("groq", "b");
-        let models = [&a, &b];
+        let models = [(0, &a), (1, &b)];
         let rows: Vec<Vec<InlineKeyboardButton>> =
             model_keyboard(&models, 0, 3, "groq/b", 0).unwrap().into();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[0][0].text(), "groq/a (128K)");
         assert_eq!(
             ModelCallback::decode(callback_data(&rows[0][0])).unwrap(),
-            ModelCallback::pick("groq/a")
+            ModelCallback::pick(0)
         );
         assert_eq!(rows[1][0].text(), "✅ groq/b (128K)");
+        assert_eq!(
+            ModelCallback::decode(callback_data(&rows[1][0])).unwrap(),
+            ModelCallback::pick(1)
+        );
 
         let nav = &rows[2];
         assert_eq!(nav.len(), 4);
@@ -260,5 +344,23 @@ mod tests {
             model_keyboard(&[], 0, 1, "default", 0).unwrap().into();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].len(), 4);
+    }
+
+    #[test]
+    fn default_question_keyboard_has_yes_and_no() {
+        let rows: Vec<Vec<InlineKeyboardButton>> =
+            default_question_keyboard().unwrap().into();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].len(), 2);
+        assert_eq!(rows[0][0].text(), "Yes");
+        assert_eq!(rows[0][1].text(), "No");
+        assert_eq!(
+            ModelCallback::decode(callback_data(&rows[0][0])).unwrap(),
+            ModelCallback::default_choice(true)
+        );
+        assert_eq!(
+            ModelCallback::decode(callback_data(&rows[0][1])).unwrap(),
+            ModelCallback::default_choice(false)
+        );
     }
 }

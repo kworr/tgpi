@@ -89,9 +89,10 @@ impl BotHandler {
                 // Leave search mode, but only in the ordered outbound queue: a filter
                 // reply that arrived first must still be consumed and answered, and
                 // cancelling inline would drop it before the queued consumer runs.
+                let bot = self.tg.clone();
                 let state = self.state.clone();
                 self.outgoing(None, async move {
-                    state.chat_state.cancel_search_reply(&chat_key).await;
+                    commands::model::cancel_search_prompt(&bot, &state, &chat_key).await;
                     Ok::<Value, stacked_errors::Error>(Value::Null)
                 })
                 .await;
@@ -249,7 +250,15 @@ impl BotHandler {
                     .picker_cache
                     .get(chat_id, message.message_id)
                     .await;
-                let thread_id = cached.as_ref().and_then(|picker| picker.thread_id);
+                let thread_id = match cached.as_ref().and_then(|picker| picker.thread_id) {
+                    Some(thread_id) => Some(thread_id),
+                    None => self
+                        .state
+                        .chat_state
+                        .default_question_thread(chat_id, message.message_id)
+                        .await
+                        .flatten(),
+                };
                 conversation_key(&message.chat, thread_id).map(Some)
             }
         }
