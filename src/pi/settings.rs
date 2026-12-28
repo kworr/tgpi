@@ -157,6 +157,13 @@ static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// A failed write never truncates the destination: the old file stays intact and the
 /// temporary file is removed.
 async fn write_atomic(path: &Path, text: &str) -> Result<()> {
+    write_atomic_with(path, text, |_| Ok(())).await
+}
+
+async fn write_atomic_with<F>(path: &Path, text: &str, before_rename: F) -> Result<()>
+where
+    F: FnOnce(&Path) -> Result<()>,
+{
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -194,6 +201,10 @@ async fn write_atomic(path: &Path, text: &str) -> Result<()> {
     {
         let _ = smol::fs::remove_file(&tmp).await;
         return Err(error).stack();
+    }
+    if let Err(error) = before_rename(&tmp) {
+        let _ = smol::fs::remove_file(&tmp).await;
+        return Err(error);
     }
     if let Err(error) = smol::fs::rename(&tmp, path).await {
         let _ = smol::fs::remove_file(&tmp).await;
@@ -369,23 +380,21 @@ mod tests {
         });
     }
 
-    #[cfg(unix)]
     #[test]
     fn failed_write_keeps_existing_settings_intact() {
-        use std::os::unix::fs::PermissionsExt;
         smol::block_on(async {
             let dir = tempfile::TempDir::new().expect("temp dir");
             let path = dir.path().join("settings.json");
             let original = r#"{"theme":"dark"}"#;
             std::fs::write(&path, original).expect("seed settings");
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555))
-                .expect("lock dir");
 
-            let result = write_atomic(&path, "{\"theme\":\"broken").await;
+            let result = write_atomic_with(&path, "{\"theme\":\"broken", |tmp| {
+                assert!(tmp.exists(), "the temporary file must exist before the failure");
+                Err(fail("injected failure before rename".to_string()))
+            })
+            .await;
 
-            std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755))
-                .expect("unlock dir");
-            assert!(result.is_err(), "a read-only directory must reject the write");
+            assert!(result.is_err(), "the injected failure must fail the write");
             assert_eq!(
                 std::fs::read_to_string(&path).expect("read settings"),
                 original,
