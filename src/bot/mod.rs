@@ -153,17 +153,6 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
     };
 
     let store = Arc::new(ChatStore::load(ChatStore::default_path()));
-    if let Some(failure) = store.take_legacy_import_error() {
-        let text = format!(
-            "❌ Legacy state import failed: {}\nThe file state.toml is kept; the next start retries.",
-            failure.message
-        );
-        for chat_id in failure.chat_ids {
-            if let Err(e) = transport::send_error(&tg, chat_id, None, &text).await {
-                warn!("failed to report the legacy import failure: chat={chat_id} error={e}");
-            }
-        }
-    }
     // Forget sessions nobody has used for the configured retention period, together
     // with their files.
     store

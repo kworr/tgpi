@@ -147,8 +147,7 @@ separate confirmation. A session that has not answered yet still renders its cou
 Chat bindings, topic names, and status message ids live in a SQLite database,
 `state.db`, in the platform data directory (e.g. `~/.local/share/tgpi/state.db`).
 One table lists every session tgpi knows with its last use, another binds chat keys
-to sessions. An old `state.toml` is imported once at startup and renamed to
-`state.toml.migrated`.
+to sessions.
 
 ## Architecture
 
