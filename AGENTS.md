@@ -16,7 +16,7 @@
 
 ## Overview
 
-tgpi is a Rust binary that bridges Telegram messages to the Pi coding agent CLI. Users send messages to a Telegram bot, which maintains persistent `pi --mode rpc` sessions and returns formatted responses. Supports per-chat sessions, service installation (launchd/systemd), and voice transcription backends.
+tgpi is a Rust binary that bridges Telegram messages to the Pi coding agent CLI. Users send messages to a Telegram bot, which maintains persistent `pi --mode rpc` sessions and returns formatted responses. Supports per-chat sessions, service installation (launchd on macOS), and voice transcription backends.
 
 ## Architecture Overview
 
@@ -28,7 +28,7 @@ Three-layer design: CLI entry (`main.rs`, `cli.rs`) → Bot layer (`bot/`) → S
 |--------|------|---------|
 | `bot/` | `src/bot/` | Update handler, commands, per-chat state, transport, progress stream, status message, forum topic titles |
 | `pi/` | `src/pi/` | Pi agent session management (trait + RPC impl + registry + tree + notes) |
-| `install/` | `src/install/` | Gateway service installation for launchd/systemd |
+| `install/` | `src/install/` | Gateway service installation for launchd (macOS) |
 | `voice/` | `src/voice/` | Voice message transcription (3 backends, only OpenAI wired) |
 | `cli.rs` | `src/cli.rs` | CLI argument parsing (clap) |
 | `config.rs` | `src/config.rs` | TOML + env config loading, validation |

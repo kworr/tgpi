@@ -2,14 +2,12 @@
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Platform {
     MacOs,
-    Linux,
 }
 
 impl std::fmt::Display for Platform {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::MacOs => write!(f, "macOS"),
-            Self::Linux => write!(f, "Linux"),
         }
     }
 }
@@ -18,8 +16,6 @@ impl std::fmt::Display for Platform {
 pub fn detect_platform() -> Option<Platform> {
     if cfg!(target_os = "macos") {
         Some(Platform::MacOs)
-    } else if cfg!(target_os = "linux") {
-        Some(Platform::Linux)
     } else {
         None
     }

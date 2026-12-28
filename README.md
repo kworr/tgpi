@@ -200,7 +200,7 @@ cargo test
 - **Voice transcription** — send voice messages, get transcribed and processed
 - **Image processing** — send photos for visual analysis
 - **Model picker** — switch AI models via inline keyboard
-- **Background service** — launchd (macOS) / systemd (Linux) integration
+- **Background service** — launchd (macOS) integration
 - **Status message** — one pinned message per chat mirrors pi's footer numbers
 - **Conversation tree** — view full session history with box-drawing rendering
 

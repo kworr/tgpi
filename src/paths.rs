@@ -39,16 +39,7 @@ pub fn default_config_path() -> PathBuf {
     default_config_dir().join("config.toml")
 }
 
-/// Default systemd user unit directory: `~/.config/systemd/user/`
-pub fn default_systemd_user_dir() -> PathBuf {
-    home_dir().join(".config").join("systemd").join("user")
-}
-
-/// Default log directory: `~/Library/Logs/tgpi/` (macOS) or `~/.local/state/tgpi/logs/` (Linux).
+/// Default log directory: `~/Library/Logs/tgpi/`.
 pub fn default_log_dir() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        home_dir().join("Library").join("Logs").join("tgpi")
-    } else {
-        home_dir().join(".local").join("state").join("tgpi").join("logs")
-    }
+    home_dir().join("Library").join("Logs").join("tgpi")
 }

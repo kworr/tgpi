@@ -68,6 +68,8 @@ pub fn install(tgpi_bin: &str, config_path: &str, log_dir: &Path) -> Result<()> 
     let plist_content = build_plist(tgpi_bin, config_path, log_dir);
     let plist_path = installed_plist_path();
 
+    std::fs::create_dir_all(log_dir).stack_err("failed to create log dir")?;
+
     // Ensure parent directory exists
     if let Some(parent) = plist_path.parent() {
         std::fs::create_dir_all(parent).stack_err("failed to create LaunchAgents dir")?;

@@ -1,61 +1,44 @@
 pub mod launchd;
 pub mod platform;
-pub mod systemd;
 
 use crate::error::{Result, fail};
-use crate::install::platform::{ExtensionStatus, Platform, ServiceStatus, TgpiStatus};
+use crate::install::platform::{ExtensionStatus, ServiceStatus, TgpiStatus};
 
-/// Install and start the gateway service for the current platform.
-pub fn gateway_install(tgpi_bin: &str, config_path: &str, log_dir: &std::path::Path) -> Result<()> {
-    let platform = platform::detect_platform()
-        .ok_or_else(|| fail("unsupported platform — only macOS and Linux are supported"))?;
-
-    match platform {
-        Platform::MacOs => launchd::install(tgpi_bin, config_path, log_dir),
-        Platform::Linux => systemd::install(tgpi_bin, config_path, log_dir),
+fn require_macos() -> Result<()> {
+    if platform::detect_platform().is_some() {
+        Ok(())
+    } else {
+        Err(fail("unsupported platform — only macOS is supported"))
     }
+}
+
+/// Install and start the gateway service.
+pub fn gateway_install(tgpi_bin: &str, config_path: &str, log_dir: &std::path::Path) -> Result<()> {
+    require_macos()?;
+    launchd::install(tgpi_bin, config_path, log_dir)
 }
 
 /// Stop the gateway service.
 pub fn gateway_stop() -> Result<()> {
-    let platform = platform::detect_platform().ok_or_else(|| fail("unsupported platform"))?;
-
-    match platform {
-        Platform::MacOs => launchd::stop(),
-        Platform::Linux => systemd::stop(),
-    }
+    require_macos()?;
+    launchd::stop()
 }
 
 /// Start the gateway service (without reinstalling).
 pub fn gateway_start() -> Result<()> {
-    let platform = platform::detect_platform().ok_or_else(|| fail("unsupported platform"))?;
-
-    match platform {
-        Platform::MacOs => launchd::start(),
-        Platform::Linux => systemd::start(),
-    }
+    require_macos()?;
+    launchd::start()
 }
 
 /// Uninstall the gateway service.
 pub fn gateway_uninstall() -> Result<()> {
-    let platform = platform::detect_platform().ok_or_else(|| fail("unsupported platform"))?;
-
-    match platform {
-        Platform::MacOs => launchd::uninstall(),
-        Platform::Linux => systemd::uninstall(),
-    }
+    require_macos()?;
+    launchd::uninstall()
 }
 
 /// Check if the gateway service is currently running.
 pub fn gateway_is_running() -> bool {
-    let Some(platform) = platform::detect_platform() else {
-        return false;
-    };
-
-    match platform {
-        Platform::MacOs => launchd::is_running(),
-        Platform::Linux => systemd::is_running(),
-    }
+    platform::detect_platform().is_some() && launchd::is_running()
 }
 
 /// Get the current tgpi installation status.
@@ -68,25 +51,16 @@ pub async fn get_status() -> TgpiStatus {
         None
     };
 
-    let platform = platform::detect_platform();
-    let service = platform.map(|p| {
-        let (installed, unit_path) = match p {
-            Platform::MacOs => {
-                let path = launchd::installed_plist_path();
-                (path.exists(), Some(path))
-            }
-            Platform::Linux => {
-                let path = systemd::installed_unit_path();
-                (path.exists(), Some(path))
-            }
-        };
+    let service = platform::detect_platform().map(|platform| {
+        let path = launchd::installed_plist_path();
+        let installed = path.exists();
 
         // TODO: Check if service is actually running
         ServiceStatus {
             installed,
             running: false,
-            platform: p,
-            unit_path,
+            platform,
+            unit_path: Some(path),
         }
     });
 
