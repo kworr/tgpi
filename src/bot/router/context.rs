@@ -62,6 +62,7 @@ impl<P: Send + 'static> ActorContext<P> {
 
     pub async fn failed(&self, seq: u64, error: String) {
         self.exited.store(true, Ordering::Relaxed);
+        let seq = seq.max(self.seq());
         self.emit(ActorStatus::Failed {
             key: self.key.clone(),
             generation: self.generation,

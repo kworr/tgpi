@@ -725,3 +725,50 @@ fn routing_error_reports_closed_actor_channel() {
         router.shutdown().await;
     });
 }
+
+#[test]
+fn failed_status_uses_the_latest_running_sequence() {
+    smol::block_on(async {
+        let key = key();
+        let (report_tx, report_rx) = smol::channel::unbounded();
+        let router: Router<String> = Router::spawn_with_recovery(
+            move |ctx, rx| async move {
+                if let Ok(update) = rx.recv().await {
+                    ctx.running(2).await;
+                    ctx.failed(update.seq, "boom".to_string()).await;
+                }
+                while rx.recv().await.is_ok() {}
+            },
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            move |ctx| async move { ctx.stop() },
+            move |_key, _generation, reason, _range| {
+                let report_tx = report_tx.clone();
+                async move {
+                    let _ = report_tx.try_send(reason);
+                    Ok::<(), stacked_errors::Error>(())
+                }
+            },
+        );
+        let handle = router.handle();
+        handle
+            .try_update(key.clone(), "one".to_string())
+            .expect("first update");
+        handle
+            .try_update(key.clone(), "two".to_string())
+            .expect("second update");
+        let reason = smol::future::or(
+            async { report_rx.recv().await.ok() },
+            async {
+                smol::Timer::after(Duration::from_secs(5)).await;
+                None
+            },
+        )
+        .await;
+        assert!(
+            reason.as_deref().is_some_and(|reason| reason.starts_with("boom")),
+            "stale failure status skipped immediate recovery: {reason:?}"
+        );
+        router.shutdown().await;
+    });
+}
