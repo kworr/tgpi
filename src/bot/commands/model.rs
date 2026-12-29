@@ -10,7 +10,7 @@ use log::warn;
 use regex::RegexBuilder;
 use tgbot::api::Client;
 use tgbot::types::{
-    AnswerCallbackQuery, CallbackQuery, ForceReply, InlineKeyboardMarkup, MaybeInaccessibleMessage,
+    CallbackQuery, ForceReply, InlineKeyboardMarkup, MaybeInaccessibleMessage,
     Message, ReplyMarkup,
 };
 
@@ -21,7 +21,6 @@ use crate::bot::state::{
     DEFAULT_QUESTION_TTL, DefaultQuestionToken, SEARCH_REPLY_TTL, SearchReplyToken,
 };
 use crate::bot::tg;
-use crate::bot::transport;
 use crate::bot::transport::{ChatId, MessageId, ThreadId};
 use crate::conversation::GENERAL_THREAD_ID;
 use crate::error::{Result, fail};
@@ -72,9 +71,12 @@ pub async fn cmd_model(
         let session = match state.sessions.get_or_create(&ctx).await {
             Ok(s) => s,
             Err(e) => {
-                transport::send_in_html(bot, chat_id, thread_id, format!("❌ Session error: {e}"))
-                    .await
-                    .stack()?;
+                state.outbox.send_in_html(
+                    bot,
+                    chat_id,
+                    thread_id,
+                    format!("❌ Session error: {e}"),
+                );
                 return Ok(());
             }
         };
@@ -90,7 +92,7 @@ pub async fn cmd_model(
     let models = match CliSession::list_models().await {
         Ok(models) => models,
         Err(e) => {
-            transport::send_in_html(
+            state.outbox.send_in_html(
                 bot,
                 chat_id,
                 thread_id,
@@ -101,9 +103,7 @@ pub async fn cmd_model(
                     escape_html(&current),
                     escape_html(&e.to_string()),
                 ),
-            )
-            .await
-            .stack()?;
+            );
             return Ok(());
         }
     };
@@ -112,7 +112,7 @@ pub async fn cmd_model(
     let result = send_picker(bot, chat_id, thread_id, state, &current, models, filter).await;
     drop(operation);
     if let Err(e) = result {
-        transport::send_in_html(
+        state.outbox.send_in_html(
             bot,
             chat_id,
             thread_id,
@@ -120,9 +120,7 @@ pub async fn cmd_model(
                 "❌ Could not create model picker: {}",
                 escape_html(&e.to_string())
             ),
-        )
-        .await
-        .stack()?;
+        );
     }
     Ok(())
 }
@@ -134,13 +132,13 @@ pub async fn handle_model_callback(
     state: &HandlerState,
 ) -> crate::error::Result<()> {
     let Some(data) = query.data.clone() else {
-        answer(bot, query, "❌ Invalid callback.").await.stack()?;
+        answer(state, bot, query, "❌ Invalid callback.").await.stack()?;
         return Ok(());
     };
     let callback = match ModelCallback::decode(&data) {
         Ok(callback) => callback,
         Err(_) => {
-            answer(bot, query, "❌ Invalid callback.").await.stack()?;
+            answer(state, bot, query, "❌ Invalid callback.").await.stack()?;
             return Ok(());
         }
     };
@@ -149,7 +147,7 @@ pub async fn handle_model_callback(
         return handle_default_callback(bot, query, context, *yes, state).await;
     }
     let Some(context) = context else {
-        answer(bot, query, "❌ Callback message is unavailable.")
+        answer(state, bot, query, "❌ Callback message is unavailable.")
             .await
             .stack()?;
         return Ok(());
@@ -159,16 +157,16 @@ pub async fn handle_model_callback(
         .get(context.chat_id, context.message_id)
         .await
     else {
-        return expire_picker_callback(bot, query, &context).await;
+        return expire_picker_callback(state, bot, query, &context).await;
     };
     let Some(thread_id) = context.resolved_thread(Some(&picker)) else {
-        return expire_picker_callback(bot, query, &context).await;
+        return expire_picker_callback(state, bot, query, &context).await;
     };
 
     match callback {
         ModelCallback::Pick(_, index) => {
             let Some(model) = picker.models.get(index) else {
-                answer(bot, query, "❌ Model is no longer available.")
+                answer(state, bot, query, "❌ Model is no longer available.")
                     .await
                     .stack()?;
                 return Ok(());
@@ -182,19 +180,19 @@ pub async fn handle_model_callback(
         }
         ModelCallback::Page(_, generation, page) => {
             if !context.accessible {
-                answer(bot, query, "❌ This message can no longer be edited.")
+                answer(state, bot, query, "❌ This message can no longer be edited.")
                     .await
                     .stack()?;
                 return Ok(());
             }
             if picker.generation != generation {
-                answer(bot, query, "❌ Picker changed. Use /model again.")
+                answer(state, bot, query, "❌ Picker changed. Use /model again.")
                     .await
                     .stack()?;
                 return Ok(());
             }
             if picker.refreshing {
-                answer(bot, query, "🔄 Refresh already in progress")
+                answer(state, bot, query, "🔄 Refresh already in progress")
                     .await
                     .stack()?;
                 return Ok(());
@@ -203,7 +201,7 @@ pub async fn handle_model_callback(
         }
         ModelCallback::Search(_) => {
             if picker.refreshing {
-                answer(bot, query, "🔄 Refresh already in progress")
+                answer(state, bot, query, "🔄 Refresh already in progress")
                     .await
                     .stack()?;
                 return Ok(());
@@ -212,19 +210,19 @@ pub async fn handle_model_callback(
         }
         ModelCallback::Refresh(_, generation) => {
             if !context.accessible {
-                answer(bot, query, "❌ This message can no longer be edited.")
+                answer(state, bot, query, "❌ This message can no longer be edited.")
                     .await
                     .stack()?;
                 return Ok(());
             }
             if picker.generation != generation {
-                answer(bot, query, "❌ Picker changed. Use /model again.")
+                answer(state, bot, query, "❌ Picker changed. Use /model again.")
                     .await
                     .stack()?;
                 return Ok(());
             }
             if picker.refreshing {
-                answer(bot, query, "🔄 Refresh already in progress")
+                answer(state, bot, query, "🔄 Refresh already in progress")
                     .await
                     .stack()?;
                 return Ok(());
@@ -251,8 +249,7 @@ async fn select_model(
     let models = match CliSession::list_models().await {
         Ok(models) => models,
         Err(e) => {
-            selection_answer(
-                bot,
+            selection_answer(state, bot,
                 query,
                 &format!("❌ Could not list models: {e}"),
                 silent,
@@ -266,7 +263,7 @@ async fn select_model(
         .iter()
         .any(|model| model.to_string() == model_id.as_str())
     {
-        selection_answer(bot, query, "❌ Model is no longer available.", silent)
+        selection_answer(state, bot, query, "❌ Model is no longer available.", silent)
             .await
             .stack()?;
         return Ok(());
@@ -277,15 +274,14 @@ async fn select_model(
         let (provider, model) = match parse_model_id(&model_id) {
             Ok(parsed) => parsed,
             Err(error) => {
-                selection_answer(bot, query, &format!("❌ {error}"), silent)
+                selection_answer(state, bot, query, &format!("❌ {error}"), silent)
                     .await
                     .stack()?;
                 return Ok(());
             }
         };
         if let Err(error) = write_default(&provider, &model).await {
-            selection_answer(
-                bot,
+            selection_answer(state, bot,
                 query,
                 &format!("❌ Could not save global default: {error}"),
                 silent,
@@ -299,10 +295,9 @@ async fn select_model(
             .picker_cache
             .remove(context.chat_id, context.message_id)
             .await;
-        delete_message_best_effort(bot, context.chat_id, context.message_id).await;
+        delete_message_best_effort(state, bot, context.chat_id, context.message_id).await;
         clear_pending_default_question(bot, state, context.chat_id).await;
-        selection_answer(
-            bot,
+        selection_answer(state, bot,
             query,
             &format!("✅ Global default model set to {model_id}"),
             silent,
@@ -316,15 +311,14 @@ async fn select_model(
     let session = match state.sessions.get_or_create(&ctx).await {
         Ok(session) => session,
         Err(e) => {
-            selection_answer(bot, query, &format!("❌ Session error: {e}"), silent)
+            selection_answer(state, bot, query, &format!("❌ Session error: {e}"), silent)
                 .await
                 .stack()?;
             return Ok(());
         }
     };
     if let Err(e) = session.set_model(&model_id).await {
-        selection_answer(
-            bot,
+        selection_answer(state, bot,
             query,
             &format!("❌ Failed to switch model: {e}"),
             silent,
@@ -334,7 +328,7 @@ async fn select_model(
         return Ok(());
     }
     if session.selected_model().await.as_deref() != Some(model_id.as_str()) {
-        selection_answer(bot, query, "❌ Model did not change.", silent)
+        selection_answer(state, bot, query, "❌ Model did not change.", silent)
             .await
             .stack()?;
         return Ok(());
@@ -345,10 +339,9 @@ async fn select_model(
         .picker_cache
         .remove(context.chat_id, context.message_id)
         .await;
-    delete_message_best_effort(bot, context.chat_id, context.message_id).await;
+    delete_message_best_effort(state, bot, context.chat_id, context.message_id).await;
     clear_pending_default_question(bot, state, context.chat_id).await;
-    selection_answer(
-        bot,
+    selection_answer(state, bot,
         query,
         &format!("✅ Model switched to {model_id}"),
         silent,
@@ -386,16 +379,16 @@ async fn show_page(
         .await
     else {
         drop(operation);
-        return expire_picker_callback(bot, query, context).await;
+        return expire_picker_callback(state, bot, query, context).await;
     };
     if cached_picker.generation != picker.generation {
-        answer(bot, query, "❌ Picker changed. Use /model again.")
+        answer(state, bot, query, "❌ Picker changed. Use /model again.")
             .await
             .stack()?;
         return Ok(());
     }
     if cached_picker.refreshing {
-        answer(bot, query, "🔄 Refresh already in progress")
+        answer(state, bot, query, "🔄 Refresh already in progress")
             .await
             .stack()?;
         return Ok(());
@@ -411,14 +404,16 @@ async fn show_page(
     let (text, markup) = match view(&preview, &current) {
         Ok(view) => view,
         Err(e) => {
-            answer(bot, query, &format!("❌ {e}")).await.stack()?;
+            answer(state, bot, query, &format!("❌ {e}")).await.stack()?;
             return Ok(());
         }
     };
-    if let Err(e) =
-        transport::edit_text_markup(bot, context.chat_id, context.message_id, &text, markup).await
+    if let Err(e) = state
+        .outbox
+        .edit_text_markup_await(bot, context.chat_id, context.message_id, text.clone(), markup)
+        .await
     {
-        answer(bot, query, &format!("❌ Could not update picker: {e}"))
+        answer(state, bot, query, &format!("❌ Could not update picker: {e}"))
             .await
             .stack()?;
         return Ok(());
@@ -438,11 +433,11 @@ async fn show_page(
         .is_err()
     {
         drop(operation);
-        return expire_picker_callback(bot, query, context).await;
+        return expire_picker_callback(state, bot, query, context).await;
     }
 
     drop(operation);
-    answer(bot, query, &format!("Page {}/{}/", page + 1, total_pages))
+    answer(state, bot, query, &format!("Page {}/{}/", page + 1, total_pages))
         .await
         .stack()?;
     Ok(())
@@ -463,16 +458,16 @@ async fn refresh_picker(
         .await
     else {
         drop(operation);
-        return expire_picker_callback(bot, query, context).await;
+        return expire_picker_callback(state, bot, query, context).await;
     };
     if cached_picker.generation != picker.generation {
-        answer(bot, query, "❌ Picker changed. Use /model again.")
+        answer(state, bot, query, "❌ Picker changed. Use /model again.")
             .await
             .stack()?;
         return Ok(());
     }
     if cached_picker.refreshing {
-        answer(bot, query, "🔄 Refresh already in progress")
+        answer(state, bot, query, "🔄 Refresh already in progress")
             .await
             .stack()?;
         return Ok(());
@@ -489,16 +484,16 @@ async fn refresh_picker(
         RefreshStart::Started { generation } => generation,
         RefreshStart::Missing => {
             drop(operation);
-            return expire_picker_callback(bot, query, context).await;
+            return expire_picker_callback(state, bot, query, context).await;
         }
         RefreshStart::Stale => {
-            answer(bot, query, "❌ Picker changed. Use /model again.")
+            answer(state, bot, query, "❌ Picker changed. Use /model again.")
                 .await
                 .stack()?;
             return Ok(());
         }
         RefreshStart::AlreadyInProgress => {
-            answer(bot, query, "🔄 Refresh already in progress")
+            answer(state, bot, query, "🔄 Refresh already in progress")
                 .await
                 .stack()?;
             return Ok(());
@@ -516,7 +511,7 @@ async fn refresh_picker(
                 .cancel_refresh(context.chat_id, context.message_id, token)
                 .await;
             drop(operation);
-            answer(bot, query, &format!("❌ Could not refresh models: {e}"))
+            answer(state, bot, query, &format!("❌ Could not refresh models: {e}"))
                 .await
                 .stack()?;
             return Ok(());
@@ -530,10 +525,10 @@ async fn refresh_picker(
         .await
     else {
         drop(operation);
-        return expire_picker_callback(bot, query, context).await;
+        return expire_picker_callback(state, bot, query, context).await;
     };
     if !cached_picker.refreshing || cached_picker.generation != token {
-        answer(bot, query, "❌ Picker changed. Use /model again.")
+        answer(state, bot, query, "❌ Picker changed. Use /model again.")
             .await
             .stack()?;
         return Ok(());
@@ -557,12 +552,12 @@ async fn refresh_picker(
     match result {
         Ok(true) => {
             drop(operation);
-            answer(bot, query, "✅ Models refreshed.").await.stack()?;
+            answer(state, bot, query, "✅ Models refreshed.").await.stack()?;
             Ok(())
         }
         Ok(false) => {
             drop(operation);
-            answer(bot, query, "❌ No models available.").await.stack()?;
+            answer(state, bot, query, "❌ No models available.").await.stack()?;
             Ok(())
         }
         Err(e) => {
@@ -571,7 +566,7 @@ async fn refresh_picker(
                 .cancel_refresh(context.chat_id, context.message_id, token)
                 .await;
             drop(operation);
-            answer(bot, query, &format!("❌ Could not create picker: {e}"))
+            answer(state, bot, query, &format!("❌ Could not create picker: {e}"))
                 .await
                 .stack()?;
             Ok(())
@@ -594,27 +589,29 @@ async fn open_search(
         .await
     else {
         drop(operation);
-        return expire_picker_callback(bot, query, context).await;
+        return expire_picker_callback(state, bot, query, context).await;
     };
     if cached_picker.refreshing {
-        answer(bot, query, "🔄 Refresh already in progress")
+        answer(state, bot, query, "🔄 Refresh already in progress")
             .await
             .stack()?;
         return Ok(());
     }
     let key = crate::bot::state::chat_key(context.chat_id, thread_id);
     let search_reply_token = state.chat_state.begin_search_reply(&key).await;
-    let prompt = match transport::send_in_with_markup(
-        bot,
-        context.chat_id,
-        thread_id,
-        "🔍 Reply with a filter: part of <code>provider/model</code>.\n\
-         Reply <code>-</code> or send <code>/model</code> to clear it.",
-        ReplyMarkup::ForceReply(
-            ForceReply::new(true).with_input_field_placeholder("e.g. claude or mistral/"),
-        ),
-    )
-    .await
+    let prompt = match state
+        .outbox
+        .send_in_with_markup_await(
+            bot,
+            context.chat_id,
+            thread_id,
+            "🔍 Reply with a filter: part of <code>provider/model</code>.\n\
+             Reply <code>-</code> or send <code>/model</code> to clear it.",
+            ReplyMarkup::ForceReply(
+                ForceReply::new(true).with_input_field_placeholder("e.g. claude or mistral/"),
+            ),
+        )
+        .await
     {
         Ok(prompt) => prompt,
         Err(e) => {
@@ -637,15 +634,15 @@ async fn open_search(
             search_reply_token,
         );
     } else {
-        delete_message_best_effort(bot, context.chat_id, prompt.id).await;
+        delete_message_best_effort(state, bot, context.chat_id, prompt.id).await;
     }
     state
         .picker_cache
         .remove(context.chat_id, context.message_id)
         .await;
-    delete_message_best_effort(bot, context.chat_id, context.message_id).await;
+    delete_message_best_effort(state, bot, context.chat_id, context.message_id).await;
     drop(operation);
-    answer(bot, query, "Reply to the prompt with a filter")
+    answer(state, bot, query, "Reply to the prompt with a filter")
         .await
         .stack()?;
     Ok(())
@@ -658,7 +655,7 @@ pub(crate) async fn cancel_search_prompt(
     key: &crate::bot::state::ChatKey,
 ) {
     if let Some(prompt) = state.chat_state.cancel_search_reply(key).await {
-        delete_message_best_effort(bot, prompt.chat_id, prompt.message_id).await;
+        delete_message_best_effort(state, bot, prompt.chat_id, prompt.message_id).await;
     }
 }
 
@@ -682,12 +679,12 @@ pub async fn consume_filter_reply(bot: &Client, msg: &Message, state: &HandlerSt
         return false;
     };
     if let Some(prompt) = reply.prompt {
-        delete_message_best_effort(bot, prompt.chat_id, prompt.message_id).await;
+        delete_message_best_effort(state, bot, prompt.chat_id, prompt.message_id).await;
     }
     if reply.expired {
         return false;
     }
-    delete_message_best_effort(bot, chat_id, msg.id).await;
+    delete_message_best_effort(state, bot, chat_id, msg.id).await;
 
     let filter = if text.trim() == "-" {
         None
@@ -697,16 +694,12 @@ pub async fn consume_filter_reply(bot: &Client, msg: &Message, state: &HandlerSt
     let models = match CliSession::list_models().await {
         Ok(models) => models,
         Err(e) => {
-            if let Err(send_error) = transport::send_in_html(
+            state.outbox.send_in_html(
                 bot,
                 chat_id,
                 thread_id,
                 format!("❌ Could not list models: {}", escape_html(&e.to_string())),
-            )
-            .await
-            {
-                warn!("failed to report model list error: error={send_error}");
-            }
+            );
             return true;
         }
     };
@@ -716,7 +709,7 @@ pub async fn consume_filter_reply(bot: &Client, msg: &Message, state: &HandlerSt
     drop(operation);
     if let Err(e) = result {
         warn!("failed to send model picker: error={e}");
-        if let Err(send_error) = transport::send_in_html(
+        state.outbox.send_in_html(
             bot,
             chat_id,
             thread_id,
@@ -724,11 +717,7 @@ pub async fn consume_filter_reply(bot: &Client, msg: &Message, state: &HandlerSt
                 "❌ Could not create model picker: {}",
                 escape_html(&e.to_string())
             ),
-        )
-        .await
-        {
-            warn!("failed to report model picker error: error={send_error}");
-        }
+        );
     }
     true
 }
@@ -829,23 +818,23 @@ async fn post_picker(
         if let Some((old_chat, old_message)) =
             state.picker_cache.remove_active(chat_id, thread_id).await
         {
-            delete_message_best_effort(bot, old_chat, old_message).await;
+            delete_message_best_effort(state, bot, old_chat, old_message).await;
         }
-        transport::send_in_html(
+        state.outbox.send_in_html(
             bot,
             chat_id,
             thread_id,
             "🤖 <code>pi --list-models</code> reported no models.",
-        )
-        .await
-        .stack()?;
+        );
         return Ok(false);
     }
     let mut picker = ModelPicker::new(models, filter, page, thread_id);
     let (clamped, _, _, _) = keyboard::page_slice(matching(&picker).len(), picker.page);
     picker.page = clamped;
     let (text, markup) = view(&picker, current).stack()?;
-    let sent = transport::send_in_markup(bot, chat_id, thread_id, text, markup)
+    let sent = state
+        .outbox
+        .send_in_markup_await(bot, chat_id, thread_id, text, markup)
         .await
         .stack()?;
     let old = state
@@ -853,7 +842,7 @@ async fn post_picker(
         .insert(chat_id, sent.id, thread_id, picker)
         .await;
     if let Some((old_chat, old_message)) = old {
-        delete_message_best_effort(bot, old_chat, old_message).await;
+        delete_message_best_effort(state, bot, old_chat, old_message).await;
     }
     schedule_picker_expiry(bot.clone(), state.clone(), chat_id, sent.id);
     Ok(true)
@@ -944,10 +933,13 @@ async fn current_model(
 }
 
 /// Best-effort removal of a Telegram message; failure does not undo state changes.
-async fn delete_message_best_effort(bot: &Client, chat_id: ChatId, message_id: MessageId) {
-    if let Err(e) = transport::delete_message(bot, chat_id, message_id).await {
-        warn!("failed to delete message: error={e}");
-    }
+async fn delete_message_best_effort(
+    state: &HandlerState,
+    bot: &Client,
+    chat_id: ChatId,
+    message_id: MessageId,
+) {
+    state.outbox.delete_message(bot, chat_id, message_id);
 }
 
 fn schedule_picker_expiry(
@@ -975,7 +967,7 @@ fn schedule_picker_expiry(
                 .await
             {
                 ExpireOutcome::Removed(_) => {
-                    delete_message_best_effort(&bot, chat_id, message_id).await;
+                    delete_message_best_effort(&state, &bot, chat_id, message_id).await;
                     break;
                 }
                 ExpireOutcome::NotDue(_) => continue,
@@ -999,7 +991,7 @@ fn schedule_search_expiry(
             .cancel_search_reply_if_owner(&key, token)
             .await
         {
-            delete_message_best_effort(&bot, prompt.chat_id, prompt.message_id).await;
+            delete_message_best_effort(&state, &bot, prompt.chat_id, prompt.message_id).await;
         }
     }))
     .detach();
@@ -1018,7 +1010,7 @@ fn schedule_default_question_expiry(
             .expire_default_question(chat_id, token)
             .await
         {
-            delete_message_best_effort(&bot, question.chat_id, question.message_id).await;
+            delete_message_best_effort(&state, &bot, question.chat_id, question.message_id).await;
         }
     }))
     .detach();
@@ -1026,7 +1018,7 @@ fn schedule_default_question_expiry(
 
 async fn clear_pending_default_question(bot: &Client, state: &HandlerState, chat_id: ChatId) {
     if let Some(question) = state.chat_state.take_default_question(chat_id).await {
-        delete_message_best_effort(bot, question.chat_id, question.message_id).await;
+        delete_message_best_effort(state, bot, question.chat_id, question.message_id).await;
     }
 }
 
@@ -1038,15 +1030,11 @@ async fn post_default_question(
     state: &HandlerState,
 ) -> Result<()> {
     let markup = keyboard::default_question_keyboard().stack()?;
-    let sent = transport::send_in_markup(
-        bot,
-        chat_id,
-        thread_id,
-        "Make this model default?",
-        markup,
-    )
-    .await
-    .stack()?;
+    let sent = state
+        .outbox
+        .send_in_markup_await(bot, chat_id, thread_id, "Make this model default?", markup)
+        .await
+        .stack()?;
     let token = state
         .chat_state
         .set_default_question(chat_id, sent.id, thread_id, model_id.to_string())
@@ -1063,7 +1051,7 @@ async fn handle_default_callback(
     state: &HandlerState,
 ) -> Result<()> {
     let Some(context) = context else {
-        answer(bot, query, "❌ Question expired.").await.stack()?;
+        answer(state, bot, query, "❌ Question expired.").await.stack()?;
         return Ok(());
     };
     let Some(question) = state
@@ -1071,8 +1059,8 @@ async fn handle_default_callback(
         .take_default_question_for_message(context.chat_id, context.message_id)
         .await
     else {
-        answer(bot, query, "❌ Question expired.").await.stack()?;
-        delete_message_best_effort(bot, context.chat_id, context.message_id).await;
+        answer(state, bot, query, "❌ Question expired.").await.stack()?;
+        delete_message_best_effort(state, bot, context.chat_id, context.message_id).await;
         return Ok(());
     };
     let answer_text = if yes {
@@ -1086,30 +1074,25 @@ async fn handle_default_callback(
     } else {
         "Model default unchanged.".to_string()
     };
-    answer(bot, query, &answer_text).await.stack()?;
-    delete_message_best_effort(bot, context.chat_id, context.message_id).await;
+    answer(state, bot, query, &answer_text).await.stack()?;
+    delete_message_best_effort(state, bot, context.chat_id, context.message_id).await;
     Ok(())
 }
 
 async fn expire_picker_callback(
+    state: &HandlerState,
     bot: &Client,
     query: &CallbackQuery,
     context: &CallbackContext,
 ) -> Result<()> {
-    answer(bot, query, "❌ Picker expired. Use /model again.").await.stack()?;
-    delete_message_best_effort(bot, context.chat_id, context.message_id).await;
+    answer(state, bot, query, "❌ Picker expired. Use /model again.").await.stack()?;
+    delete_message_best_effort(state, bot, context.chat_id, context.message_id).await;
     Ok(())
 }
 
 /// Acknowledge a callback without displaying a toast.
-async fn answer_silent(bot: &Client, query: &CallbackQuery) {
-    if let Err(error) = bot
-        .execute(AnswerCallbackQuery::new(query.id.clone()))
-        .await
-        .map(|_: bool| ())
-    {
-        warn!("failed to acknowledge callback query: error={error}");
-    }
+async fn answer_silent(state: &HandlerState, bot: &Client, query: &CallbackQuery) {
+    state.outbox.answer_callback(bot, &query.id, None);
 }
 
 /// Accessible picker taps report their result.
@@ -1120,25 +1103,29 @@ fn selection_silent(context: &CallbackContext, cached: Option<&ModelPicker>) -> 
 
 /// Show selection feedback normally, or only acknowledge silently in best-effort mode.
 async fn selection_answer(
+    state: &HandlerState,
     bot: &Client,
     query: &CallbackQuery,
     text: &str,
     silent: bool,
 ) -> Result<()> {
     if silent {
-        answer_silent(bot, query).await;
+        answer_silent(state, bot, query).await;
         Ok(())
     } else {
-        answer(bot, query, text).await
+        answer(state, bot, query, text).await
     }
 }
 
 /// Answer a callback query with a short toast text.
-pub(crate) async fn answer(bot: &Client, query: &CallbackQuery, text: &str) -> Result<()> {
-    bot.execute(AnswerCallbackQuery::new(query.id.clone()).with_text(text))
-        .await
-        .map(|_: bool| ())
-        .stack()
+pub(crate) async fn answer(
+    state: &HandlerState,
+    bot: &Client,
+    query: &CallbackQuery,
+    text: &str,
+) -> Result<()> {
+    state.outbox.answer_callback(bot, &query.id, Some(text));
+    Ok(())
 }
 
 /// The source message identity needed to route a callback.

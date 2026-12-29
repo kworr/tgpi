@@ -1,10 +1,9 @@
-use stacked_errors::StackableErr;
 use tgbot::api::Client;
 use tgbot::types::Message;
 
 use crate::bot::handler::HandlerState;
+use crate::bot::outbox::StatusRequest;
 use crate::bot::tg;
-use crate::bot::transport;
 
 /// /clear — Create a fresh Pi session for the current forum topic.
 pub async fn cmd_clear(
@@ -20,40 +19,29 @@ pub async fn cmd_clear(
             let info = session.info();
             // The new session replaces the old status message: /clear posts the fresh
             // status line itself instead of a separate "New Session created" reply.
-            let posted = crate::bot::status::reset(
+            state.outbox.reset_status(
                 bot,
-                state,
-                &key,
-                tg::chat_id(msg),
-                tg::thread_id(msg),
-                &info.session_path,
-            )
-            .await;
-            if posted.is_none() {
-                // Without a posted status message (feature off, or Telegram refused it),
-                // /clear still has to confirm itself. The binding is already saved by create_new.
-                transport::send_in_html(
-                    bot,
+                StatusRequest::new(
+                    &state.config,
+                    &state.store,
+                    &key,
                     tg::chat_id(msg),
                     tg::thread_id(msg),
-                    format!(
-                        "✅ New session created.\nWorkspace: <code>{}</code>",
-                        info.workspace.display()
-                    ),
-                )
-                .await
-                .stack()?;
-            }
+                    &info.session_path,
+                ),
+                format!(
+                    "✅ New session created.\nWorkspace: <code>{}</code>",
+                    info.workspace.display()
+                ),
+            );
         }
         Err(e) => {
-            transport::send_error(
+            state.outbox.send_error(
                 bot,
                 tg::chat_id(msg),
                 tg::thread_id(msg),
-                &format!("❌ Failed to create session: {e}"),
-            )
-            .await
-            .stack()?;
+                format!("❌ Failed to create session: {e}"),
+            );
         }
     }
 
@@ -69,14 +57,12 @@ pub async fn cmd_sessions(
     let sessions = state.sessions.list().await;
 
     if sessions.is_empty() {
-        transport::send_in(
+        state.outbox.send_in(
             bot,
             tg::chat_id(msg),
             tg::thread_id(msg),
             "No active sessions.",
-        )
-        .await
-        .stack()?;
+        );
         return Ok(());
     }
 
@@ -90,9 +76,12 @@ pub async fn cmd_sessions(
         ));
     }
 
-    transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), text)
-        .await
-        .stack()?;
+    state.outbox.send_in_html(
+        bot,
+        tg::chat_id(msg),
+        tg::thread_id(msg),
+        text,
+    );
 
     Ok(())
 }
@@ -109,14 +98,12 @@ pub async fn cmd_handback(
     let session = match state.sessions.get_or_create(&ctx).await {
         Ok(s) => s,
         Err(e) => {
-            transport::send_error(
+            state.outbox.send_error(
                 bot,
                 tg::chat_id(msg),
                 tg::thread_id(msg),
-                &format!("❌ Session error: {e}"),
-            )
-            .await
-            .stack()?;
+                format!("❌ Session error: {e}"),
+            );
             return Ok(());
         }
     };
@@ -130,9 +117,12 @@ pub async fn cmd_handback(
         info.session_path.display(),
     );
 
-    transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), text)
-        .await
-        .stack()?;
+    state.outbox.send_in_html(
+        bot,
+        tg::chat_id(msg),
+        tg::thread_id(msg),
+        text,
+    );
 
     Ok(())
 }

@@ -1,10 +1,9 @@
-use stacked_errors::StackableErr;
 use tgbot::api::Client;
 use tgbot::types::Message;
 
 use crate::bot::handler::HandlerState;
 use crate::bot::tg;
-use crate::bot::transport;
+
 
 /// /context — Show context window usage
 pub async fn cmd_context(
@@ -18,14 +17,12 @@ pub async fn cmd_context(
     let session = match state.sessions.get_or_create(&ctx).await {
         Ok(s) => s,
         Err(e) => {
-            transport::send_error(
+            state.outbox.send_error(
                 bot,
                 tg::chat_id(msg),
                 tg::thread_id(msg),
-                &format!("❌ Session error: {e}"),
-            )
-            .await
-            .stack()?;
+                format!("❌ Session error: {e}"),
+            );
             return Ok(());
         }
     };
@@ -40,9 +37,12 @@ pub async fn cmd_context(
         stats.session_id, stats.total_messages, stats.tokens_in, stats.tokens_out,
     );
 
-    transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), text)
-        .await
-        .stack()?;
+    state.outbox.send_in_html(
+        bot,
+        tg::chat_id(msg),
+        tg::thread_id(msg),
+        text,
+    );
 
     Ok(())
 }

@@ -6,15 +6,15 @@ use log::{error, info, warn};
 use smol::channel as mpsc;
 
 use tgbot::api::Client;
-use tgbot::types::{GetFile, Message};
+use tgbot::types::Message;
 
+use crate::bot::outbox::{Outbox, StatusRequest};
 use crate::bot::picker::PickerCache;
 use crate::bot::state::{self, BotChatState, ChatKey};
-use crate::bot::status;
 use crate::bot::temp_file::TempFile;
 use crate::bot::tg;
 use crate::bot::tool_state::{self, ToolStateGuard, ToolStateStore};
-use crate::bot::transport::{self, ChatId, MessageId, ThreadId};
+use crate::bot::transport::{ChatId, ThreadId};
 use crate::bot::turn::{TurnPrinter, TurnUpdate};
 use crate::config::TgpiConfig;
 use crate::error::{Result, fail, to_friendly_error};
@@ -37,6 +37,8 @@ pub struct HandlerState {
     pub(crate) tool_state: ToolStateStore,
     /// Durable chat state: session path and status message id per chat.
     pub store: Arc<ChatStore>,
+    /// Typed per-conversation Telegram output queue.
+    pub outbox: Outbox,
     /// This bot's own username from `getMe`, used to ignore commands addressed
     /// to another bot in a shared chat. `None` when `getMe` failed at startup.
     pub bot_username: Option<String>,
@@ -45,42 +47,26 @@ pub struct HandlerState {
 /// Post an error into its originating thread first, then write the same
 /// stacked_errors report to the log.
 pub(crate) async fn report_error(
+    outbox: &Outbox,
     bot: &Client,
     chat_id: ChatId,
     thread: Option<ThreadId>,
     err: &stacked_errors::Error,
 ) -> Result<()> {
     let text = format!("❌ {}", to_friendly_error(err));
-    let sent = transport::send_error(bot, chat_id, thread, &text).await;
+    outbox.send_error(bot, chat_id, thread, text.clone());
     error!("{text}");
-    if let Err(send_error) = sent {
-        error!("failed to report error to Telegram: chat_id={chat_id} error={send_error}");
-        return Err(send_error);
-    }
     Ok(())
 }
 
 /// Send a typing indicator without failing the turn if Telegram rejects it.
 pub(crate) async fn send_typing_best_effort(
+    outbox: &Outbox,
     bot: &Client,
     chat_id: ChatId,
     thread: Option<ThreadId>,
 ) {
-    if let Err(error) = transport::send_typing(bot, chat_id, thread).await {
-        warn!("failed to send typing indicator: chat_id={chat_id} error={error}");
-    }
-}
-
-/// Edit a progress message without failing the turn if Telegram rejects it.
-async fn edit_status_message(
-    bot: &Client,
-    chat_id: ChatId,
-    message_id: MessageId,
-    text: &str,
-) {
-    if let Err(error) = transport::edit_text(bot, chat_id, message_id, text).await {
-        warn!("failed to update progress message: chat_id={chat_id} message_id={message_id} error={error}");
-    }
+    outbox.typing(bot, chat_id, thread);
 }
 
 /// Teloxide endpoint: handle plain text messages (not commands).
@@ -103,10 +89,10 @@ pub async fn text_handler(
     );
 
     state.chat_state.record_prompt(&key, &prompt_text).await;
-    send_typing_best_effort(bot, tg::chat_id(msg), tg::thread_id(msg)).await;
+    send_typing_best_effort(&state.outbox, bot, tg::chat_id(msg), tg::thread_id(msg)).await;
 
     if let Err(e) = process_prompt(bot, msg, state, &key, &prompt_text, prompt_gate).await {
-        report_error(bot, tg::chat_id(msg), tg::thread_id(msg), &e).await?;
+        report_error(&state.outbox, bot, tg::chat_id(msg), tg::thread_id(msg), &e).await?;
     }
 
     Ok(())
@@ -175,9 +161,8 @@ pub(crate) async fn download_telegram_file(
     state: &HandlerState,
     file_id: &str,
 ) -> Result<Vec<u8>> {
-    let tg_file =
-        transport::execute_retrying(bot, || GetFile::new(file_id.to_string())).await?;
-    let url = telegram_file_url(&state.config.telegram_bot_token, tg_file.file_path)?;
+    let file_path = state.outbox.get_file_path(bot, file_id).await?;
+    let url = telegram_file_url(&state.config.telegram_bot_token, file_path)?;
     download_with_retry(&state.http, &url).await
 }
 
@@ -189,27 +174,23 @@ pub async fn voice_handler(
     prompt_gate: Arc<PromptGate>,
 ) -> Result<()> {
     let key = state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
+    let chat_id = tg::chat_id(msg);
+    let thread_id = tg::thread_id(msg);
 
-    let status_msg = transport::send_in(
+    state.outbox.voice_progress_start(
         bot,
-        tg::chat_id(msg),
-        tg::thread_id(msg),
+        chat_id,
+        thread_id,
         "🎙️ Downloading voice message...",
-    )
-    .await
-    .stack()?;
+    );
 
     // Download the voice/audio file
     let file_id = if let Some(id) = tg::voice_file_id(msg) {
         id.to_string()
     } else {
-        edit_status_message(
-            bot,
-            tg::chat_id(msg),
-            status_msg.id,
-            "❌ No voice data found.",
-        )
-        .await;
+        state
+            .outbox
+            .voice_progress_edit(bot, chat_id, "❌ No voice data found.");
         return Ok(());
     };
 
@@ -223,14 +204,18 @@ pub async fn voice_handler(
                 &format!("❌ Download failed: {e}"),
                 &state.config.telegram_bot_token,
             );
-            edit_status_message(bot, tg::chat_id(msg), status_msg.id, &text).await;
+            state
+                .outbox
+                .voice_progress_edit(bot, chat_id, text.clone());
             error!("{text}");
             return Ok(());
         }
     };
     if let Err(e) = temp_file.write(&resp).await {
         let text = format!("❌ File write failed: {e}");
-        edit_status_message(bot, tg::chat_id(msg), status_msg.id, &text).await;
+        state
+            .outbox
+            .voice_progress_edit(bot, chat_id, text.clone());
         error!("{text}");
         return Ok(());
     }
@@ -238,13 +223,9 @@ pub async fn voice_handler(
     info!("voice file downloaded: path={}", ogg_path.display());
 
     // Transcribe
-    edit_status_message(
-        bot,
-        tg::chat_id(msg),
-        status_msg.id,
-        "🎙️ Transcribing...",
-    )
-    .await;
+    state
+        .outbox
+        .voice_progress_edit(bot, chat_id, "🎙️ Transcribing...");
 
     match crate::voice::transcribe(&ogg_path).await {
         Ok(transcript) => {
@@ -257,27 +238,27 @@ pub async fn voice_handler(
             } else {
                 transcript.text.clone()
             };
-            edit_status_message(
+            state.outbox.voice_progress_edit(
                 bot,
-                tg::chat_id(msg),
-                status_msg.id,
-                &format!("🎙️ <b>Transcribed:</b>\n{}", escape_html(&preview)),
-            )
-            .await;
+                chat_id,
+                format!("🎙️ <b>Transcribed:</b>\n{}", escape_html(&preview)),
+            );
 
             // Now process the transcript as a prompt
             state.chat_state.record_prompt(&key, &transcript.text).await;
-            send_typing_best_effort(bot, tg::chat_id(msg), tg::thread_id(msg)).await;
+            send_typing_best_effort(&state.outbox, bot, chat_id, thread_id).await;
 
             if let Err(e) =
                 process_prompt(bot, msg, state, &key, &transcript.text, prompt_gate).await
             {
-                report_error(bot, tg::chat_id(msg), tg::thread_id(msg), &e).await?;
+                report_error(&state.outbox, bot, chat_id, thread_id, &e).await?;
             }
         }
         Err(e) => {
             let text = format!("❌ Transcription failed: {e}");
-            edit_status_message(bot, tg::chat_id(msg), status_msg.id, &text).await;
+            state
+                .outbox
+                .voice_progress_edit(bot, chat_id, text.clone());
             error!("{text}");
         }
     }
@@ -303,14 +284,12 @@ pub async fn photo_handler(
 
     // Download the image (largest photo size, or the document)
     let Some(file_id) = tg::image_file_id(msg).map(str::to_string) else {
-        transport::send_in(
+        state.outbox.send_in(
             bot,
             tg::chat_id(msg),
             tg::thread_id(msg),
             "❌ No image found.",
-        )
-        .await
-        .stack()?;
+        );
         return Ok(());
     };
 
@@ -326,9 +305,10 @@ pub async fn photo_handler(
     );
 
     let printer_bot = bot.clone();
+    let printer_outbox = state.outbox.clone();
     let verbosity = state.config.tool_verbosity;
     let printer = async move {
-        TurnPrinter::new(printer_bot, chat_id, thread_id, verbosity)
+        TurnPrinter::new(printer_bot, printer_outbox, chat_id, thread_id, verbosity)
             .run(update_rx)
             .await
     };
@@ -376,7 +356,7 @@ pub async fn photo_handler(
             .chat_state
             .record_prompt(&work_key, &work_caption)
             .await;
-        send_typing_best_effort(&work_bot, chat_id, thread_id).await;
+        send_typing_best_effort(&work_state.outbox, &work_bot, chat_id, thread_id).await;
 
         let ctx = state::chat_key_to_context(&work_key);
         let session = match work_state.sessions.get_or_create(&ctx).await {
@@ -395,16 +375,18 @@ pub async fn photo_handler(
         };
 
         let info = session.info();
-        let status_id = status::ensure(
+        work_state.outbox.ensure_status(
             &work_bot,
-            &work_state,
-            &work_key,
-            chat_id,
-            thread_id,
-            &info.session_path,
+            StatusRequest::new(
+                &work_state.config,
+                &work_state.store,
+                &work_key,
+                chat_id,
+                thread_id,
+                &info.session_path,
+            ),
             true,
-        )
-        .await;
+        );
 
         let result = smol::future::or(
             async {
@@ -454,16 +436,16 @@ pub async fn photo_handler(
                 fallback_text: String::new(),
             },
         );
-        (Some((session, status_id)), work_error)
+        (Some(session), work_error)
     };
 
     let ((work_result, work_error), printer_result) = smol::future::zip(work, printer).await;
     let printer_result = match printer_result {
         Ok(()) => Ok(()),
-        Err(error) => report_error(bot, chat_id, thread_id, &error).await,
+        Err(error) => report_error(&state.outbox, bot, chat_id, thread_id, &error).await,
     };
-    if let Some((session, status_id)) = work_result {
-        finish_turn(bot, state, &key, chat_id, thread_id, &session, status_id).await;
+    if let Some(session) = work_result {
+        finish_turn(bot, state, &key, chat_id, thread_id, &session).await;
     }
     if let Some(text) = work_error {
         error!("failed to process image prompt: {text}");
@@ -480,22 +462,26 @@ const SEEN: &str = "👀";
 async fn react(bot: &Client, msg: &Message, state: &HandlerState, key: &ChatKey, emoji: &str) {
     let chat_id = tg::chat_id(msg);
     state.chat_state.track_reaction(key, chat_id, msg.id).await;
-    if let Err(e) = transport::react(bot, chat_id, msg.id, emoji).await {
-        warn!("failed to react to the prompt: emoji={} error={}", emoji, e);
-    }
+    state.outbox.react(bot, chat_id, msg.id, emoji);
 }
 
 /// Overall time budget for best-effort reaction cleanup during shutdown and recovery.
+#[cfg(test)]
 const REACTION_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// Remove a tracked reaction after normal work, actor stop, or Router recovery.
-pub(crate) async fn clear_tracked_reaction(bot: &Client, chat_state: &BotChatState, key: &ChatKey) {
-    clear_tracked_reaction_with(chat_state, key, |(chat_id, message_id)| {
-        transport::clear_reaction(bot, chat_id, message_id)
-    })
-    .await;
+pub(crate) async fn clear_tracked_reaction(
+    outbox: &Outbox,
+    bot: &Client,
+    chat_state: &BotChatState,
+    key: &ChatKey,
+) {
+    if let Some((chat_id, message_id)) = chat_state.take_reaction(key).await {
+        outbox.clear_reaction(bot, chat_id, message_id);
+    }
 }
 
+#[cfg(test)]
 async fn clear_tracked_reaction_with<F, Fut>(chat_state: &BotChatState, key: &ChatKey, clear: F)
 where
     F: FnOnce((i64, i64)) -> Fut,
@@ -504,6 +490,7 @@ where
     clear_tracked_reaction_with_timeout(chat_state, key, REACTION_CLEANUP_TIMEOUT, clear).await;
 }
 
+#[cfg(test)]
 async fn clear_tracked_reaction_with_timeout<F, Fut>(
     chat_state: &BotChatState,
     key: &ChatKey,
@@ -597,22 +584,25 @@ async fn process_prompt(
     let info = session.info();
     let chat_id = tg::chat_id(msg);
     let thread_id = tg::thread_id(msg);
-    let status_id = status::ensure(
+    state.outbox.ensure_status(
         bot,
-        state,
-        key,
-        chat_id,
-        thread_id,
-        &info.session_path,
+        StatusRequest::new(
+            &state.config,
+            &state.store,
+            key,
+            chat_id,
+            thread_id,
+            &info.session_path,
+        ),
         true,
-    )
-    .await;
+    );
 
     let (update_tx, update_rx) = mpsc::unbounded::<TurnUpdate>();
     let printer_bot = bot.clone();
+    let printer_outbox = state.outbox.clone();
     let verbosity = state.config.tool_verbosity;
     let printer = async move {
-        TurnPrinter::new(printer_bot, chat_id, thread_id, verbosity)
+        TurnPrinter::new(printer_bot, printer_outbox, chat_id, thread_id, verbosity)
             .run(update_rx)
             .await
     };
@@ -649,21 +639,19 @@ async fn process_prompt(
                 let Ok(event) = event else {
                     break;
                 };
-                if status_activity_event(&event)
-                    && let Some(message_id) = status_id
-                {
-                    status::refresh(
+                if status_activity_event(&event) {
+                    status_state.outbox.refresh_status(
                         &session_bot,
-                        &status_state,
-                        status::StatusRefreshArgs {
-                            key: &chat_key,
-                            chat: chat_id,
-                            message_id,
-                            session_path: &status_path,
-                            active: true,
-                        },
-                    )
-                    .await;
+                        StatusRequest::new(
+                            &status_state.config,
+                            &status_state.store,
+                            &chat_key,
+                            chat_id,
+                            None,
+                            &status_path,
+                        ),
+                        true,
+                    );
                 }
                 if matches!(&event, PiEvent::TextDelta { .. }) {
                     // Text closes a reasoning block that came without an end event.
@@ -812,11 +800,11 @@ async fn process_prompt(
 
     let printer_result = match printer_result {
         Ok(()) => Ok(()),
-        Err(error) => report_error(bot, chat_id, thread_id, &error).await,
+        Err(error) => report_error(&state.outbox, bot, chat_id, thread_id, &error).await,
     };
 
     // The turn is over: compact a large context and bring the status line up to date.
-    finish_turn(bot, state, key, chat_id, thread_id, &session, status_id).await;
+    finish_turn(bot, state, key, chat_id, thread_id, &session).await;
 
     if let Some(error) = prompt_error {
         error!("failed to process prompt: {}", to_friendly_error(&error));
@@ -838,7 +826,6 @@ async fn finish_turn(
     chat: ChatId,
     thread: Option<ThreadId>,
     session: &Arc<dyn PiSession>,
-    status_id: Option<MessageId>,
 ) {
     let info = session.info();
     let session_path = info.session_path.as_path();
@@ -846,21 +833,29 @@ async fn finish_turn(
     if let Err(error) = session.compact_if_large().await {
         warn!("automatic compaction failed: error={error}");
     }
-    if let Some(message_id) = status_id {
-        status::refresh(
-            bot,
-            state,
-            status::StatusRefreshArgs {
-                key,
-                chat,
-                message_id,
-                session_path,
-                active: false,
-            },
-        )
-        .await;
-    }
-    status::sync_topic(bot, state, key, chat, thread, session_path).await;
+    state.outbox.refresh_status(
+        bot,
+        StatusRequest::new(
+            &state.config,
+            &state.store,
+            key,
+            chat,
+            thread,
+            session_path,
+        ),
+        false,
+    );
+    state.outbox.sync_topic(
+        bot,
+        StatusRequest::new(
+            &state.config,
+            &state.store,
+            key,
+            chat,
+            thread,
+            session_path,
+        ),
+    );
 }
 
 /// Name the session after its first prompt, unless it already has a name.
@@ -889,15 +884,13 @@ pub(crate) async fn mark_aborted_turn(session: &Arc<dyn PiSession>) {
 }
 
 /// Handle `/abort` when the conversation actor is idle. Active aborts stay in the actor.
-pub async fn abort_handler(bot: &Client, msg: &Message) -> Result<()> {
-    transport::send_in(
+pub async fn abort_handler(outbox: &Outbox, bot: &Client, msg: &Message) -> Result<()> {
+    outbox.send_in(
         bot,
         tg::chat_id(msg),
         tg::thread_id(msg),
         "Nothing to abort.",
-    )
-    .await
-    .stack()?;
+    );
     Ok(())
 }
 
@@ -911,21 +904,19 @@ pub async fn retry_handler(
     let key = state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
 
     let Some(last) = state.chat_state.last_prompt(&key).await else {
-        transport::send_in(
+        state.outbox.send_in(
             bot,
             tg::chat_id(msg),
             tg::thread_id(msg),
             "No previous prompt to retry.",
-        )
-        .await
-        .stack()?;
+        );
         return Ok(());
     };
 
     info!("retrying last prompt: chat_key={}", key);
 
     if let Err(e) = process_prompt(bot, msg, state, &key, &last, prompt_gate).await {
-        report_error(bot, tg::chat_id(msg), tg::thread_id(msg), &e).await?;
+        report_error(&state.outbox, bot, tg::chat_id(msg), tg::thread_id(msg), &e).await?;
     }
 
     Ok(())

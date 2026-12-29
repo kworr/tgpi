@@ -20,13 +20,14 @@ tgpi is a Rust binary that bridges Telegram messages to the Pi coding agent CLI.
 
 ## Architecture Overview
 
-Three-layer design: CLI entry (`main.rs`, `cli.rs`) → Bot layer (`bot/`) → Session layer (`pi/`). Bot layer handles Telegram updates, serializes each conversation through its actor, streams the answer, the reasoning and each tool call, and keeps one pinned status message per chat. Session layer abstracts Pi agent interactions via `PiSession` trait (backed by persistent RPC sessions; one-shot CLI remains for model catalog operations). Support modules provide TOML + env config loading, platform-aware path resolution, error handling, durable chat and session state in a Turso (pure-Rust SQLite) database, the pi status line, and platform-specific service installation.
+Three-layer design: CLI entry (`main.rs`, `cli.rs`) → Bot layer (`bot/`) → Session layer (`pi/`). Bot layer handles Telegram updates, serializes each conversation through its actor, sends Telegram writes through typed per-chat outbox lanes, streams the answer, the reasoning and each tool call, and keeps one pinned status message per chat. Session layer abstracts Pi agent interactions via `PiSession` trait (backed by persistent RPC sessions; one-shot CLI remains for model catalog operations). Support modules provide TOML + env config loading, platform-aware path resolution, error handling, durable chat and session state in a Turso (pure-Rust SQLite) database, the pi status line, and platform-specific service installation.
 
 ## Key Modules
 
 | Module | Path | Purpose |
 |--------|------|---------|
 | `bot/` | `src/bot/` | Update handler, commands, per-chat state, transport, progress stream, status message, forum topic titles |
+| `bot/outbox.rs` | `src/bot/outbox.rs` | Typed per-chat Telegram outbox: functional and cosmetic lanes, coalescing, deadlines, retries |
 | `pi/` | `src/pi/` | Pi agent session management (trait + RPC impl + registry + tree + notes) |
 | `install/` | `src/install/` | Gateway service installation for launchd (macOS) |
 | `voice/` | `src/voice/` | Voice message transcription (3 backends, only OpenAI wired) |
@@ -84,7 +85,8 @@ cp .env.example .env                     # Or use .env as fallback
 - **Session management**: per-topic actor-owned `SessionRegistry::fork`; root registry is control-only. Owner disposes before `Exited`; failed disposal retains the owner for retry. A panic is global by design (`panic = "abort"`) and is raised only when continuing is impossible — do not add per-actor panic recovery or `catch_unwind`. `pi::process::command` also arms a parent-death signal in the child, so a death without dispose (`panic = "abort"`, `SIGKILL`) still stops Pi: the signal reaches the direct child, and the child's stdin closes with the dead parent so it exits on EOF. Descendants are covered only as far as that shutdown and the dispose path reach; a descendant outside Pi's process group is not covered.
 - **Default model**: Pi global `settings.json` is the only source for new processes. General `/model` writes it under the Pi-compatible lock with readback; topic `/model` remains session-only. Legacy tgpi startup `pi.model` / `PI_MODEL` override is ignored.
 - **Conversation actors**: serialize updates per full chat/thread key; active text uses RPC steering. Session startup is payload-driven: restore for valid session-requiring updates, fresh-if-unbound for topic initialization, skip for control/invalid updates.
-- **Streaming**: `PiEvent` enum + mpsc channel; `bot/progress.rs` sends the answer, each reasoning block and every tool call as separate messages
+- **Outbox**: every Telegram write goes through `bot/outbox.rs`; producers enqueue without awaiting network I/O. Functional and cosmetic lanes each preserve per-chat ordering; cosmetic updates coalesce and have short deadlines, so they cannot delay functional messages.
+- **Streaming**: `PiEvent` enum + mpsc channel; `TurnPrinter` sends rich turn messages through the outbox
 - **Status message**: one pinned message per chat key, edited in place; `/clear` posts a fresh one
 - **Proxy**: set on the shared `reqwest::Client` in `bot/mod.rs`, not via env vars
 

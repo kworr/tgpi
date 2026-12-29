@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use tgbot::types::Message;
 
 use crate::bot::handler::HandlerState;
+use crate::bot::outbox::Outbox;
 use crate::bot::picker::{ModelPicker, PickerCache};
 use crate::bot::router::Router;
 use crate::bot::state::BotChatState;
@@ -182,6 +183,7 @@ pub(super) fn handler_state(dir: &std::path::Path) -> HandlerState {
         picker_cache: PickerCache::default(),
         tool_state: ToolStateStore::default(),
         store,
+        outbox: Outbox::default(),
         bot_username: None,
         config,
     }
@@ -410,21 +412,39 @@ fn actor_loop_processes_a_routed_update() {
 }
 
 #[test]
-fn abort_keeps_previous_cleanup_before_next_work() {
+fn cleanup_typing_and_help_keep_lane_order_without_blocking_requests() {
     smol::block_on(async_compat::Compat::new(async {
         let dir = tempfile::TempDir::new().expect("temp dir");
-        let mut state = handler_state(dir.path());
-        let (dispose_tx, _dispose_rx) = mpsc::bounded(1);
-        state.sessions = SessionRegistry::with_factory(
-            state.config.clone(),
-            state.store.clone(),
-            session_factory_with_dispose_signal(dir.path(), dispose_tx),
-        );
         let key = ConversationKey::Telegram {
             chat_id: 10,
             message_thread_id: 20,
         };
         let chat_key = chat_key(&key);
+        let (prompt_tx, _prompt_rx) = mpsc::bounded(10);
+        let session_path = dir.path().join("session.jsonl");
+        let factory_prompts = prompt_tx.clone();
+        let factory_path = session_path.clone();
+        let factory: Arc<SessionFactory> = Arc::new(move |config, ctx, _bootstrap| {
+            let prompts = factory_prompts.clone();
+            let session_path = factory_path.clone();
+            Box::pin(async move {
+                let session = FakeSession {
+                    info: SessionInfo {
+                        session_id: ctx.to_string(),
+                        session_path,
+                        workspace: config.workspace.clone(),
+                        model: None,
+                        session_name: None,
+                    },
+                    prompts,
+                    dispose_tx: None,
+                };
+                Ok(Arc::new(session) as Arc<dyn PiSession>)
+            })
+        });
+        let mut state = handler_state(dir.path());
+        state.sessions =
+            SessionRegistry::with_factory(state.config.clone(), state.store.clone(), factory);
         state.chat_state.track_reaction(&chat_key, 10, 2).await;
 
         let listener = smol::net::TcpListener::bind("127.0.0.1:0")
@@ -434,29 +454,25 @@ fn abort_keeps_previous_cleanup_before_next_work() {
         let bot = loopback_client(address);
         let (clear_seen_tx, clear_seen_rx) = mpsc::bounded(1);
         let (release_clear_tx, release_clear_rx) = mpsc::bounded(1);
-        let (abort_seen_tx, abort_seen_rx) = mpsc::bounded(1);
         let (typing_seen_tx, typing_seen_rx) = mpsc::bounded(1);
         let (release_typing_tx, release_typing_rx) = mpsc::bounded(1);
         let (help_seen_tx, help_seen_rx) = mpsc::bounded(1);
-
-        let mut server = smol::spawn(async move {
-            let mut handlers = Vec::new();
-            for _ in 0..6 {
+        let server = smol::spawn(async move {
+            loop {
                 let (mut stream, _) = listener.accept().await.expect("accept request");
                 let clear_seen = clear_seen_tx.clone();
                 let release_clear = release_clear_rx.clone();
-                let abort_seen = abort_seen_tx.clone();
                 let typing_seen = typing_seen_tx.clone();
                 let release_typing = release_typing_rx.clone();
                 let help_seen = help_seen_tx.clone();
-                handlers.push(smol::spawn(async move {
+                smol::spawn(async move {
                     let request = read_json_request(&mut stream).await;
                     if request["reaction"]
                         .as_array()
                         .is_some_and(|reaction| reaction.is_empty())
                     {
-                        clear_seen.send(()).await.ok();
-                        release_clear.recv().await.ok();
+                        let _ = clear_seen.try_send(());
+                        let _ = release_clear.recv().await;
                         let _ = write_json_response(
                             &mut stream,
                             r#"{"ok":true,"result":true}"#,
@@ -468,16 +484,9 @@ fn abort_keeps_previous_cleanup_before_next_work() {
                             r#"{"ok":true,"result":true}"#,
                         )
                         .await;
-                    } else if request["text"] == "🛑 Aborted." {
-                        let _ = write_json_response(
-                            &mut stream,
-                            r#"{"ok":true,"result":{"message_id":99,"date":0,"chat":{"id":10,"type":"supergroup","title":"T"}}}"#,
-                        )
-                        .await;
-                        abort_seen.send(()).await.ok();
                     } else if request["action"] == "typing" {
-                        typing_seen.send(()).await.ok();
-                        release_typing.recv().await.ok();
+                        let _ = typing_seen.try_send(());
+                        let _ = release_typing.recv().await;
                         let _ = write_json_response(
                             &mut stream,
                             r#"{"ok":true,"result":true}"#,
@@ -487,19 +496,23 @@ fn abort_keeps_previous_cleanup_before_next_work() {
                         .as_str()
                         .is_some_and(|text| text.contains("General:"))
                     {
+                        let _ = help_seen.try_send(());
                         let _ = write_json_response(
                             &mut stream,
                             r#"{"ok":true,"result":{"message_id":99,"date":0,"chat":{"id":10,"type":"supergroup","title":"T"}}}"#,
                         )
                         .await;
-                        help_seen.send(()).await.ok();
+                    } else if request.get("text").is_some() {
+                        let _ = write_json_response(
+                            &mut stream,
+                            r#"{"ok":true,"result":{"message_id":99,"date":0,"chat":{"id":10,"type":"supergroup","title":"T"}}}"#,
+                        )
+                        .await;
                     } else {
                         panic!("unexpected Telegram request: {request}");
                     }
-                }));
-            }
-            for handler in handlers {
-                handler.await;
+                })
+                .detach();
             }
         });
 
@@ -514,9 +527,8 @@ fn abort_keeps_previous_cleanup_before_next_work() {
             Duration::from_millis(5),
         );
         let handle = router.handle();
-
         handle
-            .update(key.clone(), BotUpdate::Text(other_message()))
+            .update(key.clone(), BotUpdate::Other(other_message()))
             .await
             .expect("route previous work");
         assert!(
@@ -525,56 +537,32 @@ fn abort_keeps_previous_cleanup_before_next_work() {
         );
 
         handle
-            .update(key.clone(), command(Command::Abort))
-            .await
-            .expect("route abort");
-        assert!(
-            signaled(&abort_seen_rx, Duration::from_secs(1)).await,
-            "abort was not acknowledged"
-        );
-
-        handle
-            .update(key.clone(), BotUpdate::Text(message()))
+            .update(key.clone(), BotUpdate::Text(text_message("next")))
             .await
             .expect("route next work");
-        let early_typing = signaled(&typing_seen_rx, Duration::from_millis(200)).await;
+        let early_typing = signaled(&typing_seen_rx, Duration::from_millis(150)).await;
+        assert!(
+            !early_typing,
+            "typing overtook the cleanup reaction in the cosmetic lane"
+        );
 
-        release_clear_tx.send(()).await.ok();
-        let typing_after_cleanup = early_typing
-            || signaled(&typing_seen_rx, Duration::from_secs(1)).await;
-        release_clear_tx.send(()).await.ok();
-        release_typing_tx.send(()).await.ok();
         handle
             .update(key.clone(), command(Command::Help))
             .await
-            .expect("route help barrier");
+            .expect("route help");
         assert!(
             signaled(&help_seen_rx, Duration::from_secs(1)).await,
-            "help did not run after the previous prompt"
+            "functional help waited behind the blocked cosmetic lane"
         );
-        router.shutdown().await;
 
-        let server_finished = smol::future::or(
-            async {
-                (&mut server).await;
-                true
-            },
-            async {
-                smol::Timer::after(Duration::from_secs(2)).await;
-                false
-            },
-        )
-        .await;
-        if !server_finished {
-            server.cancel().await;
-        }
-
+        release_clear_tx.send(()).await.ok();
         assert!(
-            !early_typing,
-            "next work started before previous cleanup finished"
+            signaled(&typing_seen_rx, Duration::from_secs(1)).await,
+            "typing did not run after cleanup"
         );
-        assert!(typing_after_cleanup, "next work did not start after cleanup");
-        assert!(server_finished, "loopback server did not finish");
+        release_typing_tx.try_send(()).ok();
+        router.shutdown().await;
+        server.cancel().await;
     }));
 }
 
@@ -729,7 +717,7 @@ fn abort_before_session_creation_cancels_prompt_after_cleanup() {
 }
 
 #[test]
-fn abort_with_idle_session_cancels_before_prompt_submission() {
+fn blocked_typing_does_not_delay_prompt_submission() {
     smol::block_on(async_compat::Compat::new(async {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let key = ConversationKey::Telegram {
@@ -775,40 +763,19 @@ fn abort_with_idle_session_cancels_before_prompt_submission() {
         let bot = loopback_client(address);
         let (typing_started_tx, typing_started_rx) = mpsc::bounded(1);
         let (release_typing_tx, release_typing_rx) = mpsc::bounded(1);
-        let (abort_seen_tx, abort_seen_rx) = mpsc::bounded(1);
-        let (cleanup_seen_tx, cleanup_seen_rx) = mpsc::bounded(1);
-        let typing_calls = Arc::new(AtomicUsize::new(0));
         let server = smol::spawn(async move {
-            let mut handlers = Vec::new();
             loop {
                 let (mut stream, _) = listener.accept().await.expect("accept request");
                 let typing_started = typing_started_tx.clone();
                 let release_typing = release_typing_rx.clone();
-                let abort_seen = abort_seen_tx.clone();
-                let cleanup_seen = cleanup_seen_tx.clone();
-                let typing_calls = typing_calls.clone();
-                handlers.push(smol::spawn(async move {
+                smol::spawn(async move {
                     let request = read_json_request(&mut stream).await;
-                    if request["text"] == "🛑 Aborted." {
-                        let _ = write_json_response(
-                            &mut stream,
-                            r#"{"ok":true,"result":{"message_id":99,"date":0,"chat":{"id":10,"type":"supergroup","title":"T"}}}"#,
-                        )
-                        .await;
-                        abort_seen.send(()).await.ok();
-                    } else if request.get("action").is_some() {
-                        if typing_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                            typing_started.send(()).await.ok();
-                            release_typing.recv().await.ok();
-                        }
+                    if request["action"] == "typing" {
+                        let _ = typing_started.try_send(());
+                        let _ = release_typing.recv().await;
                         let _ =
                             write_json_response(&mut stream, r#"{"ok":true,"result":true}"#).await;
                     } else if request.get("reaction").is_some() {
-                        if request["reaction"] == serde_json::json!([])
-                            && request["message_id"] == 3
-                        {
-                            cleanup_seen.send(()).await.ok();
-                        }
                         let _ =
                             write_json_response(&mut stream, r#"{"ok":true,"result":true}"#).await;
                     } else if request.get("text").is_some() {
@@ -820,7 +787,8 @@ fn abort_with_idle_session_cancels_before_prompt_submission() {
                     } else {
                         panic!("unexpected Telegram request: {request}");
                     }
-                }));
+                })
+                .detach();
             }
         });
 
@@ -838,61 +806,30 @@ fn abort_with_idle_session_cancels_before_prompt_submission() {
         handle
             .update(
                 key.clone(),
-                BotUpdate::Text(text_message_with_id(1, "cancel idle")),
+                BotUpdate::Text(text_message_with_id(1, "prompt while typing blocked")),
             )
             .await
-            .expect("route idle-session prompt");
+            .expect("route prompt");
         assert!(
             signaled(&typing_started_rx, Duration::from_secs(1)).await,
             "typing did not start"
         );
-        assert!(state.sessions.get(&ctx).await.is_some());
-
-        handle
-            .update(key.clone(), command(Command::Abort))
-            .await
-            .expect("route abort");
-        assert!(
-            signaled(&abort_seen_rx, Duration::from_secs(1)).await,
-            "abort was not acknowledged"
-        );
-        release_typing_tx.send(()).await.ok();
-        let canceled_prompt = smol::future::or(
+        let submitted = smol::future::or(
             async { prompt_rx.recv().await.ok() },
             async {
-                smol::Timer::after(Duration::from_millis(200)).await;
+                smol::Timer::after(Duration::from_millis(300)).await;
                 None
             },
         )
         .await;
-
-        handle
-            .update(
-                key.clone(),
-                BotUpdate::Text(text_message_with_id(3, "next idle")),
-            )
-            .await
-            .expect("route next prompt");
-        let next_prompt = smol::future::or(
-            async { prompt_rx.recv().await.ok() },
-            async {
-                smol::Timer::after(Duration::from_secs(1)).await;
-                None
-            },
-        )
-        .await;
-        assert!(
-            signaled(&cleanup_seen_rx, Duration::from_secs(1)).await,
-            "next work cleanup did not finish"
+        assert_eq!(
+            submitted.as_deref(),
+            Some("prompt while typing blocked"),
+            "blocked typing delayed prompt submission"
         );
+        release_typing_tx.try_send(()).ok();
         router.shutdown().await;
         server.cancel().await;
-
-        assert!(
-            canceled_prompt.is_none(),
-            "cancelled idle-session prompt was submitted: {canceled_prompt:?}"
-        );
-        assert_eq!(next_prompt.as_deref(), Some("next idle"));
     }));
 }
 

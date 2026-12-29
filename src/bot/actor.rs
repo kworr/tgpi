@@ -12,7 +12,8 @@ use tgbot::types::{CallbackQuery, Message};
 use super::commands::Command;
 use super::handler::HandlerState;
 use super::router::{ActorContext, ActorUpdate, ConversationKey};
-use super::{commands, handler, state, status, tg, topic, transport};
+use super::outbox::StatusRequest;
+use super::{commands, handler, state, tg, topic, transport};
 use crate::error::{Result, pi_session};
 use crate::pi::session::{PiSession, PromptGate, SessionContext};
 
@@ -227,7 +228,13 @@ impl Actor {
         );
         drop(running);
         let key = chat_key(self.ctx.key());
-        handler::clear_tracked_reaction(&self.bot, &self.state.chat_state, &key).await;
+        handler::clear_tracked_reaction(
+            &self.state.outbox,
+            &self.bot,
+            &self.state.chat_state,
+            &key,
+        )
+        .await;
         self.report_dropped(dropped).await;
         latest_seq
     }
@@ -289,7 +296,13 @@ impl Actor {
         let future = async move {
             let result = dispatch_work(&bot, &state, &key, update.payload, dispatch_gate).await;
             let chat_key = chat_key(&key);
-            handler::clear_tracked_reaction(&bot, &state.chat_state, &chat_key).await;
+            handler::clear_tracked_reaction(
+                &state.outbox,
+                &bot,
+                &state.chat_state,
+                &chat_key,
+            )
+            .await;
             if context.is_stopped() {
                 return;
             }
@@ -329,6 +342,7 @@ impl Actor {
                 "Pi RPC failed; attempting restart; current update and RPC-queued steering will not be replayed",
             );
             if let Err(report_error) = handler::report_error(
+                &state.outbox,
                 &bot,
                 *chat_id,
                 transport::thread_field(*chat_id, *message_thread_id),
@@ -477,15 +491,13 @@ impl Actor {
                     warn!("actor steering failed: error={error}");
                     if !self.ctx.is_stopped()
                         && let Some(message) = update_message(&update.payload)
-                        && let Err(report_error) = transport::send_error(
+                    {
+                        self.state.outbox.send_error(
                             &self.bot,
                             tg::chat_id(message),
                             tg::thread_id(message),
-                            &format!("❌ {error}"),
-                        )
-                        .await
-                    {
-                        warn!("failed to report steering error: error={report_error}");
+                            format!("❌ {error}"),
+                        );
                     }
                 }
             }
@@ -513,6 +525,7 @@ impl Actor {
             message_thread_id,
         } = self.ctx.key();
         if let Err(error) = handler::report_error(
+            &self.state.outbox,
             &self.bot,
             *chat_id,
             transport::thread_field(*chat_id, *message_thread_id),
@@ -598,28 +611,20 @@ impl Actor {
         }
         match result {
             Ok(()) => {
-                if let Err(error) = transport::send_in(
+                self.state.outbox.send_in(
                     &self.bot,
                     tg::chat_id(message),
                     tg::thread_id(message),
                     "🛑 Aborted.",
-                )
-                .await
-                {
-                    warn!("failed to confirm abort: error={error}");
-                }
+                );
             }
             Err(error) => {
-                if let Err(report_error) = transport::send_error(
+                self.state.outbox.send_error(
                     &self.bot,
                     tg::chat_id(message),
                     tg::thread_id(message),
-                    &format!("❌ Abort failed: {error}"),
-                )
-                .await
-                {
-                    warn!("failed to report abort error: error={report_error}");
-                }
+                    format!("❌ Abort failed: {error}"),
+                );
             }
         }
     }
@@ -636,16 +641,12 @@ impl Actor {
             Command::Retry => "/retry",
             _ => return,
         };
-        if let Err(error) = transport::send_in(
+        self.state.outbox.send_in(
             &self.bot,
             tg::chat_id(message),
             tg::thread_id(message),
             format!("⏳ Agent is busy. {name} is available when the run finishes."),
-        )
-        .await
-        {
-            warn!("failed to report busy command: error={error}");
-        }
+        );
     }
 }
 
@@ -749,14 +750,12 @@ async fn ensure_session(
         }
     };
     if let Err(error) = result {
-        transport::send_error(
+        state.outbox.send_error(
             bot,
             key.chat_id(),
             transport::thread_field(key.chat_id(), key.thread_id()),
-            &format!("❌ Session error: {error}"),
-        )
-        .await
-        .stack()?;
+            format!("❌ Session error: {error}"),
+        );
         return Err(error);
     }
     Ok(())
@@ -804,7 +803,7 @@ async fn dispatch_work(
         BotUpdate::TopicName(message) => {
             if let Some(name) = tg::topic_name(&message) {
                 let key = state::chat_key(tg::chat_id(&message), tg::thread_id(&message));
-                topic::remember(state, &key, name).await;
+                topic::remember(&state.store, &key, name).await;
             }
             Ok(())
         }
@@ -825,7 +824,7 @@ async fn initialize_session(
         .ok_or_else(|| pi_session("Session initialization produced no session"))
         .stack()?;
     let info = session.info();
-    transport::send_in_html(
+    state.outbox.send_in_html(
         bot,
         key.chat_id(),
         transport::thread_field(key.chat_id(), key.thread_id()),
@@ -833,21 +832,21 @@ async fn initialize_session(
             "✅ New session created.\nWorkspace: <code>{}</code>",
             info.workspace.display()
         ),
-    )
-    .await
-    .stack()?;
+    );
     // A fresh topic gets its pinned status line straight away instead of after the first prompt.
-    status::ensure(
+    state.outbox.ensure_status(
         bot,
-        state,
-        &chat_key(key),
-        key.chat_id(),
-        transport::thread_field(key.chat_id(), key.thread_id()),
-        &info.session_path,
+        StatusRequest::new(
+            &state.config,
+            &state.store,
+            &chat_key(key),
+            key.chat_id(),
+            transport::thread_field(key.chat_id(), key.thread_id()),
+            &info.session_path,
+        ),
         // No prompt follows, so the fresh session starts idle.
         false,
-    )
-    .await;
+    );
     Ok(())
 }
 

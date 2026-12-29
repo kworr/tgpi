@@ -13,8 +13,8 @@ use tgbot::types::{
 };
 
 use crate::bot::handler::HandlerState;
+use crate::bot::outbox::Outbox;
 use crate::bot::tg;
-use crate::bot::transport;
 use crate::pi::session::PromptGate;
 
 /// All tgpi bot commands.
@@ -116,22 +116,20 @@ pub async fn dispatch(
 ) -> crate::error::Result<()> {
     match cmd {
         Command::Start => {}
-        Command::Help => send_help(bot, msg).await?,
+        Command::Help => send_help(&state.outbox, bot, msg).await?,
         Command::New => {
-            transport::send_error(
+            state.outbox.send_error(
                 bot,
                 tg::chat_id(msg),
                 tg::thread_id(msg),
                 "❌ /new topic creation is unavailable in this path.",
-            )
-            .await
-            .stack()?;
+            );
         }
         Command::Clear => sessions::cmd_clear(bot, msg, state).await?,
         Command::Sessions => sessions::cmd_sessions(bot, msg, state).await?,
         Command::Handback => sessions::cmd_handback(bot, msg, state).await?,
         Command::Abort => {
-            crate::bot::handler::abort_handler(bot, msg).await?;
+            crate::bot::handler::abort_handler(&state.outbox, bot, msg).await?;
         }
         Command::Retry => {
             crate::bot::handler::retry_handler(bot, msg, state, prompt_gate).await?;
@@ -144,24 +142,28 @@ pub async fn dispatch(
 }
 
 /// Show the General control keyboard without creating a session.
-pub async fn send_general_start(bot: &Client, msg: &Message) -> crate::error::Result<()> {
-    transport::send_in_with_markup(
+pub async fn send_general_start(
+    outbox: &Outbox,
+    bot: &Client,
+    msg: &Message,
+) -> crate::error::Result<()> {
+    outbox.send_in_with_markup(
         bot,
         tg::chat_id(msg),
         tg::thread_id(msg),
         "👋 <b>Welcome to tgpi</b>\n\nChoose a command:",
         general_keyboard(),
-    )
-    .await
-    .stack()?;
+    );
     Ok(())
 }
 
 /// Render the same static help in General and forum topics.
-pub async fn send_help(bot: &Client, msg: &Message) -> crate::error::Result<()> {
-    transport::send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), help_text())
-        .await
-        .stack()?;
+pub async fn send_help(
+    outbox: &Outbox,
+    bot: &Client,
+    msg: &Message,
+) -> crate::error::Result<()> {
+    outbox.send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), help_text());
     Ok(())
 }
 

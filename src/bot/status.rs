@@ -12,18 +12,18 @@ use std::path::Path;
 
 use log::{info, warn};
 use tgbot::api::Client;
-use tgbot::types::{DeleteMessage, Message, PinChatMessage};
+use tgbot::types::{DeleteMessage, PinChatMessage};
 
-use crate::bot::handler::HandlerState;
 use crate::bot::state::ChatKey;
 use crate::bot::{
-    tg, topic, transport,
+    topic, transport,
     transport::{ChatId, MessageId, ThreadId},
 };
 use crate::error::Result;
 use crate::format::escape_html;
 use crate::status;
-use crate::store::ChatState;
+use crate::config::TgpiConfig;
+use crate::store::{ChatState, ChatStore};
 
 /// The text of a status message: the counters on the first line, the model and the
 /// session tag marked with the stats icon on the second line.
@@ -84,8 +84,19 @@ pub fn session_tag(session_path: &Path) -> String {
     }
 }
 
-async fn update_store(state: &HandlerState, key: &ChatKey, change: impl FnOnce(&mut ChatState)) {
-    if let Err(e) = state.store.update(key, change).await {
+/// Borrowed inputs for one status operation executed inside an outbox lane.
+pub(crate) struct StatusTarget<'a> {
+    pub bot: &'a Client,
+    pub config: &'a TgpiConfig,
+    pub store: &'a ChatStore,
+    pub key: &'a ChatKey,
+    pub chat: ChatId,
+    pub thread: Option<ThreadId>,
+    pub session_path: &'a Path,
+}
+
+async fn update_store(store: &ChatStore, key: &ChatKey, change: impl FnOnce(&mut ChatState)) {
+    if let Err(e) = store.update(key, change).await {
         warn!("cannot persist chat state: key={} error={}", key, e);
     }
 }
@@ -94,68 +105,90 @@ async fn update_store(state: &HandlerState, key: &ChatKey, change: impl FnOnce(&
 ///
 /// `active` marks a run that is about to start. A session created without a prompt
 /// passes `false`, so a fresh topic shows the idle line until its first turn.
-///
-/// Returns the message id. Pin failures are logged and do not fail the turn: the
-/// message is still edited in place.
-pub async fn ensure(
-    bot: &Client,
-    state: &HandlerState,
-    key: &ChatKey,
-    chat: ChatId,
-    thread: Option<ThreadId>,
-    session_path: &Path,
-    active: bool,
-) -> Option<MessageId> {
-    let stored = match state.store.get(key).await {
+pub(crate) async fn ensure_local(target: StatusTarget<'_>, active: bool) {
+    let StatusTarget {
+        bot,
+        config,
+        store,
+        key,
+        chat,
+        thread,
+        session_path,
+    } = target;
+    let stored = match store.get(key).await {
         Ok(stored) => stored,
         Err(error) => {
             warn!("cannot read chat state: key={key} error={error}");
             None
         }
     };
-    let snapshot = snapshot_of(state, session_path).await;
+    let snapshot = snapshot_of(config, session_path).await;
     // The topic title follows the session name whether or not the status line is on.
     topic::sync(
         bot,
-        state,
+        store,
         key,
         chat,
         thread,
         snapshot.session_name.as_deref(),
     )
     .await;
-    if !state.config.status_enabled {
-        return None;
+    if !config.status_enabled {
+        return;
     }
     let text = status_text_with_activity(&snapshot, session_path, active);
 
     match stored.as_ref().and_then(|chat| chat.status_message_id) {
         Some(message_id) => match transport::edit_text(bot, chat, message_id, &text).await {
             Ok(()) => {
-                update_store(state, key, |chat| {
+                update_store(store, key, |chat| {
                     chat.session_path = Some(session_path.to_path_buf());
                     chat.status_message_id = Some(message_id);
                 })
                 .await;
-                Some(message_id)
             }
             Err(e) if is_missing_message(&e) => {
                 info!(
                     "status message is gone, posting a new one: key={} message_id={}",
                     key, message_id
                 );
-                create(bot, state, key, chat, thread, session_path, &text).await
+                create(
+                    StatusTarget {
+                        bot,
+                        config,
+                        store,
+                        key,
+                        chat,
+                        thread,
+                        session_path,
+                    },
+                    &text,
+                )
+                .await;
             }
             Err(e) => {
                 warn!("cannot edit status message: key={} error={}", key, e);
-                update_store(state, key, |chat| {
+                update_store(store, key, |chat| {
                     chat.status_message_id = Some(message_id);
                 })
                 .await;
-                Some(message_id)
             }
         },
-        None => create(bot, state, key, chat, thread, session_path, &text).await,
+        None => {
+            create(
+                StatusTarget {
+                    bot,
+                    config,
+                    store,
+                    key,
+                    chat,
+                    thread,
+                    session_path,
+                },
+                &text,
+            )
+            .await;
+        }
     }
 }
 
@@ -165,39 +198,55 @@ pub async fn ensure(
 /// with the fresh status line instead of a separate confirmation. The previous message
 /// is left in the chat, still pinned, and is no longer edited. A failing post leaves no
 /// id, and the next turn posts one.
-pub async fn reset(
-    bot: &Client,
-    state: &HandlerState,
-    key: &ChatKey,
-    chat: ChatId,
-    thread: Option<ThreadId>,
-    session_path: &Path,
-) -> Option<MessageId> {
-    if !state.config.status_enabled {
+pub(crate) async fn reset_local(target: StatusTarget<'_>) -> Option<MessageId> {
+    let StatusTarget {
+        bot,
+        config,
+        store,
+        key,
+        chat,
+        thread,
+        session_path,
+    } = target;
+    if !config.status_enabled {
         return None;
     }
 
     // The old message stays in the chat; only the store forgets it.
-    update_store(state, key, |chat| {
+    update_store(store, key, |chat| {
         chat.session_path = Some(session_path.to_path_buf());
         chat.status_message_id = None;
     })
     .await;
 
-    let text = refresh_text(state, session_path).await;
-    create(bot, state, key, chat, thread, session_path, &text).await
+    let snapshot = snapshot_of(config, session_path).await;
+    let text = status_text(&snapshot, session_path);
+    create(
+        StatusTarget {
+            bot,
+            config,
+            store,
+            key,
+            chat,
+            thread,
+            session_path,
+        },
+        &text,
+    )
+    .await
 }
 
 /// Post a status message and pin it.
-async fn create(
-    bot: &Client,
-    state: &HandlerState,
-    key: &ChatKey,
-    chat: ChatId,
-    thread: Option<ThreadId>,
-    session_path: &Path,
-    text: &str,
-) -> Option<MessageId> {
+async fn create(target: StatusTarget<'_>, text: &str) -> Option<MessageId> {
+    let StatusTarget {
+        bot,
+        config,
+        store,
+        key,
+        chat,
+        thread,
+        session_path,
+    } = target;
     let message = match transport::send_in_html(bot, chat, thread, text).await {
         Ok(message) => message,
         Err(e) => {
@@ -207,12 +256,12 @@ async fn create(
     };
     // The id is stored before the pin: the pin notice can reach the update handler
     // before the pin call returns, and the notice is matched against this id.
-    update_store(state, key, |chat| {
+    update_store(store, key, |chat| {
         chat.session_path = Some(session_path.to_path_buf());
         chat.status_message_id = Some(message.id);
     })
     .await;
-    if state.config.status_pin
+    if config.status_pin
         && let Err(e) = pin(bot, chat, message.id).await
     {
         warn!(
@@ -227,19 +276,24 @@ async fn create(
 ///
 /// `pinChatMessage` answers with `true`, not with that notice, so the notice is matched
 /// by the message it announces: only a notice about a status message is removed.
-pub async fn drop_pin_notice(bot: &Client, state: &HandlerState, msg: &Message, pinned: MessageId) {
-    if state.store.status_owner(pinned).await.is_none() {
+pub(crate) async fn drop_pin_notice_local(
+    bot: &Client,
+    store: &ChatStore,
+    chat: ChatId,
+    notice: MessageId,
+    pinned: MessageId,
+) {
+    if store.status_owner(pinned).await.is_none() {
         return;
     }
-    let chat = tg::chat_id(msg);
-    match transport::execute_retrying(bot, || DeleteMessage::new(chat, msg.id)).await {
+    match transport::execute_retrying(bot, || DeleteMessage::new(chat, notice)).await {
         Ok(_) => info!(
             "deleted the status pin notice: chat={} notice_id={} pinned_id={}",
-            chat, msg.id, pinned
+            chat, notice, pinned
         ),
         Err(e) => warn!(
             "cannot delete the status pin notice: chat={} notice_id={} error={}",
-            chat, msg.id, e
+            chat, notice, e
         ),
     }
 }
@@ -255,20 +309,22 @@ pub async fn pin(bot: &Client, chat: ChatId, message_id: MessageId) -> Result<()
 
 /// Rename the forum topic to the session name, when the two differ.
 ///
-/// The end of a turn calls this when no status message is kept, so the auto-title of a
-/// fresh session reaches the topic whether or not the status line is on.
-pub async fn sync_topic(
-    bot: &Client,
-    state: &HandlerState,
-    key: &ChatKey,
-    chat: ChatId,
-    thread: Option<ThreadId>,
-    session_path: &Path,
-) {
-    let snapshot = snapshot_of(state, session_path).await;
+/// The end of a turn calls this when no status message is kept, so the auto-title of
+/// a fresh session reaches the topic whether or not the status line is on.
+pub(crate) async fn sync_topic_local(target: StatusTarget<'_>) {
+    let StatusTarget {
+        bot,
+        config,
+        store,
+        key,
+        chat,
+        thread,
+        session_path,
+    } = target;
+    let snapshot = snapshot_of(config, session_path).await;
     topic::sync(
         bot,
-        state,
+        store,
         key,
         chat,
         thread,
@@ -277,43 +333,42 @@ pub async fn sync_topic(
     .await;
 }
 
-pub struct StatusRefreshArgs<'a> {
-    pub key: &'a ChatKey,
-    pub chat: ChatId,
-    pub message_id: MessageId,
-    pub session_path: &'a Path,
-    pub active: bool,
-}
-
 /// Refresh the stored status message after the session moved on.
-pub async fn refresh(bot: &Client, state: &HandlerState, args: StatusRefreshArgs<'_>) {
-    let StatusRefreshArgs {
+pub(crate) async fn refresh_local(target: StatusTarget<'_>, active: bool) {
+    let StatusTarget {
+        bot,
+        config,
+        store,
         key,
         chat,
-        message_id,
         session_path,
-        active,
-    } = args;
-    let snapshot = snapshot_of(state, session_path).await;
-    if !state.config.status_enabled {
+        ..
+    } = target;
+    if !config.status_enabled {
         return;
     }
+    let message_id = match store.get(key).await {
+        Ok(Some(chat)) => chat.status_message_id,
+        Ok(None) => None,
+        Err(error) => {
+            warn!("cannot read chat state: key={key} error={error}");
+            None
+        }
+    };
+    let Some(message_id) = message_id else {
+        return;
+    };
+    let snapshot = snapshot_of(config, session_path).await;
     let text = status_text_with_activity(&snapshot, session_path, active);
     if let Err(e) = transport::edit_text(bot, chat, message_id, &text).await {
         warn!("status update failed: key={} error={}", key, e);
     }
 }
 
-/// The status text for `session_path`, read off the event loop.
-async fn refresh_text(state: &HandlerState, session_path: &Path) -> String {
-    let snapshot = snapshot_of(state, session_path).await;
-    status_text(&snapshot, session_path)
-}
-
 /// The status snapshot of `session_path`, read off the event loop.
-async fn snapshot_of(state: &HandlerState, session_path: &Path) -> status::StatusSnapshot {
+async fn snapshot_of(config: &TgpiConfig, session_path: &Path) -> status::StatusSnapshot {
     let path = session_path.to_path_buf();
-    let workspace = state.config.workspace.clone();
+    let workspace = config.workspace.clone();
     smol::unblock(move || status::snapshot(&path, &workspace)).await
 }
 

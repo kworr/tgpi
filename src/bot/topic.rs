@@ -9,9 +9,9 @@ use log::{info, warn};
 use tgbot::api::Client;
 use tgbot::types::EditForumTopic;
 
-use crate::bot::handler::HandlerState;
 use crate::bot::state::ChatKey;
 use crate::bot::transport::{self, ChatId, ThreadId};
+use crate::store::ChatStore;
 
 /// Longest topic title Telegram accepts.
 const TITLE_LIMIT: usize = 128;
@@ -22,7 +22,7 @@ const GENERAL_THREAD: ThreadId = 1;
 /// Rename the topic to the session name when the two differ.
 pub async fn sync(
     bot: &Client,
-    state: &HandlerState,
+    store: &ChatStore,
     key: &ChatKey,
     chat: ChatId,
     thread: Option<ThreadId>,
@@ -35,7 +35,7 @@ pub async fn sync(
         return;
     }
     let name: String = session_name.trim().chars().take(TITLE_LIMIT).collect();
-    if name.is_empty() || stored_name(state, key).await.as_deref() == Some(name.as_str()) {
+    if name.is_empty() || stored_name(store, key).await.as_deref() == Some(name.as_str()) {
         return;
     }
 
@@ -46,7 +46,7 @@ pub async fn sync(
     {
         Ok(_) => {
             info!("renamed forum topic: key={} name={}", key, name);
-            remember(state, key, &name).await;
+            remember(store, key, &name).await;
         }
         Err(e) => warn!(
             "cannot rename forum topic: key={} name={} error={}",
@@ -56,13 +56,12 @@ pub async fn sync(
 }
 
 /// Record a title Telegram reports, so the next comparison uses the real one.
-pub async fn remember(state: &HandlerState, key: &ChatKey, name: &str) {
+pub async fn remember(store: &ChatStore, key: &ChatKey, name: &str) {
     let name = name.trim();
-    if name.is_empty() || stored_name(state, key).await.as_deref() == Some(name) {
+    if name.is_empty() || stored_name(store, key).await.as_deref() == Some(name) {
         return;
     }
-    if let Err(e) = state
-        .store
+    if let Err(e) = store
         .update(key, |chat| chat.topic_name = Some(name.to_string()))
         .await
     {
@@ -71,8 +70,8 @@ pub async fn remember(state: &HandlerState, key: &ChatKey, name: &str) {
 }
 
 /// The topic title stored for this chat, when one is known.
-async fn stored_name(state: &HandlerState, key: &ChatKey) -> Option<String> {
-    match state.store.get(key).await {
+async fn stored_name(store: &ChatStore, key: &ChatKey) -> Option<String> {
+    match store.get(key).await {
         Ok(chat) => chat.and_then(|chat| chat.topic_name),
         Err(error) => {
             warn!("cannot read topic name: key={key} error={error}");

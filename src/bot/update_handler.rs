@@ -6,7 +6,7 @@ use serde_json::Value;
 use tgbot::api::Client;
 use tgbot::handler::UpdateHandler;
 use tgbot::types::{
-    CallbackQuery, Chat, CreateForumTopic, MaybeInaccessibleMessage, Message, Update, UpdateType,
+    CallbackQuery, Chat, MaybeInaccessibleMessage, Message, Update, UpdateType,
 };
 
 use crate::conversation::GENERAL_THREAD_ID;
@@ -14,7 +14,7 @@ use crate::conversation::GENERAL_THREAD_ID;
 use super::actor::BotUpdate;
 use super::handler::HandlerState;
 use super::router::{ConversationKey, OutgoingAction, RouterHandle};
-use super::{commands, handler, status, tg, transport};
+use super::{commands, handler, tg, transport};
 use crate::error::{Result, fail, to_friendly_error};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,13 +72,13 @@ impl BotHandler {
         };
 
         if let Some(pinned) = tg::pinned_message_id(&message) {
-            let bot = self.tg.clone();
-            let state = self.state.clone();
-            self.outgoing(Some(key), async move {
-                status::drop_pin_notice(&bot, &state, &message, pinned).await;
-                Ok(Value::Null)
-            })
-            .await;
+            self.state.outbox.drop_pin_notice(
+                &self.tg,
+                &self.state.store,
+                tg::chat_id(&message),
+                message.id,
+                pinned,
+            );
             return;
         }
         let command = commands::Command::parse(&message, self.state.bot_username.as_deref());
@@ -142,13 +142,14 @@ impl BotHandler {
     async fn create_topic(&self, key: ConversationKey, message: Message) {
         let bot = self.tg.clone();
         let router = self.router.clone();
+        let outbox = self.state.outbox.clone();
         let chat_id = tg::chat_id(&message);
         let thread_id = tg::thread_id(&message);
         self.outgoing(Some(key), async move {
-            if let Err(error) = create_topic_and_route(&bot, &router, chat_id).await {
+            if let Err(error) = create_topic_and_route(&outbox, &bot, &router, chat_id).await {
                 let report = error.add_err("Could not create topic");
                 if let Err(report_error) =
-                    handler::report_error(&bot, chat_id, thread_id, &report).await
+                    handler::report_error(&outbox, &bot, chat_id, thread_id, &report).await
                 {
                     error!("failed to report topic creation error: {report_error}");
                 }
@@ -162,8 +163,9 @@ impl BotHandler {
         match action {
             ControlAction::GeneralStart => {
                 let bot = self.tg.clone();
+                let outbox = self.state.outbox.clone();
                 self.outgoing(None, async move {
-                    commands::send_general_start(&bot, &message)
+                    commands::send_general_start(&outbox, &bot, &message)
                         .await
                         .map(|_| Value::Null)
                 })
@@ -171,8 +173,9 @@ impl BotHandler {
             }
             ControlAction::GeneralHelp => {
                 let bot = self.tg.clone();
+                let outbox = self.state.outbox.clone();
                 self.outgoing(None, async move {
-                    commands::send_help(&bot, &message)
+                    commands::send_help(&outbox, &bot, &message)
                         .await
                         .map(|_| Value::Null)
                 })
@@ -303,71 +306,53 @@ impl BotHandler {
             chat_id,
             message_thread_id,
         } = &key;
-        let bot = self.tg.clone();
         let chat_id = *chat_id;
         let thread_id = transport::thread_field(chat_id, *message_thread_id);
-        self.outgoing(Some(key), async move {
-            if let Err(report_error) =
-                handler::report_error(&bot, chat_id, thread_id, &report).await
-            {
-                error!("failed to report update delivery error: {report_error}");
-            }
-            Ok::<Value, stacked_errors::Error>(Value::Null)
-        })
-        .await;
+        if let Err(report_error) = handler::report_error(
+            &self.state.outbox,
+            &self.tg,
+            chat_id,
+            thread_id,
+            &report,
+        )
+        .await
+        {
+            error!("failed to report update delivery error: {report_error}");
+        }
     }
 
     async fn reject_message(&self, message: &Message) {
-        let key = match conversation_key(&message.chat, tg::thread_id(message)) {
-            Ok(key) => Some(key),
-            Err(error) => {
-                warn!("rejecting unauthorized message without a conversation key: error={error}");
-                None
-            }
-        };
-        let bot = self.tg.clone();
-        let chat_id = tg::chat_id(message);
-        let thread_id = tg::thread_id(message);
-        self.outgoing(key, async move {
-            transport::send_in(&bot, chat_id, thread_id, "⛔ You are not authorized.")
-                .await
-                .map(|_| Value::Null)
-        })
-        .await;
+        self.state.outbox.send_in(
+            &self.tg,
+            tg::chat_id(message),
+            tg::thread_id(message),
+            "⛔ You are not authorized.",
+        );
     }
 
     async fn reject_callback(
         &self,
         query: CallbackQuery,
-        key: Option<ConversationKey>,
+        _key: Option<ConversationKey>,
         text: &str,
     ) {
-        let bot = self.tg.clone();
-        let text = text.to_string();
-        self.outgoing(key, async move {
-            commands::model::answer(&bot, &query, &text)
-                .await
-                .map(|_| Value::Null)
-        })
-        .await;
+        self.state
+            .outbox
+            .answer_callback(&self.tg, &query.id, Some(text));
     }
 
     async fn send_message_error(
         &self,
         message: &Message,
-        key: Option<ConversationKey>,
+        _key: Option<ConversationKey>,
         reason: &str,
     ) {
-        let bot = self.tg.clone();
-        let chat_id = tg::chat_id(message);
-        let thread_id = tg::thread_id(message);
-        let reason = reason.to_string();
-        self.outgoing(key, async move {
-            transport::send_error(&bot, chat_id, thread_id, &reason)
-                .await
-                .map(|_| Value::Null)
-        })
-        .await;
+        self.state.outbox.send_error(
+            &self.tg,
+            tg::chat_id(message),
+            tg::thread_id(message),
+            reason.to_string(),
+        );
     }
 
     async fn outgoing<F>(&self, key: Option<ConversationKey>, future: F)
@@ -418,13 +403,13 @@ fn control_action(key: &ConversationKey, command: Option<commands::Command>) -> 
 }
 
 async fn create_topic_and_route(
+    outbox: &super::outbox::Outbox,
     bot: &Client,
     router: &RouterHandle<BotUpdate>,
     chat_id: i64,
 ) -> crate::error::Result<()> {
-    let topic =
-        transport::execute_retrying(bot, || CreateForumTopic::new(chat_id, "New session")).await?;
-    let key = topic_conversation_key(chat_id, topic.message_thread_id)?;
+    let thread_id = outbox.create_topic_await(bot, chat_id, "New session").await?;
+    let key = topic_conversation_key(chat_id, thread_id)?;
     router.update(key, BotUpdate::InitializeSession).await?;
     Ok(())
 }
@@ -651,7 +636,7 @@ mod tests {
                 std::time::Duration::from_secs(60),
             );
 
-            create_topic_and_route(&bot, &router.handle(), 10)
+            create_topic_and_route(&crate::bot::outbox::Outbox::default(), &bot, &router.handle(), 10)
                 .await
                 .expect("create and route topic");
 

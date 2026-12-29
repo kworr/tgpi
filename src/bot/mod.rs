@@ -2,6 +2,7 @@ pub mod actor;
 pub mod commands;
 pub mod handler;
 pub mod keyboard;
+pub mod outbox;
 pub mod picker;
 pub mod progress;
 pub mod router;
@@ -15,6 +16,7 @@ pub mod transport;
 pub mod turn;
 mod update_handler;
 
+#[cfg(test)]
 use std::future::Future;
 use std::sync::Arc;
 
@@ -46,6 +48,7 @@ fn recovery_target(key: &router::ConversationKey) -> (i64, ThreadId) {
     }
 }
 
+#[cfg(test)]
 async fn report_recovery_with<F, Fut>(
     key: router::ConversationKey,
     reason: String,
@@ -67,25 +70,22 @@ where
 }
 
 async fn report_recovery(
+    outbox: &outbox::Outbox,
     bot: &tgbot::api::Client,
     key: router::ConversationKey,
     reason: String,
 ) -> Result<()> {
-    let bot = bot.clone();
-    report_recovery_with(key, reason, move |chat_id, thread_id, reason| {
-        let bot = bot.clone();
-        async move {
-            transport::send_error(
-                &bot,
-                chat_id,
-                transport::thread_field(chat_id, thread_id),
-                &reason,
-            )
-            .await
-            .map(drop)
-        }
-    })
-    .await
+    let (chat_id, thread_id) = recovery_target(&key);
+    let report = crate::error::fail(reason);
+    let text = crate::error::to_friendly_error(&report);
+    outbox.send_error(
+        bot,
+        chat_id,
+        transport::thread_field(chat_id, thread_id),
+        text.clone(),
+    );
+    error!("{text}");
+    Ok(())
 }
 
 /// Build and run the Telegram bot.
@@ -174,6 +174,7 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
         picker_cache: picker::PickerCache::default(),
         tool_state: tool_state.clone(),
         store,
+        outbox: outbox::Outbox::default(),
         bot_username,
     };
 
@@ -182,7 +183,9 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
     let actor_sessions = sessions.clone();
     let stop_chat_state = chat_state.clone();
     let stop_bot = tg.clone();
+    let stop_outbox = handler_state.outbox.clone();
     let report_bot = tg.clone();
+    let report_outbox = handler_state.outbox.clone();
     let watchdog =
         std::time::Duration::from_secs(config.pi_timeout_secs.saturating_mul(3).saturating_add(60));
     let router: router::Router<actor::BotUpdate> = router::Router::spawn_with_recovery(
@@ -197,15 +200,17 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
         move |ctx| {
             let chat_state = stop_chat_state.clone();
             let bot = stop_bot.clone();
+            let outbox = stop_outbox.clone();
             async move {
                 ctx.stop();
                 let key = actor::chat_key(ctx.key());
-                handler::clear_tracked_reaction(&bot, &chat_state, &key).await;
+                handler::clear_tracked_reaction(&outbox, &bot, &chat_state, &key).await;
             }
         },
         move |key, _generation, reason, _range| {
             let bot = report_bot.clone();
-            async move { report_recovery(&bot, key, reason).await }
+            let outbox = report_outbox.clone();
+            async move { report_recovery(&outbox, &bot, key, reason).await }
         },
     );
     let bot_handler = BotHandler::new(tg.clone(), handler_state, router.handle());

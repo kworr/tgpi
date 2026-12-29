@@ -12,6 +12,7 @@ use log::warn;
 use smol::channel as mpsc;
 use tgbot::api::Client;
 
+use crate::bot::outbox::Outbox;
 use crate::bot::progress::{self, ToolCall};
 use crate::bot::transport::{self, ChatId, MessageId, RichMedia, ThreadId};
 use crate::config::ToolVerbosity;
@@ -1192,6 +1193,7 @@ impl TurnState {
 /// unfinished tools.
 pub(crate) struct TurnPrinter {
     bot: Client,
+    outbox: Outbox,
     chat: ChatId,
     thread: Option<ThreadId>,
     state: TurnState,
@@ -1206,12 +1208,14 @@ pub(crate) struct TurnPrinter {
 impl TurnPrinter {
     pub(crate) fn new(
         bot: Client,
+        outbox: Outbox,
         chat: ChatId,
         thread: Option<ThreadId>,
         verbosity: ToolVerbosity,
     ) -> Self {
         Self {
             bot,
+            outbox,
             chat,
             thread,
             state: TurnState::new(verbosity),
@@ -1361,7 +1365,11 @@ impl TurnPrinter {
         }
         let media = self.state.media_for(&markdown);
         if let Some(id) = self.state.messages[index].id {
-            match transport::edit_rich(&self.bot, self.chat, id, &markdown, &media).await {
+            match self
+                .outbox
+                .edit_rich_await(&self.bot, self.chat, id, markdown.clone(), media)
+                .await
+            {
                 Ok(()) => {
                     self.state.messages[index].dirty = false;
                     Ok(())
@@ -1372,7 +1380,17 @@ impl TurnPrinter {
                 Err(error) => Err(error),
             }
         } else {
-            match transport::send_rich(&self.bot, self.chat, self.thread, &markdown, &media).await {
+            match self
+                .outbox
+                .send_rich_await(
+                    &self.bot,
+                    self.chat,
+                    self.thread,
+                    markdown.clone(),
+                    media,
+                )
+                .await
+            {
                 Ok(message) => {
                     self.state.messages[index].id = Some(message.id);
                     self.state.messages[index].dirty = false;
@@ -1391,7 +1409,9 @@ impl TurnPrinter {
     /// Delete the Telegram copy of an emptied message, keeping its state on failure.
     async fn delete_sent_message(&mut self, index: usize) -> Result<()> {
         if let Some(id) = self.state.messages[index].id {
-            transport::delete_message(&self.bot, self.chat, id).await?;
+            self.outbox
+                .delete_message_await(&self.bot, self.chat, id)
+                .await?;
             self.state.messages[index].id = None;
         }
         Ok(())
@@ -1416,7 +1436,9 @@ impl TurnPrinter {
             let Some(id) = self.state.messages[later].id else {
                 continue;
             };
-            transport::delete_message(&self.bot, self.chat, id).await?;
+            self.outbox
+                .delete_message_await(&self.bot, self.chat, id)
+                .await?;
             let message = &mut self.state.messages[later];
             message.id = None;
             message.dirty = true;
@@ -1428,7 +1450,9 @@ impl TurnPrinter {
     async fn edit_prefix(&self, id: MessageId, chunks: &[u64], count: usize) -> Result<()> {
         let markdown = self.state.render_chunks(&chunks[..count]);
         let media = self.state.media_for(&markdown);
-        transport::edit_rich(&self.bot, self.chat, id, &markdown, &media).await
+        self.outbox
+            .edit_rich_await(&self.bot, self.chat, id, markdown, media)
+            .await
     }
 
     async fn binary_search_prefix(&self, id: MessageId, chunks: &[u64]) -> Result<usize> {
@@ -1465,14 +1489,16 @@ impl TurnPrinter {
         }
         let first_markdown = self.state.render_chunks(&chunks[..1]);
         let first_media = self.state.media_for(&first_markdown);
-        let message = match transport::send_rich(
-            &self.bot,
-            self.chat,
-            self.thread,
-            &first_markdown,
-            &first_media,
-        )
-        .await
+        let message = match self
+            .outbox
+            .send_rich_await(
+                &self.bot,
+                self.chat,
+                self.thread,
+                first_markdown.clone(),
+                first_media,
+            )
+            .await
         {
             Ok(message) => message,
             Err(error) if transport::is_message_too_long(&error) => {
@@ -1940,7 +1966,7 @@ mod tests {
                 .build()
                 .expect("HTTP client");
             let bot = transport::client(http, "token").with_host(format!("http://{address}"));
-            let printer = TurnPrinter::new(bot, 1, None, ToolVerbosity::Summary);
+            let printer = TurnPrinter::new(bot, Outbox::default(), 1, None, ToolVerbosity::Summary);
             let (tx, rx) = mpsc::unbounded();
             let block = "a".repeat(500);
             for _ in 0..3 {
@@ -1989,7 +2015,7 @@ mod tests {
                 .build()
                 .expect("HTTP client");
             let bot = transport::client(http, "token").with_host(format!("http://{address}"));
-            let printer = TurnPrinter::new(bot, 1, None, ToolVerbosity::Summary);
+            let printer = TurnPrinter::new(bot, Outbox::default(), 1, None, ToolVerbosity::Summary);
             let (tx, rx) = mpsc::unbounded();
             tx.try_send(TurnUpdate::Thinking("hi".to_string()))
                 .expect("enqueue thinking update");
@@ -2117,7 +2143,7 @@ mod tests {
                 .build()
                 .expect("HTTP client");
             let bot = transport::client(http, "token").with_host(format!("http://{address}"));
-            let mut printer = TurnPrinter::new(bot, 1, None, ToolVerbosity::All);
+            let mut printer = TurnPrinter::new(bot, Outbox::default(), 1, None, ToolVerbosity::All);
             printer
                 .state
                 .tool_start("c1", "bash", Some("x".repeat(1000)));
@@ -2183,7 +2209,7 @@ mod tests {
                 .build()
                 .expect("HTTP client");
             let bot = transport::client(http, "token").with_host(format!("http://{address}"));
-            let mut printer = TurnPrinter::new(bot, 1, None, ToolVerbosity::All);
+            let mut printer = TurnPrinter::new(bot, Outbox::default(), 1, None, ToolVerbosity::All);
             printer
                 .state
                 .tool_start("c1", "bash", Some("x".repeat(35_000)));
@@ -2229,7 +2255,7 @@ mod tests {
                 .build()
                 .expect("HTTP client");
             let bot = transport::client(http, "token").with_host(format!("http://{address}"));
-            let printer = TurnPrinter::new(bot, 1, None, ToolVerbosity::Summary);
+            let printer = TurnPrinter::new(bot, Outbox::default(), 1, None, ToolVerbosity::Summary);
             let (tx, rx) = mpsc::unbounded();
             tx.try_send(TurnUpdate::Thinking("hi".to_string()))
                 .expect("enqueue thinking update");
@@ -2302,7 +2328,7 @@ mod tests {
                 .build()
                 .expect("HTTP client");
             let bot = transport::client(http, "token").with_host(format!("http://{address}"));
-            let mut printer = TurnPrinter::new(bot, 1, None, ToolVerbosity::Summary);
+            let mut printer = TurnPrinter::new(bot, Outbox::default(), 1, None, ToolVerbosity::Summary);
             printer.state.add_thinking("plan");
             printer.state.add_text("answer");
             let owner = printer.state.parts[0].id;
