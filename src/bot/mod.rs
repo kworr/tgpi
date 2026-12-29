@@ -74,6 +74,7 @@ async fn report_recovery(
     bot: &tgbot::api::Client,
     key: router::ConversationKey,
     reason: String,
+    private_topics_enabled: bool,
 ) -> Result<()> {
     let (chat_id, thread_id) = recovery_target(&key);
     let report = crate::error::fail(reason);
@@ -81,7 +82,7 @@ async fn report_recovery(
     outbox.send_error(
         bot,
         chat_id,
-        transport::thread_field(chat_id, thread_id),
+        transport::thread_field(chat_id, thread_id, private_topics_enabled),
         text.clone(),
     );
     error!("{text}");
@@ -112,7 +113,7 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
     let config = Arc::new(config);
 
     // Startup: retry until Telegram is reachable (network/proxy may be temporarily down)
-    let bot_username: Option<String> = {
+    let (bot_username, private_topics_enabled): (Option<String>, bool) = {
         let mut attempt = 0u32;
         loop {
             attempt += 1;
@@ -122,22 +123,23 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
                 commands::register_menu(&tg).await?;
                 info!("registered telegram bot commands");
                 // Our own @username: a command addressed to another bot is not ours.
-                let username = match tg.execute(GetBot).await {
-                    Ok(bot) => bot.username,
+                // Private topic mode decides how private chats receive thread IDs.
+                let settings = match tg.execute(GetBot).await {
+                    Ok(bot) => (bot.username, bot.has_topics_enabled),
                     Err(e) => {
                         warn!(
-                            "cannot read the bot username, commands addressed to another bot are accepted: error={}",
+                            "cannot read bot settings, commands addressed to another bot are accepted and private topics are disabled: error={}",
                             e
                         );
-                        None
+                        (None, false)
                     }
                 };
-                Ok::<_, stacked_errors::Error>(username)
+                Ok::<_, stacked_errors::Error>(settings)
             }
             .await;
 
             match result {
-                Ok(username) => break username,
+                Ok(settings) => break settings,
                 Err(e) => {
                     let delay = std::time::Duration::from_secs(4u64.saturating_pow(attempt.min(6)));
                     warn!(
@@ -176,6 +178,7 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
         store,
         outbox: outbox::Outbox::default(),
         bot_username,
+        private_topics_enabled,
     };
 
     let actor_bot = tg.clone();
@@ -186,6 +189,7 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
     let stop_outbox = handler_state.outbox.clone();
     let report_bot = tg.clone();
     let report_outbox = handler_state.outbox.clone();
+    let report_private_topics = private_topics_enabled;
     let shutdown_outbox = handler_state.outbox.clone();
     let watchdog =
         std::time::Duration::from_secs(config.pi_timeout_secs.saturating_mul(3).saturating_add(60));
@@ -211,7 +215,9 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
         move |key, _generation, reason, _range| {
             let bot = report_bot.clone();
             let outbox = report_outbox.clone();
-            async move { report_recovery(&outbox, &bot, key, reason).await }
+            async move {
+                report_recovery(&outbox, &bot, key, reason, report_private_topics).await
+            }
         },
     );
     let bot_handler = BotHandler::new(tg.clone(), handler_state, router.handle());
@@ -307,7 +313,7 @@ mod tests {
             panic!("expected a message update")
         };
         assert_eq!(tg::chat_id(&msg), -1001);
-        assert_eq!(tg::thread_id(&msg), Some(7));
+        assert_eq!(tg::thread_id(&msg, false), Some(7));
         assert_eq!(tg::user_id(&msg), Some(5));
         assert_eq!(tg::text(&msg), Some("hi"));
     }

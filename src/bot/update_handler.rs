@@ -62,7 +62,7 @@ impl BotHandler {
             return;
         }
 
-        let key = match conversation_key(&message.chat, tg::thread_id(&message)) {
+        let key = match conversation_key(&message.chat, self.state.thread_id(&message)) {
             Ok(key) => key,
             Err(error) => {
                 self.send_message_error(&message, None, &to_friendly_error(&error))
@@ -144,7 +144,7 @@ impl BotHandler {
         let router = self.router.clone();
         let outbox = self.state.outbox.clone();
         let chat_id = tg::chat_id(&message);
-        let thread_id = tg::thread_id(&message);
+        let thread_id = self.state.thread_id(&message);
         self.outgoing(Some(key), async move {
             if let Err(error) = create_topic_and_route(&outbox, &bot, &router, chat_id).await {
                 let report = error.add_err("Could not create topic");
@@ -164,8 +164,9 @@ impl BotHandler {
             ControlAction::GeneralStart => {
                 let bot = self.tg.clone();
                 let outbox = self.state.outbox.clone();
+                let private_topics_enabled = self.state.private_topics_enabled;
                 self.outgoing(None, async move {
-                    commands::send_general_start(&outbox, &bot, &message)
+                    commands::send_general_start(&outbox, &bot, &message, private_topics_enabled)
                         .await
                         .map(|_| Value::Null)
                 })
@@ -174,8 +175,9 @@ impl BotHandler {
             ControlAction::GeneralHelp => {
                 let bot = self.tg.clone();
                 let outbox = self.state.outbox.clone();
+                let private_topics_enabled = self.state.private_topics_enabled;
                 self.outgoing(None, async move {
-                    commands::send_help(&outbox, &bot, &message)
+                    commands::send_help(&outbox, &bot, &message, private_topics_enabled)
                         .await
                         .map(|_| Value::Null)
                 })
@@ -247,7 +249,7 @@ impl BotHandler {
         };
         match message {
             MaybeInaccessibleMessage::Message(message) => {
-                conversation_key(&message.chat, tg::thread_id(message)).map(Some)
+                conversation_key(&message.chat, self.state.thread_id(message)).map(Some)
             }
             MaybeInaccessibleMessage::InaccessibleMessage(message) => {
                 let chat_id = i64::from(message.chat.get_id());
@@ -307,7 +309,11 @@ impl BotHandler {
             message_thread_id,
         } = &key;
         let chat_id = *chat_id;
-        let thread_id = transport::thread_field(chat_id, *message_thread_id);
+        let thread_id = transport::thread_field(
+            chat_id,
+            *message_thread_id,
+            self.state.private_topics_enabled,
+        );
         if let Err(report_error) = handler::report_error(
             &self.state.outbox,
             &self.tg,
@@ -325,7 +331,7 @@ impl BotHandler {
         self.state.outbox.send_in(
             &self.tg,
             tg::chat_id(message),
-            tg::thread_id(message),
+            self.state.thread_id(message),
             "⛔ You are not authorized.",
         );
     }
@@ -350,7 +356,7 @@ impl BotHandler {
         self.state.outbox.send_error(
             &self.tg,
             tg::chat_id(message),
-            tg::thread_id(message),
+            self.state.thread_id(message),
             reason.to_string(),
         );
     }
@@ -460,9 +466,9 @@ mod tests {
     use super::*;
     use crate::bot::actor::tests::{loopback_client, read_json_request, write_json_response};
 
-    fn message(chat: serde_json::Value, thread_id: Option<i64>) -> Message {
+    fn message_with_id(chat: serde_json::Value, thread_id: Option<i64>, id: i64) -> Message {
         let mut value = json!({
-            "message_id": 1,
+            "message_id": id,
             "date": 1_700_000_000,
             "chat": chat,
             "from": {"id": 5, "is_bot": false, "first_name": "A"},
@@ -474,6 +480,10 @@ mod tests {
         serde_json::from_value(value).expect("valid message")
     }
 
+    fn message(chat: serde_json::Value, thread_id: Option<i64>) -> Message {
+        message_with_id(chat, thread_id, 1)
+    }
+
     fn supergroup(is_forum: bool) -> serde_json::Value {
         json!({"id": -1001, "type": "supergroup", "title": "T", "is_forum": is_forum})
     }
@@ -482,7 +492,7 @@ mod tests {
     fn forum_general_and_topics_use_canonical_thread_ids() {
         let general = message(supergroup(true), None);
         assert_eq!(
-            conversation_key(&general.chat, tg::thread_id(&general)).expect("general key"),
+            conversation_key(&general.chat, tg::thread_id(&general, false)).expect("general key"),
             ConversationKey::Telegram {
                 chat_id: -1001,
                 message_thread_id: GENERAL_THREAD_ID,
@@ -491,7 +501,7 @@ mod tests {
 
         let topic = message(supergroup(true), Some(20));
         assert_eq!(
-            conversation_key(&topic.chat, tg::thread_id(&topic)).expect("topic key"),
+            conversation_key(&topic.chat, tg::thread_id(&topic, false)).expect("topic key"),
             ConversationKey::Telegram {
                 chat_id: -1001,
                 message_thread_id: 20,
@@ -506,7 +516,7 @@ mod tests {
             None,
         );
         assert_eq!(
-            conversation_key(&private.chat, tg::thread_id(&private)).expect("private key"),
+            conversation_key(&private.chat, tg::thread_id(&private, false)).expect("private key"),
             ConversationKey::Telegram {
                 chat_id: 10,
                 message_thread_id: 1,
@@ -518,7 +528,7 @@ mod tests {
             Some(20),
         );
         assert_eq!(
-            conversation_key(&private_topic.chat, tg::thread_id(&private_topic))
+            conversation_key(&private_topic.chat, tg::thread_id(&private_topic, true))
                 .expect("private topic key"),
             ConversationKey::Telegram {
                 chat_id: 10,
@@ -527,9 +537,36 @@ mod tests {
         );
 
         let non_forum = message(supergroup(false), None);
-        let error = conversation_key(&non_forum.chat, tg::thread_id(&non_forum))
+        let error = conversation_key(&non_forum.chat, tg::thread_id(&non_forum, false))
             .expect_err("non-forum supergroup must be rejected");
         assert!(error.to_string().contains("forum supergroup"), "{error}");
+    }
+
+
+    #[test]
+    fn private_chat_without_topics_uses_one_stable_session_key() {
+        let private = || json!({"id": 10, "type": "private", "first_name": "A"});
+        let first = message_with_id(private(), None, 41);
+        let second = message_with_id(private(), None, 42);
+        assert_eq!(tg::thread_id(&first, false), None);
+        assert_eq!(tg::thread_id(&second, false), None);
+        let first_key = conversation_key(&first.chat, tg::thread_id(&first, false))
+            .expect("first private key");
+        let second_key = conversation_key(&second.chat, tg::thread_id(&second, false))
+            .expect("second private key");
+        assert_eq!(first_key, second_key);
+        assert_eq!(first_key.thread_id(), GENERAL_THREAD_ID);
+
+        let threaded = message_with_id(private(), Some(20), 43);
+        assert_eq!(tg::thread_id(&threaded, false), None);
+        assert_eq!(tg::thread_id(&threaded, true), Some(20));
+
+        assert_eq!(tg::thread_id(&first, true), Some(41));
+        assert_eq!(tg::thread_id(&second, true), Some(42));
+        assert_ne!(
+            conversation_key(&first.chat, tg::thread_id(&first, true)).expect("first topic key"),
+            conversation_key(&second.chat, tg::thread_id(&second, true)).expect("second topic key")
+        );
     }
 
     #[test]
@@ -682,7 +719,7 @@ mod tests {
     #[test]
     fn invalid_forum_thread_ids_are_rejected() {
         let invalid = message(supergroup(true), Some(0));
-        let error = conversation_key(&invalid.chat, tg::thread_id(&invalid))
+        let error = conversation_key(&invalid.chat, tg::thread_id(&invalid, false))
             .expect_err("invalid thread ID must be rejected");
         assert!(
             error.to_string().contains("Invalid Telegram thread ID"),

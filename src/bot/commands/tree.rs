@@ -13,7 +13,7 @@ pub async fn cmd_tree(
     msg: &Message,
     state: &HandlerState,
 ) -> crate::error::Result<()> {
-    let key = crate::bot::state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
+    let key = crate::bot::state::chat_key(tg::chat_id(msg), state.thread_id(msg));
     let ctx = crate::bot::state::chat_key_to_context(&key);
 
     let session = match state.sessions.get_or_create(&ctx).await {
@@ -22,7 +22,7 @@ pub async fn cmd_tree(
             state.outbox.send_in(
                 bot,
                 tg::chat_id(msg),
-                tg::thread_id(msg),
+                state.thread_id(msg),
                 format!("❌ Session error: {e}"),
             );
             return Ok(());
@@ -39,7 +39,7 @@ pub async fn cmd_tree(
         state.outbox.send_in(
             bot,
             tg::chat_id(msg),
-            tg::thread_id(msg),
+            state.thread_id(msg),
             "🌳 No sessions found for this workspace.",
         );
         return Ok(());
@@ -65,7 +65,7 @@ pub async fn cmd_tree(
         state.outbox.send_in(
             bot,
             tg::chat_id(msg),
-            tg::thread_id(msg),
+            state.thread_id(msg),
             "🌳 No session data found.",
         );
         return Ok(());
@@ -79,7 +79,7 @@ pub async fn cmd_tree(
     state.outbox.send_text(
         bot,
         tg::chat_id(msg),
-        tg::thread_id(msg),
+        state.thread_id(msg),
         Some(msg.id),
         text,
     );
@@ -112,7 +112,7 @@ pub async fn cmd_branch(
         state.outbox.send_in(
             bot,
             tg::chat_id(msg),
-            tg::thread_id(msg),
+            state.thread_id(msg),
             "🌿 Usage: /branch <entry-id>\n\nUse /tree to see available entries.",
         );
         return Ok(());
@@ -125,7 +125,7 @@ pub async fn cmd_branch(
     state.outbox.send_in(
         bot,
         tg::chat_id(msg),
-        tg::thread_id(msg),
+        state.thread_id(msg),
         "🌿 Branch navigation — coming soon.",
     );
 
@@ -146,7 +146,7 @@ pub async fn cmd_label(
         state.outbox.send_in(
             bot,
             tg::chat_id(msg),
-            tg::thread_id(msg),
+            state.thread_id(msg),
             "🏷️ Usage: /label <entry-id> <name>\n\nUse /tree to see available entries.",
         );
         return Ok(());
@@ -156,7 +156,7 @@ pub async fn cmd_label(
         state.outbox.send_in(
             bot,
             tg::chat_id(msg),
-            tg::thread_id(msg),
+            state.thread_id(msg),
             "🏷️ Usage: /label <entry-id> <name>",
         );
         return Ok(());
@@ -169,7 +169,7 @@ pub async fn cmd_label(
     state.outbox.send_in(
         bot,
         tg::chat_id(msg),
-        tg::thread_id(msg),
+        state.thread_id(msg),
         "🏷️ Tree labeling — coming soon.",
     );
 

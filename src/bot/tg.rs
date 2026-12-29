@@ -29,9 +29,13 @@ pub fn chat_id(msg: &Message) -> i64 {
 /// Private chats with topics enabled have no General topic: the first message
 /// in a fresh topic has no `message_thread_id`, so use its own id as the
 /// topic id. Replies in that topic carry the real `message_thread_id`.
-pub fn thread_id(msg: &Message) -> Option<i64> {
-    msg.message_thread_id
-        .or_else(|| matches!(msg.chat, Chat::Private(_)).then_some(msg.id))
+/// Private chats without topic mode stay in the canonical General thread.
+pub fn thread_id(msg: &Message, private_topics_enabled: bool) -> Option<i64> {
+    match &msg.chat {
+        Chat::Private(_) if !private_topics_enabled => None,
+        Chat::Private(_) => msg.message_thread_id.or(Some(msg.id)),
+        _ => msg.message_thread_id,
+    }
 }
 
 /// Telegram ID of the sender, including chat senders.

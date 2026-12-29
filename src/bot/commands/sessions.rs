@@ -11,7 +11,7 @@ pub async fn cmd_clear(
     msg: &Message,
     state: &HandlerState,
 ) -> crate::error::Result<()> {
-    let key = crate::bot::state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
+    let key = crate::bot::state::chat_key(tg::chat_id(msg), state.thread_id(msg));
     let ctx = crate::bot::state::chat_key_to_context(&key);
 
     match state.sessions.create_new(&ctx).await {
@@ -26,7 +26,7 @@ pub async fn cmd_clear(
                     &state.store,
                     &key,
                     tg::chat_id(msg),
-                    tg::thread_id(msg),
+                    state.thread_id(msg),
                     &info.session_path,
                 ),
                 format!(
@@ -39,7 +39,7 @@ pub async fn cmd_clear(
             state.outbox.send_error(
                 bot,
                 tg::chat_id(msg),
-                tg::thread_id(msg),
+                state.thread_id(msg),
                 format!("❌ Failed to create session: {e}"),
             );
         }
@@ -60,7 +60,7 @@ pub async fn cmd_sessions(
         state.outbox.send_in(
             bot,
             tg::chat_id(msg),
-            tg::thread_id(msg),
+            state.thread_id(msg),
             "No active sessions.",
         );
         return Ok(());
@@ -79,7 +79,7 @@ pub async fn cmd_sessions(
     state.outbox.send_in_html(
         bot,
         tg::chat_id(msg),
-        tg::thread_id(msg),
+        state.thread_id(msg),
         text,
     );
 
@@ -92,7 +92,7 @@ pub async fn cmd_handback(
     msg: &Message,
     state: &HandlerState,
 ) -> crate::error::Result<()> {
-    let key = crate::bot::state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
+    let key = crate::bot::state::chat_key(tg::chat_id(msg), state.thread_id(msg));
     let ctx = crate::bot::state::chat_key_to_context(&key);
 
     let session = match state.sessions.get_or_create(&ctx).await {
@@ -101,7 +101,7 @@ pub async fn cmd_handback(
             state.outbox.send_error(
                 bot,
                 tg::chat_id(msg),
-                tg::thread_id(msg),
+                state.thread_id(msg),
                 format!("❌ Session error: {e}"),
             );
             return Ok(());
@@ -120,7 +120,7 @@ pub async fn cmd_handback(
     state.outbox.send_in_html(
         bot,
         tg::chat_id(msg),
-        tg::thread_id(msg),
+        state.thread_id(msg),
         text,
     );
 

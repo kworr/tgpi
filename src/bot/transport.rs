@@ -25,9 +25,18 @@ pub type ChatId = i64;
 /// Telegram message identifier.
 pub type MessageId = Integer;
 /// Map a canonical internal thread ID to Telegram's optional wire field.
-/// Supergroup General omits the field; private topics always send their id.
-pub fn thread_field(chat_id: ChatId, thread_id: ThreadId) -> Option<ThreadId> {
-    (chat_id >= 0 || thread_id != GENERAL_THREAD_ID).then_some(thread_id)
+/// Supergroup General and private chats without topic mode omit the field;
+/// private chats with topic mode always send their id.
+pub fn thread_field(
+    chat_id: ChatId,
+    thread_id: ThreadId,
+    private_topics_enabled: bool,
+) -> Option<ThreadId> {
+    if chat_id < 0 {
+        (thread_id != GENERAL_THREAD_ID).then_some(thread_id)
+    } else {
+        private_topics_enabled.then_some(thread_id)
+    }
 }
 
 pub(crate) fn telegram_error(error: &Error) -> Option<&ExecuteError> {
@@ -478,9 +487,12 @@ mod tests {
 
     #[test]
     fn canonical_threads_map_to_the_telegram_boundary() {
-        assert_eq!(thread_field(-1001, GENERAL_THREAD_ID), None);
-        assert_eq!(thread_field(-1001, 20), Some(20));
-        assert_eq!(thread_field(10, GENERAL_THREAD_ID), Some(GENERAL_THREAD_ID));
+        assert_eq!(thread_field(-1001, GENERAL_THREAD_ID, false), None);
+        assert_eq!(thread_field(-1001, 20, false), Some(20));
+        assert_eq!(thread_field(-1001, 20, true), Some(20));
+        assert_eq!(thread_field(10, GENERAL_THREAD_ID, true), Some(GENERAL_THREAD_ID));
+        assert_eq!(thread_field(10, GENERAL_THREAD_ID, false), None);
+        assert_eq!(thread_field(10, 20, false), None);
     }
     use smol::io::{AsyncReadExt, AsyncWriteExt};
 

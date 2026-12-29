@@ -345,7 +345,7 @@ impl Actor {
                 &state.outbox,
                 &bot,
                 *chat_id,
-                transport::thread_field(*chat_id, *message_thread_id),
+                transport::thread_field(*chat_id, *message_thread_id, state.private_topics_enabled),
                 &report,
             )
             .await
@@ -495,7 +495,7 @@ impl Actor {
                         self.state.outbox.send_error(
                             &self.bot,
                             tg::chat_id(message),
-                            tg::thread_id(message),
+                            self.state.thread_id(message),
                             format!("❌ {error}"),
                         );
                     }
@@ -528,7 +528,7 @@ impl Actor {
             &self.state.outbox,
             &self.bot,
             *chat_id,
-            transport::thread_field(*chat_id, *message_thread_id),
+            transport::thread_field(*chat_id, *message_thread_id, self.state.private_topics_enabled),
             &report,
         )
         .await
@@ -614,7 +614,7 @@ impl Actor {
                 self.state.outbox.send_in(
                     &self.bot,
                     tg::chat_id(message),
-                    tg::thread_id(message),
+                    self.state.thread_id(message),
                     "🛑 Aborted.",
                 );
             }
@@ -622,7 +622,7 @@ impl Actor {
                 self.state.outbox.send_error(
                     &self.bot,
                     tg::chat_id(message),
-                    tg::thread_id(message),
+                    self.state.thread_id(message),
                     format!("❌ Abort failed: {error}"),
                 );
             }
@@ -644,7 +644,7 @@ impl Actor {
         self.state.outbox.send_in(
             &self.bot,
             tg::chat_id(message),
-            tg::thread_id(message),
+            self.state.thread_id(message),
             format!("⏳ Agent is busy. {name} is available when the run finishes."),
         );
     }
@@ -752,7 +752,7 @@ async fn ensure_session(
         state.outbox.send_error(
             bot,
             key.chat_id(),
-            transport::thread_field(key.chat_id(), key.thread_id()),
+            transport::thread_field(key.chat_id(), key.thread_id(), state.private_topics_enabled),
             format!("❌ Session error: {error}"),
         );
         return Err(error);
@@ -801,7 +801,7 @@ async fn dispatch_work(
         }
         BotUpdate::TopicName(message) => {
             if let Some(name) = tg::topic_name(&message) {
-                let key = state::chat_key(tg::chat_id(&message), tg::thread_id(&message));
+                let key = state::chat_key(tg::chat_id(&message), state.thread_id(&message));
                 topic::remember(&state.store, &key, name).await;
             }
             Ok(())
@@ -826,7 +826,7 @@ async fn initialize_session(
     state.outbox.send_in_html(
         bot,
         key.chat_id(),
-        transport::thread_field(key.chat_id(), key.thread_id()),
+        transport::thread_field(key.chat_id(), key.thread_id(), state.private_topics_enabled),
         format!(
             "✅ New session created.\nWorkspace: <code>{}</code>",
             info.workspace.display()
@@ -840,7 +840,7 @@ async fn initialize_session(
             &state.store,
             &chat_key(key),
             key.chat_id(),
-            transport::thread_field(key.chat_id(), key.thread_id()),
+            transport::thread_field(key.chat_id(), key.thread_id(), state.private_topics_enabled),
             &info.session_path,
         ),
         // No prompt follows, so the fresh session starts idle.

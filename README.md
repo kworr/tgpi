@@ -32,7 +32,8 @@ tgpi start
 
 ### Telegram setup
 
-tgpi answers only in a **forum supergroup** (Topics enabled); private chats are ignored.
+tgpi answers in a **forum supergroup** (Topics enabled) and in **private chats**.
+In a private chat with Telegram topic mode enabled, each topic has its own session; without topic mode, the whole private chat shares one session.
 A group without Topics gets a reply naming both requirements.
 
 1. Create or convert a group to a supergroup and enable **Topics**.

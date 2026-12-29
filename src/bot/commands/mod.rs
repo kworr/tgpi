@@ -116,12 +116,12 @@ pub async fn dispatch(
 ) -> crate::error::Result<()> {
     match cmd {
         Command::Start => {}
-        Command::Help => send_help(&state.outbox, bot, msg).await?,
+        Command::Help => send_help(&state.outbox, bot, msg, state.private_topics_enabled).await?,
         Command::New => {
             state.outbox.send_error(
                 bot,
                 tg::chat_id(msg),
-                tg::thread_id(msg),
+                state.thread_id(msg),
                 "❌ /new topic creation is unavailable in this path.",
             );
         }
@@ -129,7 +129,7 @@ pub async fn dispatch(
         Command::Sessions => sessions::cmd_sessions(bot, msg, state).await?,
         Command::Handback => sessions::cmd_handback(bot, msg, state).await?,
         Command::Abort => {
-            crate::bot::handler::abort_handler(&state.outbox, bot, msg).await?;
+            crate::bot::handler::abort_handler(state, bot, msg).await?;
         }
         Command::Retry => {
             crate::bot::handler::retry_handler(bot, msg, state, prompt_gate).await?;
@@ -146,11 +146,12 @@ pub async fn send_general_start(
     outbox: &Outbox,
     bot: &Client,
     msg: &Message,
+    private_topics_enabled: bool,
 ) -> crate::error::Result<()> {
     outbox.send_in_with_markup(
         bot,
         tg::chat_id(msg),
-        tg::thread_id(msg),
+        tg::thread_id(msg, private_topics_enabled),
         "👋 <b>Welcome to tgpi</b>\n\nChoose a command:",
         general_keyboard(),
     );
@@ -162,8 +163,14 @@ pub async fn send_help(
     outbox: &Outbox,
     bot: &Client,
     msg: &Message,
+    private_topics_enabled: bool,
 ) -> crate::error::Result<()> {
-    outbox.send_in_html(bot, tg::chat_id(msg), tg::thread_id(msg), help_text());
+    outbox.send_in_html(
+        bot,
+        tg::chat_id(msg),
+        tg::thread_id(msg, private_topics_enabled),
+        help_text(),
+    );
     Ok(())
 }
 

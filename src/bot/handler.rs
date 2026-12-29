@@ -42,6 +42,15 @@ pub struct HandlerState {
     /// This bot's own username from `getMe`, used to ignore commands addressed
     /// to another bot in a shared chat. `None` when `getMe` failed at startup.
     pub bot_username: Option<String>,
+    /// Whether Telegram reports private-chat topic mode enabled for this bot.
+    pub private_topics_enabled: bool,
+}
+
+impl HandlerState {
+    /// Resolve the Telegram thread for a message, honoring private topic mode.
+    pub fn thread_id(&self, msg: &Message) -> Option<ThreadId> {
+        tg::thread_id(msg, self.private_topics_enabled)
+    }
 }
 
 /// Post an error into its originating thread first, then write the same
@@ -79,7 +88,7 @@ pub async fn text_handler(
     let Some(text) = tg::text(msg) else {
         return Ok(());
     };
-    let key = state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
+    let key = state::chat_key(tg::chat_id(msg), state.thread_id(msg));
 
     let prompt_text = text.to_string();
     info!(
@@ -89,10 +98,10 @@ pub async fn text_handler(
     );
 
     state.chat_state.record_prompt(&key, &prompt_text).await;
-    send_typing_best_effort(&state.outbox, bot, tg::chat_id(msg), tg::thread_id(msg)).await;
+    send_typing_best_effort(&state.outbox, bot, tg::chat_id(msg), state.thread_id(msg)).await;
 
     if let Err(e) = process_prompt(bot, msg, state, &key, &prompt_text, prompt_gate).await {
-        report_error(&state.outbox, bot, tg::chat_id(msg), tg::thread_id(msg), &e).await?;
+        report_error(&state.outbox, bot, tg::chat_id(msg), state.thread_id(msg), &e).await?;
     }
 
     Ok(())
@@ -173,9 +182,9 @@ pub async fn voice_handler(
     state: &HandlerState,
     prompt_gate: Arc<PromptGate>,
 ) -> Result<()> {
-    let key = state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
+    let key = state::chat_key(tg::chat_id(msg), state.thread_id(msg));
     let chat_id = tg::chat_id(msg);
-    let thread_id = tg::thread_id(msg);
+    let thread_id = state.thread_id(msg);
 
     let progress = state.outbox.voice_progress_start(
         bot,
@@ -274,7 +283,7 @@ pub async fn photo_handler(
     state: &HandlerState,
     prompt_gate: Arc<PromptGate>,
 ) -> Result<()> {
-    let key = state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
+    let key = state::chat_key(tg::chat_id(msg), state.thread_id(msg));
 
     react(bot, msg, state, &key, SEEN).await;
 
@@ -288,14 +297,14 @@ pub async fn photo_handler(
         state.outbox.send_in(
             bot,
             tg::chat_id(msg),
-            tg::thread_id(msg),
+            state.thread_id(msg),
             "❌ No image found.",
         );
         return Ok(());
     };
 
     let chat_id = tg::chat_id(msg);
-    let thread_id = tg::thread_id(msg);
+    let thread_id = state.thread_id(msg);
     let (update_tx, update_rx) = mpsc::unbounded::<TurnUpdate>();
     send_update(
         &update_tx,
@@ -584,7 +593,7 @@ async fn process_prompt(
     // The pinned status message mirrors pi's status line for this chat.
     let info = session.info();
     let chat_id = tg::chat_id(msg);
-    let thread_id = tg::thread_id(msg);
+    let thread_id = state.thread_id(msg);
     state.outbox.ensure_status(
         bot,
         StatusRequest::new(
@@ -885,11 +894,11 @@ pub(crate) async fn mark_aborted_turn(session: &Arc<dyn PiSession>) {
 }
 
 /// Handle `/abort` when the conversation actor is idle. Active aborts stay in the actor.
-pub async fn abort_handler(outbox: &Outbox, bot: &Client, msg: &Message) -> Result<()> {
-    outbox.send_in(
+pub async fn abort_handler(state: &HandlerState, bot: &Client, msg: &Message) -> Result<()> {
+    state.outbox.send_in(
         bot,
         tg::chat_id(msg),
-        tg::thread_id(msg),
+        state.thread_id(msg),
         "Nothing to abort.",
     );
     Ok(())
@@ -902,13 +911,13 @@ pub async fn retry_handler(
     state: &HandlerState,
     prompt_gate: Arc<PromptGate>,
 ) -> Result<()> {
-    let key = state::chat_key(tg::chat_id(msg), tg::thread_id(msg));
+    let key = state::chat_key(tg::chat_id(msg), state.thread_id(msg));
 
     let Some(last) = state.chat_state.last_prompt(&key).await else {
         state.outbox.send_in(
             bot,
             tg::chat_id(msg),
-            tg::thread_id(msg),
+            state.thread_id(msg),
             "No previous prompt to retry.",
         );
         return Ok(());
@@ -917,7 +926,7 @@ pub async fn retry_handler(
     info!("retrying last prompt: chat_key={}", key);
 
     if let Err(e) = process_prompt(bot, msg, state, &key, &last, prompt_gate).await {
-        report_error(&state.outbox, bot, tg::chat_id(msg), tg::thread_id(msg), &e).await?;
+        report_error(&state.outbox, bot, tg::chat_id(msg), state.thread_id(msg), &e).await?;
     }
 
     Ok(())

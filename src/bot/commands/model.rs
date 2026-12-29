@@ -59,7 +59,7 @@ pub async fn cmd_model(
     state: &HandlerState,
 ) -> crate::error::Result<()> {
     let chat_id = tg::chat_id(msg);
-    let thread_id = tg::thread_id(msg);
+    let thread_id = state.thread_id(msg);
     let key = crate::bot::state::chat_key(chat_id, thread_id);
     let ctx = crate::bot::state::chat_key_to_context(&key);
 
@@ -140,7 +140,7 @@ pub async fn handle_model_callback(
             return Ok(());
         }
     };
-    let context = CallbackContext::from_query(query);
+    let context = CallbackContext::from_query(query, state.private_topics_enabled);
     if let ModelCallback::Default(_, yes) = &callback {
         return handle_default_callback(bot, query, context, *yes, state).await;
     }
@@ -664,7 +664,7 @@ pub(crate) async fn cancel_search_prompt(
 /// Consume one pending search reply and create a new picker message.
 pub async fn consume_filter_reply(bot: &Client, msg: &Message, state: &HandlerState) -> bool {
     let chat_id = tg::chat_id(msg);
-    let thread_id = tg::thread_id(msg);
+    let thread_id = state.thread_id(msg);
     let key = crate::bot::state::chat_key(chat_id, thread_id);
 
     // Commands and non-text messages leave search mode and use normal dispatch.
@@ -1092,12 +1092,12 @@ struct CallbackContext {
 }
 
 impl CallbackContext {
-    fn from_query(query: &CallbackQuery) -> Option<Self> {
+    fn from_query(query: &CallbackQuery, private_topics_enabled: bool) -> Option<Self> {
         match query.message.as_ref()? {
             MaybeInaccessibleMessage::Message(message) => Some(Self {
                 chat_id: tg::chat_id(message),
                 message_id: message.id,
-                thread_id: tg::thread_id(message),
+                thread_id: tg::thread_id(message, private_topics_enabled),
                 accessible: true,
             }),
             MaybeInaccessibleMessage::InaccessibleMessage(message) => Some(Self {
@@ -1228,7 +1228,7 @@ mod tests {
             r#"{"id":"q","from":{"id":5,"is_bot":false,"first_name":"A"},"message":{"message_id":7,"date":0,"chat":{"id":-1001,"type":"supergroup","title":"T","is_forum":true}}}"#,
         )
         .unwrap();
-        let context = CallbackContext::from_query(&query).unwrap();
+        let context = CallbackContext::from_query(&query, false).unwrap();
         assert!(!context.accessible);
         assert_eq!(context.chat_id, -1001);
         assert_eq!(context.message_id, 7);

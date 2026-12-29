@@ -185,6 +185,7 @@ pub(super) fn handler_state(dir: &std::path::Path) -> HandlerState {
         store,
         outbox: Outbox::default(),
         bot_username: None,
+        private_topics_enabled: true,
         config,
     }
 }
