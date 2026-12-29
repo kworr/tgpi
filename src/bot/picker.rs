@@ -64,6 +64,27 @@ pub struct PickerCache {
     ttl: Duration,
 }
 
+/// Clears an active refresh marker if the operation is dropped before finishing.
+pub struct RefreshGuard {
+    cache: PickerCache,
+    chat_id: ChatId,
+    message_id: MessageId,
+    generation: u64,
+}
+
+impl Drop for RefreshGuard {
+    fn drop(&mut self) {
+        let cache = self.cache.clone();
+        let chat_id = self.chat_id;
+        let message_id = self.message_id;
+        let generation = self.generation;
+        smol::spawn(async move {
+            cache.cancel_refresh(chat_id, message_id, generation).await;
+        })
+        .detach();
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum RefreshStart {
     Started { generation: u64 },
@@ -230,6 +251,21 @@ impl PickerCache {
         RefreshStart::Started { generation }
     }
 
+    /// Build a drop guard that releases the refresh marker when dropped.
+    pub fn refresh_guard(
+        &self,
+        chat_id: ChatId,
+        message_id: MessageId,
+        generation: u64,
+    ) -> RefreshGuard {
+        RefreshGuard {
+            cache: self.clone(),
+            chat_id,
+            message_id,
+            generation,
+        }
+    }
+
     /// Clear a refresh marker after a failed replacement.
     pub async fn cancel_refresh(
         &self,
@@ -387,6 +423,59 @@ mod tests {
             );
             cache.cancel_refresh(1, 10, token).await;
             assert!(!cache.get(1, 10).await.unwrap().refreshing);
+        });
+    }
+
+    #[test]
+    fn dropped_refresh_guard_clears_its_marker() {
+        smol::block_on(async {
+            let cache = PickerCache::default();
+            cache.insert(1, 10, None, ModelPicker::default()).await;
+            let token = match cache.begin_refresh(1, 10, 0).await {
+                RefreshStart::Started { generation } => generation,
+                other => panic!("unexpected refresh start: {other:?}"),
+            };
+            assert!(cache.get(1, 10).await.unwrap().refreshing);
+            drop(cache.refresh_guard(1, 10, token));
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if !cache.get(1, 10).await.unwrap().refreshing {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "dropped refresh guard left the marker set"
+                );
+                smol::Timer::after(Duration::from_millis(10)).await;
+            }
+        });
+    }
+
+    #[test]
+    fn stale_refresh_cleanup_does_not_clear_a_newer_refresh() {
+        smol::block_on(async {
+            let cache = PickerCache::default();
+            cache.insert(1, 10, None, ModelPicker::default()).await;
+            let old_token = match cache.begin_refresh(1, 10, 0).await {
+                RefreshStart::Started { generation } => generation,
+                other => panic!("unexpected refresh start: {other:?}"),
+            };
+            cache.cancel_refresh(1, 10, old_token).await;
+            let updated = cache
+                .update(1, 10, old_token, |picker| picker.page = 1)
+                .await
+                .unwrap();
+            let new_token = match cache.begin_refresh(1, 10, updated.generation).await {
+                RefreshStart::Started { generation } => generation,
+                other => panic!("unexpected refresh start: {other:?}"),
+            };
+            assert_ne!(old_token, new_token);
+            cache.cancel_refresh(1, 10, old_token).await;
+            assert!(
+                cache.get(1, 10).await.unwrap().refreshing,
+                "stale cleanup cleared the newer refresh marker"
+            );
+            cache.cancel_refresh(1, 10, new_token).await;
         });
     }
 

@@ -498,6 +498,10 @@ async fn refresh_picker(
         }
     };
     drop(operation);
+    let _refresh_guard =
+        state
+            .picker_cache
+            .refresh_guard(context.chat_id, context.message_id, token);
 
     // Do not hold the operation lock during the potentially slow catalog update.
     let models = match CliSession::refresh_models().await {
