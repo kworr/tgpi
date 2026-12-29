@@ -356,6 +356,35 @@ struct LaneState {
 }
 
 async fn execute(bot: Client, action: OutboxAction, state: &mut LaneState, outbox: &Outbox) {
+    execute_with_deadline(bot, action, state, outbox, QUIET_EDIT_DEADLINE).await;
+}
+
+async fn execute_with_deadline(
+    bot: Client,
+    action: OutboxAction,
+    state: &mut LaneState,
+    outbox: &Outbox,
+    deadline: Duration,
+) {
+    if action.is_cosmetic() {
+        if run_with_deadline(
+            execute_action(bot, action, state, outbox),
+            deadline,
+        )
+        .await
+        .is_none()
+        {
+            warn!(
+                "cosmetic Telegram action timed out: deadline_secs={}",
+                deadline.as_secs()
+            );
+        }
+    } else {
+        execute_action(bot, action, state, outbox).await;
+    }
+}
+
+async fn execute_action(bot: Client, action: OutboxAction, state: &mut LaneState, outbox: &Outbox) {
     match action {
         OutboxAction::Typing { chat, thread } => {
             let result = run_with_deadline(
@@ -1442,6 +1471,73 @@ mod tests {
                 "expired picker message was not deleted"
             );
             assert!(cache.get(10, 99).await.is_none());
+        }));
+    }
+
+    #[test]
+    fn cosmetic_action_deadline_bounds_a_stuck_request() {
+        smol::block_on(Compat::new(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener");
+            let address = listener.local_addr().expect("address");
+            let (started_tx, started_rx) = mpsc::bounded(1);
+            let (release_tx, release_rx) = mpsc::bounded::<()>(1);
+            let server = smol::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("delete request");
+                let _ = read_json_request(&mut stream).await;
+                let _ = started_tx.try_send(());
+                let _ = release_rx.recv().await;
+            });
+
+            let bot = client(address);
+            let outbox = Outbox::default();
+            let (done_tx, done_rx) = mpsc::bounded(1);
+            let task_outbox = outbox.clone();
+            let task_bot = bot.clone();
+            let task = smol::spawn(Compat::new(async move {
+                let mut lane = LaneState::default();
+                let started = Instant::now();
+                execute_with_deadline(
+                    task_bot,
+                    OutboxAction::Delete {
+                        chat: 10,
+                        message_id: 5,
+                        reply: None,
+                    },
+                    &mut lane,
+                    &task_outbox,
+                    Duration::from_millis(150),
+                )
+                .await;
+                let _ = done_tx.try_send(started.elapsed());
+            }));
+
+            let started = smol::future::or(
+                async { started_rx.recv().await.is_ok() },
+                async {
+                    smol::Timer::after(Duration::from_secs(5)).await;
+                    false
+                },
+            )
+            .await;
+            assert!(started, "cosmetic delete request did not start");
+            let elapsed = smol::future::or(
+                async { done_rx.recv().await.ok() },
+                async {
+                    smol::Timer::after(Duration::from_secs(5)).await;
+                    None
+                },
+            )
+            .await
+            .expect("cosmetic deadline did not finish");
+            assert!(
+                elapsed < Duration::from_secs(2),
+                "cosmetic action was not bounded by its deadline: {elapsed:?}"
+            );
+            server.cancel().await;
+            task.await;
+            drop(release_tx);
         }));
     }
 
