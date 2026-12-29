@@ -159,12 +159,8 @@ pub(crate) async fn download_telegram_file(
     state: &HandlerState,
     file_id: &str,
 ) -> Result<Vec<u8>> {
-    let tg_file = transport::execute_retrying_bounded(
-        bot,
-        transport::DIRECT_CALL_ATTEMPTS,
-        || GetFile::new(file_id.to_string()),
-    )
-    .await?;
+    let tg_file =
+        transport::execute_retrying(bot, || GetFile::new(file_id.to_string())).await?;
     let url = telegram_file_url(&state.config.telegram_bot_token, tg_file.file_path)?;
     download_with_retry(&state.http, &url).await
 }
@@ -467,6 +463,9 @@ async fn react(bot: &Client, msg: &Message, state: &HandlerState, key: &ChatKey,
     }
 }
 
+/// Overall time budget for best-effort reaction cleanup during shutdown and recovery.
+const REACTION_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// Remove a tracked reaction after normal work, actor stop, or Router recovery.
 pub(crate) async fn clear_tracked_reaction(bot: &Client, chat_state: &BotChatState, key: &ChatKey) {
     clear_tracked_reaction_with(chat_state, key, |(chat_id, message_id)| {
@@ -480,14 +479,39 @@ where
     F: FnOnce((i64, i64)) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
+    clear_tracked_reaction_with_timeout(chat_state, key, REACTION_CLEANUP_TIMEOUT, clear).await;
+}
+
+async fn clear_tracked_reaction_with_timeout<F, Fut>(
+    chat_state: &BotChatState,
+    key: &ChatKey,
+    timeout: std::time::Duration,
+    clear: F,
+) where
+    F: FnOnce((i64, i64)) -> Fut,
+    Fut: std::future::Future<Output = Result<()>>,
+{
     let Some(target) = chat_state.take_reaction(key).await else {
         return;
     };
-    if let Err(error) = clear(target).await {
-        warn!(
+    let result = smol::future::or(
+        async { Some(clear(target).await) },
+        async {
+            smol::Timer::after(timeout).await;
+            None
+        },
+    )
+    .await;
+    match result {
+        Some(Ok(())) => {}
+        Some(Err(error)) => warn!(
             "failed to clear tracked reaction: key={key} chat_id={} message_id={} error={error}",
             target.0, target.1
-        );
+        ),
+        None => warn!(
+            "failed to clear tracked reaction: key={key} chat_id={} message_id={} error=timed out after {:?}",
+            target.0, target.1, timeout
+        ),
     }
 }
 
@@ -940,6 +964,30 @@ mod tests {
             }
 
             assert_eq!(*calls.lock().expect("call log"), vec![(10, 42)]);
+        });
+    }
+
+    #[test]
+    fn tracked_reaction_cleanup_times_out() {
+        smol::block_on(async {
+            let chat_state = BotChatState::new();
+            let key = state::chat_key(10, Some(20));
+            chat_state.track_reaction(&key, 10, 42).await;
+            let started = std::time::Instant::now();
+
+            clear_tracked_reaction_with_timeout(
+                &chat_state,
+                &key,
+                std::time::Duration::from_millis(20),
+                |_| async {
+                    smol::Timer::after(std::time::Duration::from_secs(60)).await;
+                    Ok::<(), stacked_errors::Error>(())
+                },
+            )
+            .await;
+
+            assert!(started.elapsed() < std::time::Duration::from_secs(1));
+            assert!(chat_state.take_reaction(&key).await.is_none());
         });
     }
 

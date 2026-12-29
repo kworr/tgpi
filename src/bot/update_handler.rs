@@ -422,12 +422,8 @@ async fn create_topic_and_route(
     router: &RouterHandle<BotUpdate>,
     chat_id: i64,
 ) -> crate::error::Result<()> {
-    let topic = transport::execute_retrying_bounded(
-        bot,
-        transport::DIRECT_CALL_ATTEMPTS,
-        || CreateForumTopic::new(chat_id, "New session"),
-    )
-    .await?;
+    let topic =
+        transport::execute_retrying(bot, || CreateForumTopic::new(chat_id, "New session")).await?;
     let key = topic_conversation_key(chat_id, topic.message_thread_id)?;
     router.update(key, BotUpdate::InitializeSession).await?;
     Ok(())

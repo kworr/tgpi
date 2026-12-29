@@ -61,42 +61,14 @@ pub(crate) fn retry_after(error: Error) -> Result<u64> {
     }
 }
 
-/// Attempts for direct Bot API calls that are not otherwise retried.
-pub(crate) const DIRECT_CALL_ATTEMPTS: usize = 3;
+/// Attempts for a Bot API call that is not otherwise retried.
+const MAX_ATTEMPTS: usize = 3;
 
-/// Execute one Bot API request, waiting and retrying whenever Telegram returns `retry_after`.
+/// Execute one Bot API request, waiting out `retry_after` for at most [`MAX_ATTEMPTS`].
 ///
 /// Rich turn messages are excluded: `TurnPrinter` owns their rate-limit scheduling so it can
 /// keep buffering updates while the chat is blocked.
-pub(crate) async fn execute_retrying<M, F>(bot: &Client, make_request: F) -> Result<M::Response>
-where
-    M: Method,
-    M::Response: DeserializeOwned + Send + 'static,
-    F: FnMut() -> M,
-{
-    execute_retrying_with_limit(bot, None, make_request).await
-}
-
-/// Execute one Bot API request with a bounded number of attempts on rate limits.
-pub(crate) async fn execute_retrying_bounded<M, F>(
-    bot: &Client,
-    max_attempts: usize,
-    make_request: F,
-) -> Result<M::Response>
-where
-    M: Method,
-    M::Response: DeserializeOwned + Send + 'static,
-    F: FnMut() -> M,
-{
-    assert!(max_attempts > 0, "max_attempts must be positive");
-    execute_retrying_with_limit(bot, Some(max_attempts), make_request).await
-}
-
-async fn execute_retrying_with_limit<M, F>(
-    bot: &Client,
-    max_attempts: Option<usize>,
-    mut make_request: F,
-) -> Result<M::Response>
+pub(crate) async fn execute_retrying<M, F>(bot: &Client, mut make_request: F) -> Result<M::Response>
 where
     M: Method,
     M::Response: DeserializeOwned + Send + 'static,
@@ -111,7 +83,7 @@ where
                 let description = error.to_string();
                 match retry_delay(&error) {
                     Some(seconds) => {
-                        if max_attempts.is_some_and(|max| attempt >= max) {
+                        if attempt >= MAX_ATTEMPTS {
                             warn!(
                                 "telegram rate limit: giving up after {attempt} attempts: error={description}"
                             );
@@ -737,7 +709,7 @@ mod tests {
     }
 
     #[test]
-    fn bounded_retry_gives_up_after_max_attempts() {
+    fn execute_retrying_gives_up_after_max_attempts() {
         smol::block_on(async_compat::Compat::new(async {
             let listener = smol::net::TcpListener::bind("127.0.0.1:0")
                 .await
@@ -745,7 +717,7 @@ mod tests {
             let address = listener.local_addr().expect("retry address");
             let server = smol::spawn(async move {
                 let mut requests = Vec::new();
-                for _ in 0..2 {
+                for _ in 0..MAX_ATTEMPTS {
                     let (mut stream, _) = listener.accept().await.expect("retry connection");
                     requests.push(read_json_request(&mut stream).await);
                     write_json_response(
@@ -758,13 +730,13 @@ mod tests {
             });
             let bot = edit_client(address);
 
-            let error = execute_retrying_bounded(&bot, 2, || DeleteMessage::new(1, 10))
+            let error = execute_retrying(&bot, || DeleteMessage::new(1, 10))
                 .await
                 .expect_err("bounded retry must give up");
 
             assert!(error.to_string().contains("Too Many Requests"));
             let requests = server.await;
-            assert_eq!(requests.len(), 2);
+            assert_eq!(requests.len(), MAX_ATTEMPTS);
         }));
     }
 
