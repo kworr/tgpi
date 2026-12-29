@@ -159,7 +159,12 @@ pub(crate) async fn download_telegram_file(
     state: &HandlerState,
     file_id: &str,
 ) -> Result<Vec<u8>> {
-    let tg_file = bot.execute(GetFile::new(file_id)).await.stack()?;
+    let tg_file = transport::execute_retrying_bounded(
+        bot,
+        transport::DIRECT_CALL_ATTEMPTS,
+        || GetFile::new(file_id.to_string()),
+    )
+    .await?;
     let url = telegram_file_url(&state.config.telegram_bot_token, tg_file.file_path)?;
     download_with_retry(&state.http, &url).await
 }

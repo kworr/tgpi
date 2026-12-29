@@ -3,7 +3,6 @@ use std::future::Future;
 use async_compat::Compat;
 use log::{error, warn};
 use serde_json::Value;
-use stacked_errors::StackableErr;
 use tgbot::api::Client;
 use tgbot::handler::UpdateHandler;
 use tgbot::types::{
@@ -423,10 +422,12 @@ async fn create_topic_and_route(
     router: &RouterHandle<BotUpdate>,
     chat_id: i64,
 ) -> crate::error::Result<()> {
-    let topic = bot
-        .execute(CreateForumTopic::new(chat_id, "New session"))
-        .await
-        .stack()?;
+    let topic = transport::execute_retrying_bounded(
+        bot,
+        transport::DIRECT_CALL_ATTEMPTS,
+        || CreateForumTopic::new(chat_id, "New session"),
+    )
+    .await?;
     let key = topic_conversation_key(chat_id, topic.message_thread_id)?;
     router.update(key, BotUpdate::InitializeSession).await?;
     Ok(())

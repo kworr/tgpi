@@ -44,44 +44,86 @@ fn is_parse_error(error: &Error) -> bool {
     error.to_string().contains("can't parse entities")
 }
 
-/// Extract Telegram's retry delay, returning the original error when it is not a rate limit.
-pub(crate) fn retry_after(error: Error) -> Result<u64> {
-    let seconds = telegram_error(&error).and_then(|err| match err {
+fn retry_delay(error: &Error) -> Option<u64> {
+    telegram_error(error).and_then(|err| match err {
         ExecuteError::Response(response) => response
             .retry_after()
             .or_else(|| (response.error_code() == Some(429)).then_some(1)),
         _ => None,
-    });
-    match seconds {
+    })
+}
+
+/// Extract Telegram's retry delay, returning the original error when it is not a rate limit.
+pub(crate) fn retry_after(error: Error) -> Result<u64> {
+    match retry_delay(&error) {
         Some(seconds) => Ok(seconds),
         None => Err(error),
     }
 }
 
+/// Attempts for direct Bot API calls that are not otherwise retried.
+pub(crate) const DIRECT_CALL_ATTEMPTS: usize = 3;
+
 /// Execute one Bot API request, waiting and retrying whenever Telegram returns `retry_after`.
 ///
 /// Rich turn messages are excluded: `TurnPrinter` owns their rate-limit scheduling so it can
 /// keep buffering updates while the chat is blocked.
-pub(crate) async fn execute_retrying<M, F>(bot: &Client, mut make_request: F) -> Result<M::Response>
+pub(crate) async fn execute_retrying<M, F>(bot: &Client, make_request: F) -> Result<M::Response>
 where
     M: Method,
     M::Response: DeserializeOwned + Send + 'static,
     F: FnMut() -> M,
 {
+    execute_retrying_with_limit(bot, None, make_request).await
+}
+
+/// Execute one Bot API request with a bounded number of attempts on rate limits.
+pub(crate) async fn execute_retrying_bounded<M, F>(
+    bot: &Client,
+    max_attempts: usize,
+    make_request: F,
+) -> Result<M::Response>
+where
+    M: Method,
+    M::Response: DeserializeOwned + Send + 'static,
+    F: FnMut() -> M,
+{
+    assert!(max_attempts > 0, "max_attempts must be positive");
+    execute_retrying_with_limit(bot, Some(max_attempts), make_request).await
+}
+
+async fn execute_retrying_with_limit<M, F>(
+    bot: &Client,
+    max_attempts: Option<usize>,
+    mut make_request: F,
+) -> Result<M::Response>
+where
+    M: Method,
+    M::Response: DeserializeOwned + Send + 'static,
+    F: FnMut() -> M,
+{
+    let mut attempt = 1usize;
     loop {
         match bot.execute(make_request()).await {
             Ok(response) => return Ok(response),
             Err(error) => {
                 let error = Error::from_err(error);
                 let description = error.to_string();
-                match retry_after(error) {
-                    Ok(seconds) => {
+                match retry_delay(&error) {
+                    Some(seconds) => {
+                        if max_attempts.is_some_and(|max| attempt >= max) {
+                            warn!(
+                                "telegram rate limit: giving up after {attempt} attempts: error={description}"
+                            );
+                            return Err(error);
+                        }
                         warn!(
                             "telegram rate limit: retrying after {seconds}s: error={description}"
                         );
                         smol::Timer::after(std::time::Duration::from_secs(seconds)).await;
+                        attempt += 1;
                     }
-                    Err(error) => return Err(error),
+                    None => return Err(error),
                 }
             }
         }
@@ -691,6 +733,38 @@ mod tests {
             assert_eq!(requests.len(), 2);
             assert_eq!(requests[0]["text"], "retry me");
             assert_eq!(requests[1]["text"], "retry me");
+        }));
+    }
+
+    #[test]
+    fn bounded_retry_gives_up_after_max_attempts() {
+        smol::block_on(async_compat::Compat::new(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("retry listener");
+            let address = listener.local_addr().expect("retry address");
+            let server = smol::spawn(async move {
+                let mut requests = Vec::new();
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().await.expect("retry connection");
+                    requests.push(read_json_request(&mut stream).await);
+                    write_json_response(
+                        &mut stream,
+                        r#"{"ok":false,"description":"Too Many Requests: retry after 0","error_code":429,"parameters":{"retry_after":0}}"#,
+                    )
+                    .await;
+                }
+                requests
+            });
+            let bot = edit_client(address);
+
+            let error = execute_retrying_bounded(&bot, 2, || DeleteMessage::new(1, 10))
+                .await
+                .expect_err("bounded retry must give up");
+
+            assert!(error.to_string().contains("Too Many Requests"));
+            let requests = server.await;
+            assert_eq!(requests.len(), 2);
         }));
     }
 
