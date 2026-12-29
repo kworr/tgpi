@@ -345,8 +345,10 @@ pub(crate) async fn refresh_local(target: StatusTarget<'_>, active: bool) {
         return;
     }
     let message_id = match store.get(key).await {
-        Ok(Some(chat)) => chat.status_message_id,
-        Ok(None) => None,
+        Ok(Some(chat)) if chat.session_path.as_deref() == Some(session_path) => {
+            chat.status_message_id
+        }
+        Ok(_) => None,
         Err(error) => {
             warn!("cannot read chat state: key={key} error={error}");
             None

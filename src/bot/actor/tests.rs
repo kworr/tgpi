@@ -1479,3 +1479,70 @@ fn delayed_status_work_preserves_the_current_session_binding() {
         assert_eq!(requests.len(), 2);
     }));
 }
+
+#[test]
+fn stale_status_refresh_does_not_edit_the_new_session_status() {
+    smol::block_on(async_compat::Compat::new(async {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mut state = handler_state(dir.path());
+        state.config = Arc::new(crate::config::TgpiConfig {
+            status_enabled: true,
+            ..(*state.config).clone()
+        });
+        let key = ConversationKey::Telegram {
+            chat_id: 10,
+            message_thread_id: 20,
+        };
+        let chat_key = chat_key(&key);
+        let stale = dir.path().join("aaaa1111.jsonl");
+        let current = dir.path().join("bbbb2222.jsonl");
+        state
+            .store
+            .update(&chat_key, |chat| {
+                chat.session_path = Some(current.clone());
+                chat.status_message_id = Some(7);
+            })
+            .await
+            .expect("seed binding");
+
+        let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let address = listener.local_addr().expect("loopback address");
+        let server = smol::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("status edit");
+            let request = read_json_request(&mut stream).await;
+            write_json_response(
+                &mut stream,
+                r#"{"ok":true,"result":{"message_id":7,"date":0,"chat":{"id":10,"type":"supergroup","title":"T"}}}"#,
+            )
+            .await
+            .expect("status response");
+            request
+        });
+        let bot = loopback_client(address);
+
+        for path in [&stale, &current] {
+            crate::bot::status::refresh_local(
+                crate::bot::status::StatusTarget {
+                    bot: &bot,
+                    config: &state.config,
+                    store: &state.store,
+                    key: &chat_key,
+                    chat: 10,
+                    thread: Some(20),
+                    session_path: path,
+                },
+                false,
+            )
+            .await;
+        }
+
+        let request = server.await;
+        let text = request["text"].as_str().expect("status text");
+        assert!(
+            text.contains("bbbb2222") && !text.contains("aaaa1111"),
+            "stale refresh edited the new session's status: {text}"
+        );
+    }));
+}
