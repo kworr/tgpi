@@ -1370,6 +1370,7 @@ impl TurnPrinter {
                 Ok(message) => {
                     self.state.messages[index].id = Some(message.id);
                     self.state.messages[index].dirty = false;
+                    self.repost_messages_after(index).await?;
                     Ok(())
                 }
                 Err(error) if transport::is_message_too_long(&error) => {
@@ -1378,6 +1379,24 @@ impl TurnPrinter {
                 Err(error) => Err(error),
             }
         }
+    }
+
+    /// Re-post every later message that already exists in Telegram.
+    ///
+    /// A new message is always appended to the chat, so messages after it in the
+    /// transcript must be deleted and sent again to keep their order.
+    async fn repost_messages_after(&mut self, index: usize) -> Result<()> {
+        for later in index + 1..self.state.messages.len() {
+            let Some(id) = self.state.messages[later].id else {
+                continue;
+            };
+            transport::delete_message(&self.bot, self.chat, id).await?;
+            let message = &mut self.state.messages[later];
+            message.id = None;
+            message.dirty = true;
+            message.sealed = false;
+        }
+        Ok(())
     }
 
     async fn edit_prefix(&self, id: MessageId, chunks: &[u64], count: usize) -> Result<()> {
@@ -1444,6 +1463,7 @@ impl TurnPrinter {
             let kind = self.state.messages[index].kind;
             self.state.insert_new_message(index + 1, kind, suffix);
         }
+        self.repost_messages_after(index).await?;
         Ok(())
     }
 
@@ -1977,6 +1997,79 @@ mod tests {
                 MessageKind::Answer
             ]
         );
+    }
+
+    #[test]
+    fn spilled_continuation_is_posted_before_requeued_answer() {
+        use std::sync::{Arc, Mutex};
+        smol::block_on(async_compat::Compat::new(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener");
+            let address = listener.local_addr().expect("address");
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let seen_server = seen.clone();
+            let server = smol::spawn(async move {
+                let mut next_id = 10;
+                loop {
+                    let (mut stream, _) = listener.accept().await.expect("connection");
+                    let request = read_raw_request(&mut stream).await;
+                    let method = if request.contains("sendRichMessage") {
+                        "send"
+                    } else if request.contains("editMessageText") {
+                        "edit"
+                    } else if request.contains("deleteMessage") {
+                        "delete"
+                    } else {
+                        panic!("unexpected request: {request}");
+                    };
+                    seen_server.lock().unwrap().push(method);
+                    let body = if method == "edit"
+                        && request.contains("TAIL")
+                        && request.contains("Thinking")
+                    {
+                        r#"{"ok":false,"description":"Bad Request: MESSAGE_TOO_LONG","error_code":400}"#
+                            .to_string()
+                    } else if method == "send" {
+                        let body = format!(
+                            r#"{{"ok":true,"result":{{"message_id":{next_id},"date":0,"chat":{{"type":"group","id":1,"title":"Test"}}}}}}"#
+                        );
+                        next_id += 1;
+                        body
+                    } else {
+                        r#"{"ok":true,"result":true}"#.to_string()
+                    };
+                    write_json_response(&mut stream, &body).await;
+                }
+            });
+
+            let http = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(1))
+                .build()
+                .expect("HTTP client");
+            let bot = transport::client(http, "token").with_host(format!("http://{address}"));
+            let mut printer = TurnPrinter::new(bot, 1, None, ToolVerbosity::All);
+            printer
+                .state
+                .tool_start("c1", "bash", Some("x".repeat(1000)));
+            printer.state.add_thinking(&"a".repeat(31_200));
+            printer.state.add_text("answer");
+            printer.flush_batch().await.expect("initial flush");
+            assert_eq!(printer.state.messages[0].id, Some(10));
+            assert_eq!(printer.state.messages[1].id, Some(11));
+
+            printer.state.tool_output("c1", "TAIL");
+            printer.flush_batch().await.expect("spill flush");
+
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec!["send", "send", "edit", "edit", "send", "delete", "send"]
+            );
+            assert_eq!(printer.state.messages[1].id, Some(12));
+            assert_eq!(printer.state.messages[2].id, Some(13));
+            server.cancel().await;
+        }));
     }
 
     #[test]
