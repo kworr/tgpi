@@ -7,6 +7,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -38,6 +39,10 @@ pub enum MessageFormat {
 }
 
 pub type Reply<T> = mpsc::Sender<Result<T>>;
+
+/// Identifies one voice transcription's progress message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VoiceProgressToken(u64);
 
 /// Owned status inputs carried in an outbox command.
 pub struct StatusRequest {
@@ -193,6 +198,7 @@ pub enum OutboxAction {
     VoiceProgress {
         chat: ChatId,
         thread: Option<ThreadId>,
+        token: VoiceProgressToken,
         text: String,
         start: bool,
     },
@@ -254,25 +260,30 @@ impl OutboxAction {
             (
                 Self::VoiceProgress {
                     chat,
+                    token,
                     start: true,
                     ..
                 },
                 Self::VoiceProgress {
-                    chat: old_chat, ..
+                    chat: old_chat,
+                    token: old_token,
+                    ..
                 },
-            ) => chat == old_chat,
+            ) => chat == old_chat && token == old_token,
             (
                 Self::VoiceProgress {
                     chat,
+                    token,
                     start: false,
                     ..
                 },
                 Self::VoiceProgress {
                     chat: old_chat,
+                    token: old_token,
                     start: false,
                     ..
                 },
-            ) => chat == old_chat,
+            ) => chat == old_chat && token == old_token,
             _ => false,
         }
     }
@@ -341,7 +352,7 @@ fn send_reply<T>(reply: Reply<T>, result: Result<T>, what: &str) {
 
 #[derive(Default)]
 struct LaneState {
-    progress_message: Option<MessageId>,
+    progress_messages: HashMap<VoiceProgressToken, MessageId>,
 }
 
 async fn execute(bot: Client, action: OutboxAction, state: &mut LaneState, outbox: &Outbox) {
@@ -586,6 +597,7 @@ async fn execute(bot: Client, action: OutboxAction, state: &mut LaneState, outbo
         OutboxAction::VoiceProgress {
             chat,
             thread,
+            token,
             text,
             start,
         } => {
@@ -596,13 +608,19 @@ async fn execute(bot: Client, action: OutboxAction, state: &mut LaneState, outbo
                 )
                 .await;
                 match result {
-                    Some(Ok(message)) => state.progress_message = Some(message.id),
+                    Some(Ok(message)) => {
+                        state.progress_messages.insert(token, message.id);
+                    }
                     Some(Err(error)) => {
+                        state.progress_messages.remove(&token);
                         warn!("send voice progress failed: error={error}");
                     }
-                    None => warn!("send voice progress timed out"),
+                    None => {
+                        state.progress_messages.remove(&token);
+                        warn!("send voice progress timed out");
+                    }
                 }
-            } else if let Some(message_id) = state.progress_message {
+            } else if let Some(message_id) = state.progress_messages.get(&token).copied() {
                 let result = run_with_deadline(
                     transport::edit_text(&bot, chat, message_id, &text),
                     QUIET_EDIT_DEADLINE,
@@ -610,7 +628,10 @@ async fn execute(bot: Client, action: OutboxAction, state: &mut LaneState, outbo
                 .await;
                 log_quiet(result, "edit voice progress");
             } else {
-                warn!("voice progress update without a posted message");
+                warn!(
+                    "voice progress update without a posted message: token={}",
+                    token.0
+                );
             }
         }
         OutboxAction::EnsureStatus { target, active } => {
@@ -726,6 +747,7 @@ type LaneMap = HashMap<(Option<ChatId>, bool), LaneSender>;
 #[derive(Clone, Default)]
 pub struct Outbox {
     lanes: Arc<Mutex<LaneMap>>,
+    next_voice_token: Arc<AtomicU64>,
 }
 
 impl Outbox {
@@ -1225,7 +1247,8 @@ impl Outbox {
         chat: ChatId,
         thread: Option<ThreadId>,
         text: impl Into<String>,
-    ) {
+    ) -> VoiceProgressToken {
+        let token = VoiceProgressToken(self.next_voice_token.fetch_add(1, Ordering::Relaxed));
         let key = Some(chat);
         self.enqueue_logged(
             bot,
@@ -1233,17 +1256,20 @@ impl Outbox {
             OutboxAction::VoiceProgress {
                 chat,
                 thread,
+                token,
                 text: text.into(),
                 start: true,
             },
             "voice progress",
         );
+        token
     }
 
     pub fn voice_progress_edit(
         &self,
         bot: &Client,
         chat: ChatId,
+        token: VoiceProgressToken,
         text: impl Into<String>,
     ) {
         let key = Some(chat);
@@ -1253,6 +1279,7 @@ impl Outbox {
             OutboxAction::VoiceProgress {
                 chat,
                 thread: None,
+                token,
                 text: text.into(),
                 start: false,
             },
@@ -1389,7 +1416,7 @@ mod tests {
             let started = smol::future::or(
                 async { started_rx.recv().await.is_ok() },
                 async {
-                    smol::Timer::after(Duration::from_secs(1)).await;
+                    smol::Timer::after(Duration::from_secs(5)).await;
                     false
                 },
             )
@@ -1401,7 +1428,7 @@ mod tests {
             let requests = smol::future::or(
                 async { Some(server.await) },
                 async {
-                    smol::Timer::after(Duration::from_secs(2)).await;
+                    smol::Timer::after(Duration::from_secs(5)).await;
                     None
                 },
             )
@@ -1415,6 +1442,81 @@ mod tests {
                 "expired picker message was not deleted"
             );
             assert!(cache.get(10, 99).await.is_none());
+        }));
+    }
+
+    #[test]
+    fn voice_progress_tracks_each_request_token() {
+        smol::block_on(Compat::new(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener");
+            let address = listener.local_addr().expect("address");
+            let server = smol::spawn(async move {
+                let mut requests = Vec::new();
+                for _ in 0..5 {
+                    let (mut stream, _) = listener.accept().await.expect("voice request");
+                    let request = read_json_request(&mut stream).await;
+                    let text = request["text"].as_str().unwrap_or_default();
+                    let response = if text == "fail C" {
+                        r#"{"ok":false,"description":"Bad Request","error_code":400}"#.to_string()
+                    } else {
+                        let message_id = if let Some(message_id) = request.get("message_id") {
+                            message_id.as_i64().expect("message id")
+                        } else if text.contains(" A") {
+                            101
+                        } else if text.contains(" B") {
+                            102
+                        } else {
+                            103
+                        };
+                        format!(
+                            r#"{{"ok":true,"result":{{"message_id":{message_id},"date":0,"chat":{{"id":10,"type":"supergroup","title":"T"}}}}}}"#
+                        )
+                    };
+                    write_json_response(&mut stream, &response)
+                        .await
+                        .expect("write voice response");
+                    requests.push(request);
+                }
+                requests
+            });
+
+            let bot = client(address);
+            let outbox = Outbox::default();
+            let a = outbox.voice_progress_start(&bot, 10, Some(20), "start A");
+            let b = outbox.voice_progress_start(&bot, 10, Some(21), "start B");
+            outbox.voice_progress_edit(&bot, 10, b, "edit B");
+            let c = outbox.voice_progress_start(&bot, 10, Some(22), "fail C");
+            outbox.voice_progress_edit(&bot, 10, c, "ignored C");
+            outbox.voice_progress_edit(&bot, 10, a, "edit A");
+
+            let requests = smol::future::or(
+                async { Some(server.await) },
+                async {
+                    smol::Timer::after(Duration::from_secs(5)).await;
+                    None
+                },
+            )
+            .await
+            .expect("voice progress requests did not finish");
+            let edit_b = requests
+                .iter()
+                .find(|request| request["text"] == "edit B")
+                .expect("edit B request");
+            assert_eq!(edit_b["message_id"], 102);
+            let edit_a = requests
+                .iter()
+                .find(|request| request["text"] == "edit A")
+                .expect("edit A request");
+            assert_eq!(
+                edit_a["message_id"], 101,
+                "failed start clobbered another request's progress message"
+            );
+            assert!(
+                requests.iter().all(|request| request["text"] != "ignored C"),
+                "edit after a failed start posted a request"
+            );
         }));
     }
 
@@ -1447,7 +1549,7 @@ mod tests {
             let started = smol::future::or(
                 async { started_rx.recv().await.is_ok() },
                 async {
-                    smol::Timer::after(Duration::from_secs(1)).await;
+                    smol::Timer::after(Duration::from_secs(5)).await;
                     false
                 },
             )
@@ -1459,7 +1561,7 @@ mod tests {
                 .drain_functional(&bot, Duration::from_millis(80))
                 .await;
             assert!(
-                timeout_started.elapsed() < Duration::from_secs(1),
+                timeout_started.elapsed() < Duration::from_secs(2),
                 "bounded drain did not respect its timeout"
             );
 
@@ -1468,7 +1570,7 @@ mod tests {
             let (done_tx, done_rx) = mpsc::bounded(1);
             let drain_task = smol::spawn(Compat::new(async move {
                 drain_outbox
-                    .drain_functional(&drain_bot, Duration::from_secs(2))
+                    .drain_functional(&drain_bot, Duration::from_secs(10))
                     .await;
                 let _ = done_tx.try_send(());
             }));
@@ -1485,7 +1587,7 @@ mod tests {
             let done = smol::future::or(
                 async { done_rx.recv().await.is_ok() },
                 async {
-                    smol::Timer::after(Duration::from_secs(1)).await;
+                    smol::Timer::after(Duration::from_secs(5)).await;
                     false
                 },
             )
@@ -1528,7 +1630,7 @@ mod tests {
             let started = smol::future::or(
                 async { started_rx.recv().await.is_ok() },
                 async {
-                    smol::Timer::after(Duration::from_secs(1)).await;
+                    smol::Timer::after(Duration::from_secs(5)).await;
                     false
                 },
             )

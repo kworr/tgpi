@@ -177,7 +177,7 @@ pub async fn voice_handler(
     let chat_id = tg::chat_id(msg);
     let thread_id = tg::thread_id(msg);
 
-    state.outbox.voice_progress_start(
+    let progress = state.outbox.voice_progress_start(
         bot,
         chat_id,
         thread_id,
@@ -190,7 +190,7 @@ pub async fn voice_handler(
     } else {
         state
             .outbox
-            .voice_progress_edit(bot, chat_id, "❌ No voice data found.");
+            .voice_progress_edit(bot, chat_id, progress, "❌ No voice data found.");
         return Ok(());
     };
 
@@ -206,7 +206,7 @@ pub async fn voice_handler(
             );
             state
                 .outbox
-                .voice_progress_edit(bot, chat_id, text.clone());
+                .voice_progress_edit(bot, chat_id, progress, text.clone());
             error!("{text}");
             return Ok(());
         }
@@ -215,7 +215,7 @@ pub async fn voice_handler(
         let text = format!("❌ File write failed: {e}");
         state
             .outbox
-            .voice_progress_edit(bot, chat_id, text.clone());
+            .voice_progress_edit(bot, chat_id, progress, text.clone());
         error!("{text}");
         return Ok(());
     }
@@ -225,7 +225,7 @@ pub async fn voice_handler(
     // Transcribe
     state
         .outbox
-        .voice_progress_edit(bot, chat_id, "🎙️ Transcribing...");
+        .voice_progress_edit(bot, chat_id, progress, "🎙️ Transcribing...");
 
     match crate::voice::transcribe(&ogg_path).await {
         Ok(transcript) => {
@@ -241,6 +241,7 @@ pub async fn voice_handler(
             state.outbox.voice_progress_edit(
                 bot,
                 chat_id,
+                progress,
                 format!("🎙️ <b>Transcribed:</b>\n{}", escape_html(&preview)),
             );
 
@@ -258,7 +259,7 @@ pub async fn voice_handler(
             let text = format!("❌ Transcription failed: {e}");
             state
                 .outbox
-                .voice_progress_edit(bot, chat_id, text.clone());
+                .voice_progress_edit(bot, chat_id, progress, text.clone());
             error!("{text}");
         }
     }
