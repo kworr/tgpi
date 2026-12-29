@@ -89,6 +89,16 @@ async fn report_recovery(
     Ok(())
 }
 
+async fn fetch_bot_settings(
+    tg: &tgbot::api::Client,
+) -> crate::error::Result<(Option<String>, bool)> {
+    let bot = tg
+        .execute(GetBot)
+        .await
+        .stack_err("failed to read bot settings")?;
+    Ok((bot.username, bot.has_topics_enabled))
+}
+
 /// Build and run the Telegram bot.
 pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
     // Build shared HTTP client with timeouts and proxy
@@ -124,17 +134,7 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
                 info!("registered telegram bot commands");
                 // Our own @username: a command addressed to another bot is not ours.
                 // Private topic mode decides how private chats receive thread IDs.
-                let settings = match tg.execute(GetBot).await {
-                    Ok(bot) => (bot.username, bot.has_topics_enabled),
-                    Err(e) => {
-                        warn!(
-                            "cannot read bot settings, commands addressed to another bot are accepted and private topics are disabled: error={}",
-                            e
-                        );
-                        (None, false)
-                    }
-                };
-                Ok::<_, stacked_errors::Error>(settings)
+                fetch_bot_settings(&tg).await
             }
             .await;
 
@@ -284,6 +284,51 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
 mod tests {
     use super::*;
     use tgbot::types::{CallbackQuery, Message, Update, UpdateType};
+
+    #[test]
+    fn bot_settings_lookup_errors_are_propagated() {
+        use crate::bot::actor::tests::{loopback_client, write_json_response};
+        use smol::io::AsyncReadExt;
+
+        smol::block_on(async_compat::Compat::new(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("settings listener");
+            let address = listener.local_addr().expect("settings address");
+            let responses = [
+                r#"{"ok":false,"error_code":500,"description":"temporary failure"}"#,
+                r#"{"ok":true,"result":{"id":1,"is_bot":true,"first_name":"Test","username":"testbot","allows_users_to_create_topics":true,"can_connect_to_business":false,"can_join_groups":true,"can_manage_bots":false,"can_read_all_group_messages":false,"has_main_web_app":false,"has_topics_enabled":true,"has_topic_sidebar":false,"needs_inline_query_location":false,"supports_guest_queries":false,"supports_inline_queries":false,"supports_join_request_queries":false}}"#,
+            ];
+            let server = smol::spawn(async move {
+                let mut requests = Vec::new();
+                for body in responses {
+                    let (mut stream, _) = listener.accept().await.expect("settings connection");
+                    let mut buffer = [0u8; 1024];
+                    let read = stream.read(&mut buffer).await.expect("read settings request");
+                    requests.push(String::from_utf8_lossy(&buffer[..read]).into_owned());
+                    write_json_response(&mut stream, body)
+                        .await
+                        .expect("write settings response");
+                }
+                requests
+            });
+            let bot = loopback_client(address);
+
+            let error = fetch_bot_settings(&bot)
+                .await
+                .expect_err("GetBot error must propagate");
+            assert!(
+                error.iter().any(|item| item.to_string().contains("temporary failure")),
+                "{error}"
+            );
+            let (username, topics) = fetch_bot_settings(&bot).await.expect("GetBot success");
+            assert_eq!(username.as_deref(), Some("testbot"));
+            assert!(topics);
+
+            let requests = server.await;
+            assert!(requests.iter().all(|request| request.contains("getMe")));
+        }));
+    }
 
     #[test]
     fn recovery_report_uses_the_originating_thread_and_accepts_stderr_fallback() {
