@@ -274,7 +274,6 @@ pub async fn sync_topic(
 pub struct StatusRefreshArgs<'a> {
     pub key: &'a ChatKey,
     pub chat: ChatId,
-    pub thread: Option<ThreadId>,
     pub message_id: MessageId,
     pub session_path: &'a Path,
     pub active: bool,
@@ -285,21 +284,11 @@ pub async fn refresh(bot: &Client, state: &HandlerState, args: StatusRefreshArgs
     let StatusRefreshArgs {
         key,
         chat,
-        thread,
         message_id,
         session_path,
         active,
     } = args;
     let snapshot = snapshot_of(state, session_path).await;
-    topic::sync(
-        bot,
-        state,
-        key,
-        chat,
-        thread,
-        snapshot.session_name.as_deref(),
-    )
-    .await;
     if !state.config.status_enabled {
         return;
     }

@@ -607,7 +607,6 @@ async fn process_prompt(
                         status::StatusRefreshArgs {
                             key: &chat_key,
                             chat: chat_id,
-                            thread: thread_id,
                             message_id,
                             session_path: &status_path,
                             active: true,
@@ -803,16 +802,14 @@ async fn finish_turn(
             status::StatusRefreshArgs {
                 key,
                 chat,
-                thread,
                 message_id,
                 session_path,
                 active: false,
             },
         )
         .await;
-    } else {
-        status::sync_topic(bot, state, key, chat, thread, session_path).await;
     }
+    status::sync_topic(bot, state, key, chat, thread, session_path).await;
 }
 
 /// Name the session after its first prompt, unless it already has a name.
