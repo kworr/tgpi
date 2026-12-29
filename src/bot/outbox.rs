@@ -289,7 +289,28 @@ impl OutboxAction {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum LaneKind {
+    Functional,
+    Cosmetic,
+    Callback,
+}
+
+impl LaneKind {
+    fn is_cosmetic(self) -> bool {
+        matches!(self, Self::Cosmetic)
+    }
+}
+
 impl OutboxAction {
+    fn lane_kind(&self) -> LaneKind {
+        match self {
+            Self::AnswerCallback { .. } => LaneKind::Callback,
+            action if action.is_cosmetic() => LaneKind::Cosmetic,
+            _ => LaneKind::Functional,
+        }
+    }
+
     /// Cosmetic writes never block functional messages for the same chat.
     fn is_cosmetic(&self) -> bool {
         matches!(
@@ -770,7 +791,7 @@ async fn run_lane(rx: mpsc::Receiver<QueuedCommand>, outbox: Outbox) {
 }
 
 type LaneSender = mpsc::Sender<QueuedCommand>;
-type LaneMap = HashMap<(Option<ChatId>, bool), LaneSender>;
+type LaneMap = HashMap<(Option<ChatId>, LaneKind), LaneSender>;
 
 /// Cloneable handle to every per-conversation lane.
 #[derive(Clone, Default)]
@@ -786,7 +807,7 @@ impl Outbox {
         key: Option<ChatId>,
         action: OutboxAction,
     ) -> Result<()> {
-        let lane_key = (key, action.is_cosmetic());
+        let lane_key = (key, action.lane_kind());
         let lane_outbox = self.clone();
         let sender = {
             let mut lanes = self.lanes.lock().expect("outbox lanes lock");
@@ -839,8 +860,8 @@ impl Outbox {
         let mut receivers = Vec::new();
         {
             let lanes = self.lanes.lock().expect("outbox lanes lock");
-            for ((key, cosmetic), sender) in lanes.iter() {
-                if *cosmetic {
+            for ((key, kind), sender) in lanes.iter() {
+                if kind.is_cosmetic() {
                     continue;
                 }
                 let (reply, receiver) = mpsc::bounded(1);
@@ -1471,6 +1492,81 @@ mod tests {
                 "expired picker message was not deleted"
             );
             assert!(cache.get(10, 99).await.is_none());
+        }));
+    }
+
+    #[test]
+    fn callback_ack_is_not_blocked_by_a_stalled_file_lookup() {
+        smol::block_on(Compat::new(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener");
+            let address = listener.local_addr().expect("address");
+            let (started_tx, started_rx) = mpsc::bounded(1);
+            let (callback_seen_tx, callback_seen_rx) = mpsc::bounded(1);
+            let (release_tx, release_rx) = mpsc::bounded(1);
+            let server = smol::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("getFile request");
+                let first = read_json_request(&mut stream).await;
+                let _ = started_tx.try_send(());
+                let responder = smol::spawn(async move {
+                    let _ = release_rx.recv().await;
+                    write_json_response(
+                        &mut stream,
+                        r#"{"ok":true,"result":{"file_id":"file1","file_unique_id":"u","file_size":1,"file_path":"voice.ogg"}}"#,
+                    )
+                    .await
+                    .expect("getFile response");
+                });
+                let (mut stream, _) = listener
+                    .accept()
+                    .await
+                    .expect("answerCallbackQuery request");
+                let second = read_json_request(&mut stream).await;
+                let _ = callback_seen_tx.try_send(());
+                write_json_response(&mut stream, r#"{"ok":true,"result":true}"#)
+                    .await
+                    .expect("callback response");
+                (first, second, responder)
+            });
+
+            let bot = client(address);
+            let outbox = Outbox::default();
+            let file_outbox = outbox.clone();
+            let file_bot = bot.clone();
+            let file_task = smol::spawn(Compat::new(async move {
+                file_outbox.get_file_path(&file_bot, "file1").await
+            }));
+            let started = smol::future::or(
+                async { started_rx.recv().await.is_ok() },
+                async {
+                    smol::Timer::after(Duration::from_secs(5)).await;
+                    false
+                },
+            )
+            .await;
+            assert!(started, "file lookup did not start");
+
+            outbox.answer_callback(&bot, "q1", Some("ok"));
+            let callback_seen = smol::future::or(
+                async { callback_seen_rx.recv().await.is_ok() },
+                async {
+                    smol::Timer::after(Duration::from_secs(5)).await;
+                    false
+                },
+            )
+            .await;
+            let _ = release_tx.try_send(());
+            let (first, second, responder) = server.await;
+            responder.await;
+            assert!(
+                callback_seen,
+                "callback acknowledgement waited behind the file lookup"
+            );
+            assert_eq!(first["file_id"], "file1");
+            assert_eq!(second["callback_query_id"], "q1");
+            let path = file_task.await.expect("file lookup result");
+            assert_eq!(path.as_deref(), Some("voice.ogg"));
         }));
     }
 
