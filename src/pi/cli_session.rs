@@ -258,31 +258,54 @@ pub(crate) fn tool_result_text(value: &serde_json::Value) -> Option<String> {
 }
 
 #[derive(Default)]
+struct ToolOutputState {
+    streamed: String,
+    sent: usize,
+}
+
+#[derive(Default)]
 pub(crate) struct ToolOutputTracker {
-    streamed: HashMap<String, String>,
+    outputs: HashMap<String, ToolOutputState>,
 }
 
 impl ToolOutputTracker {
     /// Return only the new suffix of a cumulative tool output snapshot.
     /// A non-prefix update is treated as a delta and appended to the stream.
+    /// Only newline-terminated lines are emitted; the unfinished tail waits
+    /// until a later snapshot completes it or `finish` flushes it.
     pub(crate) fn update(&mut self, tool_call_id: &str, text: &str) -> Option<String> {
-        let streamed = self.streamed.entry(tool_call_id.to_string()).or_default();
-        if let Some(suffix) = text.strip_prefix(streamed.as_str()) {
+        let state = self
+            .outputs
+            .entry(tool_call_id.to_string())
+            .or_default();
+        if let Some(suffix) = text.strip_prefix(state.streamed.as_str()) {
             if suffix.is_empty() {
                 return None;
             }
-            let suffix = suffix.to_string();
-            streamed.push_str(&suffix);
-            Some(suffix)
+            state.streamed.push_str(suffix);
         } else {
-            streamed.push_str(text);
-            Some(text.to_string())
+            state.streamed.push_str(text);
         }
+        let ready_end = state.sent
+            + state.streamed[state.sent..]
+                .rfind('\n')
+                .map(|position| position + 1)?;
+        let ready = state.streamed[state.sent..ready_end].to_string();
+        state.sent = ready_end;
+        Some(ready)
     }
 
     pub(crate) fn finish(&mut self, tool_call_id: &str, text: Option<&str>) -> Option<String> {
-        let output = text.and_then(|text| self.update(tool_call_id, text));
-        self.streamed.remove(tool_call_id);
+        let mut output = text.and_then(|text| self.update(tool_call_id, text));
+        if let Some(state) = self.outputs.remove(tool_call_id)
+            && state.sent < state.streamed.len()
+        {
+            let pending = state.streamed[state.sent..].to_string();
+            match &mut output {
+                Some(output) => output.push_str(&pending),
+                None => output = Some(pending),
+            }
+        }
         output
     }
 }
@@ -942,6 +965,47 @@ mod process_tests;
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn tracker_waits_for_the_complete_line_before_emitting() {
+        let mut tracker = ToolOutputTracker::default();
+        assert_eq!(tracker.update("call", "progress 1"), None);
+        assert_eq!(tracker.update("call", "progress 10"), None);
+        assert_eq!(
+            tracker.finish("call", Some("progress 10")).as_deref(),
+            Some("progress 10")
+        );
+        assert_eq!(tracker.finish("call", None), None);
+    }
+
+    #[test]
+    fn tracker_emits_completed_lines_and_flushes_the_final_fragment() {
+        let mut tracker = ToolOutputTracker::default();
+        assert_eq!(
+            tracker.update("call", "first\npart").as_deref(),
+            Some("first\n")
+        );
+        assert_eq!(tracker.update("call", "first\npartial"), None);
+        assert_eq!(
+            tracker
+                .finish("call", Some("first\npartial\nlast"))
+                .as_deref(),
+            Some("partial\nlast")
+        );
+    }
+
+    #[test]
+    fn tracker_final_newline_completes_the_pending_line_without_flushing_it_twice() {
+        let mut tracker = ToolOutputTracker::default();
+        assert_eq!(
+            tracker.update("call", "line\npart").as_deref(),
+            Some("line\n")
+        );
+        assert_eq!(
+            tracker.finish("call", Some("line\npart2\n")).as_deref(),
+            Some("part2\n")
+        );
+    }
 
     #[test]
     fn test_message_text_reads_only_text_blocks() {

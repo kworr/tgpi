@@ -567,9 +567,9 @@ mod tests {
         };
 
         let first = update(&mut mapper, "call-1", "one");
-        assert!(matches!(&first[..], [PiEvent::ToolOutput { output, .. }] if output == "one"));
+        assert!(first.is_empty(), "{first:?}");
         let second = update(&mut mapper, "call-1", "one\ntwo");
-        assert!(matches!(&second[..], [PiEvent::ToolOutput { output, .. }] if output == "\ntwo"));
+        assert!(matches!(&second[..], [PiEvent::ToolOutput { output, .. }] if output == "one\n"));
         let repeated = update(&mut mapper, "call-1", "one\ntwo");
         assert!(repeated.is_empty());
 
@@ -582,12 +582,16 @@ mod tests {
                 "durationMs": 5
             }))
             .expect("tool end");
-        assert!(matches!(&end[..], [PiEvent::ToolEnd { tool_call_id, .. }] if tool_call_id == "call-1"));
+        assert!(matches!(
+            &end[..],
+            [PiEvent::ToolOutput { output, .. }, PiEvent::ToolEnd { tool_call_id, .. }]
+                if output == "two" && tool_call_id == "call-1"
+        ));
 
         let delta_one = update(&mut mapper, "call-2", "one");
-        assert!(matches!(&delta_one[..], [PiEvent::ToolOutput { output, .. }] if output == "one"));
+        assert!(delta_one.is_empty(), "{delta_one:?}");
         let delta_two = update(&mut mapper, "call-2", "two");
-        assert!(matches!(&delta_two[..], [PiEvent::ToolOutput { output, .. }] if output == "two"));
+        assert!(delta_two.is_empty(), "{delta_two:?}");
         let delta_end = mapper
             .map(json!({
                 "type": "tool_execution_end",
@@ -595,7 +599,11 @@ mod tests {
                 "result": {"content": [{"type": "text", "text": "onetwo"}]}
             }))
             .expect("delta end");
-        assert!(matches!(&delta_end[..], [PiEvent::ToolEnd { tool_call_id, .. }] if tool_call_id == "call-2"));
+        assert!(matches!(
+            &delta_end[..],
+            [PiEvent::ToolOutput { output, .. }, PiEvent::ToolEnd { tool_call_id, .. }]
+                if output == "onetwo" && tool_call_id == "call-2"
+        ));
     }
 
     #[test]
