@@ -1065,6 +1065,7 @@ fn initialize_session_creates_fresh_session_in_actor_context() {
             .store
             .get("10::20")
             .await
+            .expect("read chat")
             .and_then(|chat| chat.session_path);
         assert_eq!(stored, Some(session_path));
     }));
@@ -1310,7 +1311,12 @@ fn topic_name_initializes_a_fresh_session_only_when_unbound() {
         .expect("initialize topic from service message");
 
         assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-        let stored = state.store.get("10::20").await.expect("topic state");
+        let stored = state
+            .store
+            .get("10::20")
+            .await
+            .expect("read chat")
+            .expect("topic state");
         assert_eq!(stored.topic_name.as_deref(), Some("Fresh topic"));
         assert_eq!(stored.session_path, Some(session_path));
     });

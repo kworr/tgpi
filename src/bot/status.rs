@@ -106,7 +106,13 @@ pub async fn ensure(
     session_path: &Path,
     active: bool,
 ) -> Option<MessageId> {
-    let stored = state.store.get(key).await;
+    let stored = match state.store.get(key).await {
+        Ok(stored) => stored,
+        Err(error) => {
+            warn!("cannot read chat state: key={key} error={error}");
+            None
+        }
+    };
     let snapshot = snapshot_of(state, session_path).await;
     // The topic title follows the session name whether or not the status line is on.
     topic::sync(

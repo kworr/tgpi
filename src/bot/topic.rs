@@ -72,5 +72,11 @@ pub async fn remember(state: &HandlerState, key: &ChatKey, name: &str) {
 
 /// The topic title stored for this chat, when one is known.
 async fn stored_name(state: &HandlerState, key: &ChatKey) -> Option<String> {
-    state.store.get(key).await.and_then(|chat| chat.topic_name)
+    match state.store.get(key).await {
+        Ok(chat) => chat.and_then(|chat| chat.topic_name),
+        Err(error) => {
+            warn!("cannot read topic name: key={key} error={error}");
+            None
+        }
+    }
 }

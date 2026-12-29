@@ -101,7 +101,7 @@ async fn ensure_path_available(
     ctx: &SessionContext,
     path: &std::path::Path,
 ) -> Result<()> {
-    if store.session_path_conflict(path, &ctx.to_string()).await {
+    if store.session_path_conflict(path, &ctx.to_string()).await? {
         return Err(pi_session(format!(
             "Session is bound to another topic: {}",
             path.display()
@@ -232,7 +232,7 @@ impl SessionRegistry {
         let stored = self
             .store
             .get(&ctx.to_string())
-            .await
+            .await?
             .and_then(|chat| chat.session_path);
         let (bootstrap, reservation) = self.reserve_path(ctx, stored);
         if let Some(path) = bootstrap.as_deref() {
@@ -696,6 +696,7 @@ mod tests {
             let stored = store
                 .get(&ctx.to_string())
                 .await
+                .expect("read chat")
                 .and_then(|chat| chat.session_path);
             assert_eq!(stored.as_deref(), Some(dir.path().join("session.jsonl").as_path()));
 
@@ -749,6 +750,7 @@ mod tests {
                 store
                     .get(&ctx.to_string())
                     .await
+                    .expect("read chat")
                     .and_then(|chat| chat.session_path),
                 Some(old_path.clone())
             );
@@ -766,10 +768,62 @@ mod tests {
                 store
                     .get(&ctx.to_string())
                     .await
+                    .expect("read chat")
                     .and_then(|chat| chat.session_path),
                 Some(old_path),
                 "stored binding changed"
             );
+        });
+    }
+
+    #[test]
+    fn read_failure_during_restore_keeps_binding() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let store = Arc::new(ChatStore::load(dir.path().join("state.db")));
+        let calls: CallLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let factory = recording_factory(dir.path(), calls.clone(), false);
+        let registry = SessionRegistry::with_factory(
+            test_config(dir.path()),
+            store.clone(),
+            factory,
+        );
+        let ctx = SessionContext {
+            chat_id: 1,
+            message_thread_id: 20,
+        };
+
+        smol::block_on(async {
+            let saved = dir.path().join("stored.jsonl");
+            std::fs::write(&saved, "").expect("write stored session");
+            store
+                .update(&ctx.to_string(), |chat| {
+                    chat.session_path = Some(saved.clone());
+                })
+                .await
+                .expect("save binding");
+            store.fail_reads(true);
+            let error = registry
+                .get_or_create(&ctx)
+                .await
+                .err()
+                .expect("read failure must propagate");
+            let conflict_error = ensure_path_available(&store, &ctx, &saved)
+                .await
+                .expect_err("conflict read failure must propagate");
+            store.fail_reads(false);
+
+            assert!(error.to_string().contains("injected"), "{error}");
+            assert!(
+                conflict_error.to_string().contains("injected"),
+                "{conflict_error}"
+            );
+            assert!(calls.lock().expect("call log").is_empty(), "factory started");
+            let stored = store
+                .get(&ctx.to_string())
+                .await
+                .expect("read chat")
+                .expect("stored chat");
+            assert_eq!(stored.session_path, Some(saved));
         });
     }
 

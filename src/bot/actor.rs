@@ -739,7 +739,7 @@ async fn ensure_session(
             let stored = state
                 .store
                 .get(&ctx.to_string())
-                .await
+                .await?
                 .and_then(|chat| chat.session_path);
             if stored.is_some() {
                 state.sessions.get_or_create(&ctx).await.map(drop)

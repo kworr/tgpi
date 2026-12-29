@@ -60,6 +60,8 @@ pub struct ChatStore {
     conn: Mutex<Connection>,
     #[cfg(test)]
     fail_update: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    fail_read: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for ChatStore {
@@ -124,6 +126,8 @@ impl ChatStore {
             conn: Mutex::new(conn),
             #[cfg(test)]
             fail_update: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_read: std::sync::atomic::AtomicBool::new(false),
         };
         store.import_sessions();
         let sessions = store.session_count();
@@ -140,30 +144,30 @@ impl ChatStore {
     }
 
     /// State of one chat, if it has any.
-    pub async fn get(&self, key: &str) -> Option<ChatState> {
-        let conn = self.conn.lock().await;
-        match chat_by_key(&conn, key).await {
-            Ok(chat) => chat,
-            Err(error) => {
-                warn!("cannot read chat state: key={key} error={error}");
-                None
-            }
+    pub async fn get(&self, key: &str) -> Result<Option<ChatState>> {
+        #[cfg(test)]
+        if self.fail_read.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(fail("injected chat state read failure"));
         }
+        let conn = self.conn.lock().await;
+        chat_by_key(&conn, key).await
     }
 
     /// Whether another chat already owns this session path.
-    pub async fn session_path_conflict(&self, path: &Path, key: &str) -> bool {
+    pub async fn session_path_conflict(&self, path: &Path, key: &str) -> Result<bool> {
+        #[cfg(test)]
+        if self.fail_read.load(std::sync::atomic::Ordering::Relaxed) {
+            return Err(fail("injected chat state read failure"));
+        }
         let conn = self.conn.lock().await;
         let text = path.to_string_lossy().to_string();
-        matches!(
-            scalar(
-                &conn,
-                "SELECT count(*) FROM chats WHERE session_path = ?1 AND key <> ?2",
-                (text, key),
-            )
-            .await,
-            Ok(Some(count)) if count > 0
+        let count = scalar(
+            &conn,
+            "SELECT count(*) FROM chats WHERE session_path = ?1 AND key <> ?2",
+            (text, key),
         )
+        .await?;
+        Ok(count.is_some_and(|count| count > 0))
     }
 
     /// The chat whose status message is `message_id`, if any.
@@ -195,6 +199,12 @@ impl ChatStore {
     #[cfg(test)]
     pub(crate) fn fail_updates(&self, enabled: bool) {
         self.fail_update
+            .store(enabled, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_reads(&self, enabled: bool) {
+        self.fail_read
             .store(enabled, std::sync::atomic::Ordering::Relaxed);
     }
 
@@ -690,7 +700,11 @@ mod tests {
                 .await
                 .expect("save chat");
 
-            let loaded = store.get("10::20").await.expect("stored chat");
+            let loaded = store
+                .get("10::20")
+                .await
+                .expect("read chat")
+                .expect("stored chat");
             assert_eq!(loaded.session_path, Some(session.clone()));
             assert_eq!(loaded.status_message_id, Some(42));
             assert_eq!(loaded.topic_name.as_deref(), Some("Build"));
@@ -698,8 +712,18 @@ mod tests {
                 store.status_owner(42).await.map(|chat| chat.key),
                 Some("10::20".to_string())
             );
-            assert!(store.session_path_conflict(&session, "10::21").await);
-            assert!(!store.session_path_conflict(&session, "10::20").await);
+            assert!(
+                store
+                    .session_path_conflict(&session, "10::21")
+                    .await
+                    .expect("check conflict")
+            );
+            assert!(
+                !store
+                    .session_path_conflict(&session, "10::20")
+                    .await
+                    .expect("check own path")
+            );
             assert_eq!(store.session_count(), 1);
         });
     }
@@ -724,7 +748,11 @@ mod tests {
                     .expect("save chat");
             }
             let reopened = store_in_dir(&dir);
-            let loaded = reopened.get("10::20").await.expect("stored chat");
+            let loaded = reopened
+                .get("10::20")
+                .await
+                .expect("read chat")
+                .expect("stored chat");
             assert_eq!(loaded.session_path, Some(session));
             assert_eq!(loaded.status_message_id, Some(7));
         });
@@ -748,8 +776,28 @@ mod tests {
                 .await
                 .expect("save b");
             store.remove("a").await;
-            assert!(store.get("a").await.is_none());
-            assert!(store.get("b").await.is_some());
+            assert!(store.get("a").await.expect("read a").is_none());
+            assert!(store.get("b").await.expect("read b").is_some());
+        });
+    }
+
+    #[test]
+    fn read_failures_are_returned_not_treated_as_missing() {
+        smol::block_on(async {
+            let dir = tempfile::TempDir::new().expect("temp dir");
+            let store = store_in_dir(&dir);
+            store.fail_reads(true);
+            let get_error = store.get("10::20").await.expect_err("get must fail");
+            let conflict_error = store
+                .session_path_conflict(Path::new("/s/a.jsonl"), "10::20")
+                .await
+                .expect_err("conflict query must fail");
+            store.fail_reads(false);
+            assert!(get_error.to_string().contains("injected"), "{get_error}");
+            assert!(
+                conflict_error.to_string().contains("injected"),
+                "{conflict_error}"
+            );
         });
     }
 
