@@ -587,6 +587,57 @@ where
         .collect()
 }
 
+fn max_marker_run(line: &str, marker: char) -> usize {
+    let mut longest = 0;
+    let mut current = 0;
+    for ch in line.chars() {
+        if ch == marker {
+            current += 1;
+            longest = longest.max(current);
+        } else {
+            current = 0;
+        }
+    }
+    longest
+}
+
+fn safe_fence_delimiters(open: &str, body: &[String], close: &str) -> (String, String) {
+    let original_marker = open
+        .trim_start()
+        .chars()
+        .next()
+        .filter(|ch| *ch == '`' || *ch == '~')
+        .unwrap_or('`');
+    let max_backtick = body
+        .iter()
+        .map(|line| max_marker_run(line, '`'))
+        .max()
+        .unwrap_or(0);
+    let max_tilde = body
+        .iter()
+        .map(|line| max_marker_run(line, '~'))
+        .max()
+        .unwrap_or(0);
+    let (marker, max_run) = match original_marker {
+        '`' if max_tilde < max_backtick => ('~', max_tilde),
+        '`' => ('`', max_backtick),
+        '~' if max_backtick < max_tilde => ('`', max_backtick),
+        _ => ('~', max_tilde),
+    };
+    let count = (max_run + 1).max(3);
+    let fence = marker.to_string().repeat(count);
+
+    let open_trimmed = open.trim_start();
+    let open_indent = &open[..open.len() - open_trimmed.len()];
+    let info = open_trimmed.trim_start_matches(original_marker);
+    let close_trimmed = close.trim_start();
+    let close_indent = &close[..close.len() - close_trimmed.len()];
+    (
+        format!("{open_indent}{fence}{info}"),
+        format!("{close_indent}{fence}"),
+    )
+}
+
 fn split_lines_like(
     lines: &[String],
     char_limit: usize,
@@ -635,6 +686,7 @@ fn split_unit(unit: &Unit, char_limit: usize, block_limit: usize) -> Vec<Unit> {
             split_lines_like(lines, char_limit, UnitKind::Quote, quote_prefix_len)
         }
         UnitKind::Fence { open, body, close } => {
+            let (open, close) = safe_fence_delimiters(open, body, close);
             let overhead = open.chars().count() + close.chars().count() + 2;
             let inner_limit = char_limit.saturating_sub(overhead).max(1);
             let mut pieces = Vec::new();
@@ -670,7 +722,7 @@ fn split_unit(unit: &Unit, char_limit: usize, block_limit: usize) -> Vec<Unit> {
                     kind: UnitKind::Fence {
                         open: open.clone(),
                         body: current,
-                        close: close.clone(),
+                        close,
                     },
                 });
             }
@@ -2445,6 +2497,44 @@ mod tests {
             assert!(chunk.ends_with("\n```"), "chunk: {chunk:?}");
             assert!(chunk.chars().count() <= 60, "chunk too long: {chunk:?}");
         }
+    }
+
+    #[test]
+    fn fence_split_uses_delimiters_that_body_cannot_close() {
+        let markdown = format!("```\n{}```\n```", "x".repeat(32_760));
+        let chunks = split_markdown(&markdown, RICH_CHAR_LIMIT, RICH_BLOCK_LIMIT);
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert!(chunk.chars().count() <= RICH_CHAR_LIMIT, "chunk too long: {chunk:?}");
+            let lines: Vec<&str> = chunk.lines().collect();
+            let (marker, count) = lines
+                .first()
+                .and_then(|line| is_fence_line(line))
+                .expect("chunk has an opening fence");
+            assert_eq!(
+                lines.last().and_then(|line| is_fence_line(line)),
+                Some((marker, count)),
+                "closing fence mismatch: {chunk:?}"
+            );
+            for line in &lines[1..lines.len() - 1] {
+                if let Some((body_marker, body_count)) = is_fence_line(line) {
+                    assert!(
+                        body_marker != marker || body_count < count,
+                        "body line closes the fence: {chunk:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fence_split_switches_marker_when_backticks_appear_in_body() {
+        let markdown = format!("```\n{}```\n```", "x".repeat(25));
+        let chunks = split_markdown(&markdown, 20, 500);
+        assert!(chunks.len() > 1);
+        let final_chunk = chunks.last().expect("chunks");
+        assert!(final_chunk.contains('~'), "unsafe backtick fence: {final_chunk:?}");
+        assert!(is_fence_line(final_chunk.lines().last().expect("last line")).is_some());
     }
 
     #[test]
