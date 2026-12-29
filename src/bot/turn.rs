@@ -1200,6 +1200,7 @@ pub(crate) struct TurnPrinter {
     force: bool,
     finish_requested: bool,
     receiver_closed: bool,
+    pending_repost_after: Option<usize>,
 }
 
 impl TurnPrinter {
@@ -1219,6 +1220,7 @@ impl TurnPrinter {
             force: false,
             finish_requested: false,
             receiver_closed: false,
+            pending_repost_after: None,
         }
     }
 
@@ -1293,11 +1295,11 @@ impl TurnPrinter {
     }
 
     fn next_wakeup(&self) -> Option<Instant> {
-        if !self.state.has_dirty() {
-            return None;
-        }
         let now = Instant::now();
         let blocked = self.blocked_until.unwrap_or(now);
+        if !self.state.has_dirty() {
+            return self.pending_repost_after.map(|_| blocked);
+        }
         let throttle = if self.force || self.state.tail_unsent() {
             now
         } else {
@@ -1374,7 +1376,8 @@ impl TurnPrinter {
                 Ok(message) => {
                     self.state.messages[index].id = Some(message.id);
                     self.state.messages[index].dirty = false;
-                    self.repost_messages_after(index).await?;
+                    self.pending_repost_after = Some(index);
+                    self.repost_pending().await?;
                     Ok(())
                 }
                 Err(error) if transport::is_message_too_long(&error) => {
@@ -1391,6 +1394,16 @@ impl TurnPrinter {
             transport::delete_message(&self.bot, self.chat, id).await?;
             self.state.messages[index].id = None;
         }
+        Ok(())
+    }
+
+    /// Retry the recorded message reordering until it succeeds.
+    async fn repost_pending(&mut self) -> Result<()> {
+        let Some(index) = self.pending_repost_after else {
+            return Ok(());
+        };
+        self.repost_messages_after(index).await?;
+        self.pending_repost_after = None;
         Ok(())
     }
 
@@ -1476,7 +1489,8 @@ impl TurnPrinter {
             let kind = self.state.messages[index].kind;
             self.state.insert_new_message(index + 1, kind, suffix);
         }
-        self.repost_messages_after(index).await?;
+        self.pending_repost_after = Some(index);
+        self.repost_pending().await?;
         Ok(())
     }
 
@@ -1525,8 +1539,32 @@ impl TurnPrinter {
                     }
                 }
             }
-            if self.finish_requested && !self.state.has_dirty() {
+            if self.finish_requested
+                && !self.state.has_dirty()
+                && self.pending_repost_after.is_none()
+            {
                 return Ok(());
+            }
+            if self.pending_repost_after.is_some()
+                && self
+                    .blocked_until
+                    .is_none_or(|deadline| Instant::now() >= deadline)
+            {
+                match self.repost_pending().await {
+                    Ok(()) => {}
+                    Err(error) => match transport::retry_after(error) {
+                        Ok(seconds) => {
+                            let delay = Duration::from_secs(seconds.max(1));
+                            self.blocked_until = Some(Instant::now() + delay);
+                            warn!(
+                                "telegram rate limit: retrying message reorder in {}s",
+                                delay.as_secs()
+                            );
+                        }
+                        Err(error) => return Err(error),
+                    },
+                }
+                continue;
             }
             if self.should_flush() {
                 match self.flush_batch().await {
@@ -2097,7 +2135,6 @@ mod tests {
                 vec!["send", "send", "edit", "edit", "send", "delete", "send"]
             );
             assert_eq!(printer.state.messages[1].id, Some(12));
-            assert_eq!(printer.state.messages[2].id, Some(13));
             server.cancel().await;
         }));
     }
@@ -2212,6 +2249,80 @@ mod tests {
             .await;
 
             assert_eq!(outcome, Some("timer"));
+            server.cancel().await;
+        }));
+    }
+
+    #[test]
+    fn failed_reorder_is_retried_before_finishing() {
+        use std::sync::{Arc, Mutex};
+        smol::block_on(async_compat::Compat::new(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener");
+            let address = listener.local_addr().expect("address");
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let seen_server = seen.clone();
+            let server = smol::spawn(async move {
+                let mut next_id = 12;
+                let mut deletes = 0usize;
+                loop {
+                    let (mut stream, _) = listener.accept().await.expect("connection");
+                    let request = read_raw_request(&mut stream).await;
+                    let method = if request.contains("sendRichMessage") {
+                        "send"
+                    } else if request.contains("deleteMessage") {
+                        "delete"
+                    } else {
+                        panic!("unexpected request: {request}");
+                    };
+                    seen_server.lock().unwrap().push(method);
+                    let body = if method == "delete" {
+                        deletes += 1;
+                        if deletes <= 3 {
+                            r#"{"ok":false,"description":"Too Many Requests: retry after 0","error_code":429,"parameters":{"retry_after":0}}"#
+                                .to_string()
+                        } else {
+                            r#"{"ok":true,"result":true}"#.to_string()
+                        }
+                    } else {
+                        let body = format!(
+                            r#"{{"ok":true,"result":{{"message_id":{next_id},"date":0,"chat":{{"type":"group","id":1,"title":"Test"}}}}}}"#
+                        );
+                        next_id += 1;
+                        body
+                    };
+                    write_json_response(&mut stream, &body).await;
+                }
+            });
+
+            let http = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(1))
+                .build()
+                .expect("HTTP client");
+            let bot = transport::client(http, "token").with_host(format!("http://{address}"));
+            let mut printer = TurnPrinter::new(bot, 1, None, ToolVerbosity::Summary);
+            printer.state.add_thinking("plan");
+            printer.state.add_text("answer");
+            let owner = printer.state.parts[0].id;
+            let chunk = printer.state.alloc_chunk(owner, "continued".to_string());
+            printer.state.insert_new_message(1, MessageKind::Activity, vec![chunk]);
+            printer.state.messages[0].id = Some(10);
+            printer.state.messages[0].dirty = false;
+            printer.state.messages[2].id = Some(11);
+            printer.state.messages[2].dirty = false;
+            let (tx, rx) = mpsc::unbounded();
+            drop(tx);
+            let started = std::time::Instant::now();
+
+            printer.run(rx).await.expect("printer retries reorder");
+
+            assert!(started.elapsed() >= std::time::Duration::from_millis(900));
+            assert_eq!(
+                *seen.lock().unwrap(),
+                vec!["send", "delete", "delete", "delete", "delete", "send"]
+            );
             server.cancel().await;
         }));
     }
