@@ -3,6 +3,7 @@ use tgbot::api::Client;
 use tgbot::types::Message;
 
 use crate::bot::tg;
+use crate::bot::transport::TELEGRAM_MESSAGE_LIMIT;
 
 use crate::bot::handler::HandlerState;
 use crate::pi::tree;
@@ -74,26 +75,101 @@ pub async fn cmd_tree(
     let tree_nodes = tree::build_tree(all_entries);
     let rendered = tree::render_tree(&tree_nodes, 4, 30);
 
-    let text = tree_message(&rendered);
-
-    state.outbox.send_text(
-        bot,
-        tg::chat_id(msg),
-        state.thread_id(msg),
-        Some(msg.id),
-        text,
-    );
+    let chat_id = tg::chat_id(msg);
+    let thread = state.thread_id(msg);
+    for (index, text) in tree_messages(&rendered).into_iter().enumerate() {
+        let reply_to = (index == 0).then_some(msg.id);
+        state.outbox.send_text(bot, chat_id, thread, reply_to, text);
+    }
 
     Ok(())
 }
 
-fn tree_message(rendered: &str) -> String {
-    match crate::format::preformatted(rendered) {
-        Ok(pre) => format!("🌳 <b>Session Tree</b>\n\n{pre}"),
+const TREE_HEADER: &str = "🌳 <b>Session Tree</b>\n\n";
+const TREE_FALLBACK: &str = "❌ Session tree cannot be displayed.";
+const PRE_WRAPPER_LEN: usize = "<pre></pre>".len();
+
+fn tree_messages(rendered: &str) -> Vec<String> {
+    match build_tree_messages(rendered) {
+        Ok(messages) => messages,
         Err(error) => {
             warn!("cannot format session tree: error={error}");
-            "❌ Session tree cannot be displayed.".to_string()
+            vec![TREE_FALLBACK.to_string()]
         }
+    }
+}
+
+fn build_tree_messages(rendered: &str) -> crate::error::Result<Vec<String>> {
+    crate::format::validate(rendered)?;
+    let budget = TELEGRAM_MESSAGE_LIMIT.saturating_sub(TREE_HEADER.len() + PRE_WRAPPER_LEN);
+    let mut messages = Vec::new();
+    let mut current = String::new();
+    let mut current_len = 0usize;
+
+    for line in rendered.split_inclusive('\n') {
+        for piece in split_line_by_escaped_len(line, budget) {
+            let piece_len = escaped_len(piece);
+            if !current.is_empty() && current_len + piece_len > budget {
+                push_tree_message(&mut messages, &mut current, &mut current_len)?;
+            }
+            current.push_str(piece);
+            current_len += piece_len;
+        }
+    }
+
+    if !current.is_empty() {
+        push_tree_message(&mut messages, &mut current, &mut current_len)?;
+    }
+    if messages.is_empty() {
+        let pre = crate::format::preformatted("")?;
+        messages.push(format!("{TREE_HEADER}{pre}"));
+    }
+    Ok(messages)
+}
+
+fn push_tree_message(
+    messages: &mut Vec<String>,
+    current: &mut String,
+    current_len: &mut usize,
+) -> crate::error::Result<()> {
+    let pre = crate::format::preformatted(current)?;
+    let message = if messages.is_empty() {
+        format!("{TREE_HEADER}{pre}")
+    } else {
+        pre
+    };
+    messages.push(message);
+    current.clear();
+    *current_len = 0;
+    Ok(())
+}
+
+fn split_line_by_escaped_len(line: &str, max_len: usize) -> Vec<&str> {
+    let mut pieces = Vec::new();
+    let mut start = 0;
+    let mut escaped = 0usize;
+    for (index, ch) in line.char_indices() {
+        let ch_len = escaped_char_len(ch);
+        if escaped + ch_len > max_len && index > start {
+            pieces.push(&line[start..index]);
+            start = index;
+            escaped = 0;
+        }
+        escaped += ch_len;
+    }
+    pieces.push(&line[start..]);
+    pieces
+}
+
+fn escaped_len(text: &str) -> usize {
+    text.chars().map(escaped_char_len).sum()
+}
+
+fn escaped_char_len(ch: char) -> usize {
+    match ch {
+        '&' => 5,
+        '<' | '>' => 4,
+        _ => ch.len_utf8(),
     }
 }
 
@@ -181,11 +257,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn tree_message_falls_back_when_preformatted_rejects_entries() {
+    fn tree_messages_fall_back_when_preformatted_rejects_entries() {
         assert_eq!(
-            tree_message("x</pre><pre>y"),
-            "❌ Session tree cannot be displayed."
+            tree_messages("x</pre><pre>y"),
+            vec![TREE_FALLBACK.to_string()]
         );
-        assert!(tree_message("plain entry").contains("Session Tree"));
+        let messages = tree_messages("plain entry");
+        assert_eq!(messages.len(), 1);
+        assert!(messages[0].contains("Session Tree"));
+    }
+
+    #[test]
+    fn tree_messages_split_large_trees_into_valid_html_messages() {
+        for preview in ["<".repeat(60), "😀".repeat(60)] {
+            let rendered = (0..30)
+                .map(|index| format!("├── 👤 {preview} [entry-{index:02}]\n"))
+                .collect::<String>();
+            let messages = tree_messages(&rendered);
+
+            assert!(messages.len() > 1, "preview={preview}");
+            for message in &messages {
+                assert!(
+                    message.len() <= TELEGRAM_MESSAGE_LIMIT,
+                    "message is {} bytes",
+                    message.len()
+                );
+                assert_eq!(message.matches("<pre>").count(), 1);
+                assert_eq!(message.matches("</pre>").count(), 1);
+            }
+            assert!(messages[0].starts_with("🌳 <b>Session Tree</b>\n\n<pre>"));
+            for message in &messages[1..] {
+                assert!(message.starts_with("<pre>"));
+                assert!(!message.contains("Session Tree"));
+            }
+            if preview == "<".repeat(60) {
+                let escaped: usize = messages
+                    .iter()
+                    .map(|message| message.matches("&lt;").count())
+                    .sum();
+                assert_eq!(escaped, 30 * 60);
+            }
+        }
+    }
+
+    #[test]
+    fn tree_messages_split_an_oversized_line_without_breaking_wrappers() {
+        let rendered = "x".repeat(TELEGRAM_MESSAGE_LIMIT * 2);
+        let messages = tree_messages(&rendered);
+
+        assert!(messages.len() >= 2);
+        for message in &messages {
+            assert!(message.len() <= TELEGRAM_MESSAGE_LIMIT);
+            assert_eq!(message.matches("<pre>").count(), 1);
+            assert_eq!(message.matches("</pre>").count(), 1);
+        }
     }
 }
