@@ -351,7 +351,7 @@ fn resolve_toml_path(warnings: &mut Vec<String>) -> Option<PathBuf> {
         }
         Ok(_) => {}
         Err(std::env::VarError::NotPresent) => {}
-        Err(error) => warnings.push(format!("ignoring TGPI_CONFIG: error={error}")),
+        Err(error) => warnings.push(invalid_env_warning("TGPI_CONFIG", error)),
     }
 
     // 2. ./tgpi.toml in cwd
@@ -389,11 +389,18 @@ fn env_override(name: &str, warnings: &mut Vec<String>) -> Option<String> {
         }
         Err(std::env::VarError::NotPresent) => None,
         Err(error) => {
-            warnings.push(format!(
-                "ignoring invalid environment variable {name}: error={error}"
-            ));
+            warnings.push(invalid_env_warning(name, error));
             None
         }
+    }
+}
+
+fn invalid_env_warning(name: &str, error: std::env::VarError) -> String {
+    match error {
+        std::env::VarError::NotUnicode(_) => format!(
+            "ignoring invalid environment variable {name}: value is not valid UTF-8"
+        ),
+        error => format!("ignoring invalid environment variable {name}: error={error}"),
     }
 }
 
@@ -442,6 +449,17 @@ fn parse_allowed_user_ids(raw: &str) -> Result<Vec<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_unicode_env_warning_does_not_include_the_value() {
+        let warning = invalid_env_warning(
+            "OPENAI_API_KEY",
+            std::env::VarError::NotUnicode(std::ffi::OsString::from("sk-secret")),
+        );
+        assert!(warning.contains("OPENAI_API_KEY"), "{warning}");
+        assert!(warning.contains("not valid UTF-8"), "{warning}");
+        assert!(!warning.contains("sk-secret"), "{warning}");
+    }
 
     #[test]
     fn invalid_env_value_is_collected_as_warning() {
