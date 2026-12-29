@@ -8,7 +8,7 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_compat::Compat;
 use log::warn;
@@ -18,7 +18,8 @@ use tgbot::types::{
     AnswerCallbackQuery, CreateForumTopic, GetFile, InlineKeyboardMarkup, Message, ReplyMarkup,
 };
 
-use crate::bot::state::ChatKey;
+use crate::bot::picker::{ExpireOutcome, ModelPicker, PickerCache};
+use crate::bot::state::{BotChatState, ChatKey, DEFAULT_QUESTION_TTL, DefaultQuestionToken};
 use crate::bot::transport::{self, ChatId, MessageId, RichMedia, ThreadId};
 use crate::bot::status;
 use crate::config::TgpiConfig;
@@ -68,6 +69,26 @@ impl StatusRequest {
     }
 }
 
+/// Owned inputs for posting a model picker through the outbox.
+pub struct PickerPost {
+    pub chat: ChatId,
+    pub thread: Option<ThreadId>,
+    pub text: String,
+    pub markup: InlineKeyboardMarkup,
+    pub picker: ModelPicker,
+    pub cache: PickerCache,
+}
+
+/// Owned inputs for posting the global-default confirmation question.
+pub struct DefaultQuestionPost {
+    pub chat: ChatId,
+    pub thread: Option<ThreadId>,
+    pub text: String,
+    pub markup: InlineKeyboardMarkup,
+    pub model_id: String,
+    pub chat_state: BotChatState,
+}
+
 /// Borrowed status inputs passed to the local handler inside a lane.
 fn status_target<'a>(
     bot: &'a Client,
@@ -110,6 +131,14 @@ pub enum OutboxAction {
         thread: Option<ThreadId>,
         text: String,
         reply: Option<Reply<Message>>,
+    },
+    PostPicker {
+        post: PickerPost,
+        reply: Reply<()>,
+    },
+    PostDefaultQuestion {
+        post: DefaultQuestionPost,
+        reply: Reply<()>,
     },
     EditText {
         chat: ChatId,
@@ -312,7 +341,7 @@ struct LaneState {
     progress_message: Option<MessageId>,
 }
 
-async fn execute(bot: Client, action: OutboxAction, state: &mut LaneState) {
+async fn execute(bot: Client, action: OutboxAction, state: &mut LaneState, outbox: &Outbox) {
     match action {
         OutboxAction::Typing { chat, thread } => {
             let result = run_with_deadline(
@@ -370,6 +399,71 @@ async fn execute(bot: Client, action: OutboxAction, state: &mut LaneState) {
                 Some(reply) => send_reply(reply, result, "send error"),
                 None => log_quiet(Some(result), "send error"),
             }
+        }
+        OutboxAction::PostPicker { post, reply } => {
+            let PickerPost {
+                chat,
+                thread,
+                text,
+                markup,
+                picker,
+                cache,
+            } = post;
+            let result = match transport::send_in_with_markup(
+                &bot,
+                chat,
+                thread,
+                text,
+                ReplyMarkup::InlineKeyboardMarkup(markup),
+            )
+            .await
+            {
+                Ok(message) => {
+                    let old = cache.insert(chat, message.id, thread, picker).await;
+                    if let Some((old_chat, old_message)) = old {
+                        outbox.delete_message(&bot, old_chat, old_message);
+                    }
+                    schedule_picker_expiry(bot.clone(), outbox.clone(), cache, chat, message.id);
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            };
+            send_reply(reply, result, "send picker");
+        }
+        OutboxAction::PostDefaultQuestion { post, reply } => {
+            let DefaultQuestionPost {
+                chat,
+                thread,
+                text,
+                markup,
+                model_id,
+                chat_state,
+            } = post;
+            let result = match transport::send_in_with_markup(
+                &bot,
+                chat,
+                thread,
+                text,
+                ReplyMarkup::InlineKeyboardMarkup(markup),
+            )
+            .await
+            {
+                Ok(message) => {
+                    let token = chat_state
+                        .set_default_question(chat, message.id, thread, model_id)
+                        .await;
+                    schedule_default_question_expiry(
+                        bot.clone(),
+                        outbox.clone(),
+                        chat_state,
+                        chat,
+                        token,
+                    );
+                    Ok(())
+                }
+                Err(error) => Err(error),
+            };
+            send_reply(reply, result, "send default question");
         }
         OutboxAction::EditText {
             chat,
@@ -553,7 +647,52 @@ async fn execute(bot: Client, action: OutboxAction, state: &mut LaneState) {
     }
 }
 
-async fn run_lane(rx: mpsc::Receiver<QueuedCommand>) {
+fn schedule_picker_expiry(
+    bot: Client,
+    outbox: Outbox,
+    cache: PickerCache,
+    chat: ChatId,
+    message: MessageId,
+) {
+    smol::spawn(Compat::new(async move {
+        loop {
+            let Some(deadline) = cache.deadline(chat, message).await else {
+                break;
+            };
+            let now = Instant::now();
+            if deadline > now {
+                smol::Timer::after(deadline - now).await;
+            }
+            match cache.expire_if_due(chat, message).await {
+                ExpireOutcome::Removed(_) => {
+                    outbox.delete_message(&bot, chat, message);
+                    break;
+                }
+                ExpireOutcome::NotDue(_) => continue,
+                ExpireOutcome::Gone => break,
+            }
+        }
+    }))
+    .detach();
+}
+
+fn schedule_default_question_expiry(
+    bot: Client,
+    outbox: Outbox,
+    chat_state: BotChatState,
+    chat_id: ChatId,
+    token: DefaultQuestionToken,
+) {
+    smol::spawn(Compat::new(async move {
+        smol::Timer::after(DEFAULT_QUESTION_TTL).await;
+        if let Some(question) = chat_state.expire_default_question(chat_id, token).await {
+            outbox.delete_message(&bot, question.chat_id, question.message_id);
+        }
+    }))
+    .detach();
+}
+
+async fn run_lane(rx: mpsc::Receiver<QueuedCommand>, outbox: Outbox) {
     let mut lane = LaneState::default();
     let mut queue = VecDeque::new();
     loop {
@@ -570,7 +709,7 @@ async fn run_lane(rx: mpsc::Receiver<QueuedCommand>) {
         let Some(command) = queue.pop_front() else {
             continue;
         };
-        execute(command.bot, command.action, &mut lane).await;
+        execute(command.bot, command.action, &mut lane, &outbox).await;
     }
 }
 
@@ -591,13 +730,14 @@ impl Outbox {
         action: OutboxAction,
     ) -> Result<()> {
         let lane_key = (key, action.is_cosmetic());
+        let lane_outbox = self.clone();
         let sender = {
             let mut lanes = self.lanes.lock().expect("outbox lanes lock");
             lanes
                 .entry(lane_key)
                 .or_insert_with(|| {
                     let (tx, rx) = mpsc::unbounded();
-                    smol::spawn(Compat::new(run_lane(rx))).detach();
+                    smol::spawn(Compat::new(run_lane(rx, lane_outbox))).detach();
                     tx
                 })
                 .clone()
@@ -772,6 +912,24 @@ impl Outbox {
             text,
             ReplyMarkup::InlineKeyboardMarkup(markup),
         )
+        .await
+    }
+
+    pub async fn post_picker_await(&self, bot: &Client, post: PickerPost) -> Result<()> {
+        let key = Some(post.chat);
+        self.request(bot, key, move |reply| OutboxAction::PostPicker { post, reply })
+            .await
+    }
+
+    pub async fn post_default_question_await(
+        &self,
+        bot: &Client,
+        post: DefaultQuestionPost,
+    ) -> Result<()> {
+        let key = Some(post.chat);
+        self.request(bot, key, move |reply| {
+            OutboxAction::PostDefaultQuestion { post, reply }
+        })
         .await
     }
 
@@ -1138,6 +1296,84 @@ mod tests {
 
     fn client(address: std::net::SocketAddr) -> Client {
         crate::bot::actor::tests::loopback_client(address)
+    }
+
+    #[test]
+    fn cancelled_picker_post_still_registers_cache_and_expiry() {
+        smol::block_on(Compat::new(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener");
+            let address = listener.local_addr().expect("address");
+            let (started_tx, started_rx) = mpsc::bounded(1);
+            let (release_tx, release_rx) = mpsc::bounded(1);
+            let server = smol::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("picker send");
+                let first = read_json_request(&mut stream).await;
+                let _ = started_tx.try_send(());
+                let _ = release_rx.recv().await;
+                write_json_response(
+                    &mut stream,
+                    r#"{"ok":true,"result":{"message_id":99,"date":0,"chat":{"id":10,"type":"supergroup","title":"T"}}}"#,
+                )
+                .await
+                .expect("picker response");
+                let (mut stream, _) = listener.accept().await.expect("picker delete");
+                let second = read_json_request(&mut stream).await;
+                write_json_response(&mut stream, r#"{"ok":true,"result":true}"#)
+                    .await
+                    .expect("delete response");
+                (first, second)
+            });
+
+            let bot = client(address);
+            let outbox = Outbox::default();
+            let cache = PickerCache::with_ttl(Duration::from_millis(100));
+            let markup = crate::bot::keyboard::default_question_keyboard()
+                .expect("inline keyboard markup");
+            let post = PickerPost {
+                chat: 10,
+                thread: Some(20),
+                text: "pick".to_string(),
+                markup,
+                picker: ModelPicker::new(Vec::new(), String::new(), 0, Some(20)),
+                cache: cache.clone(),
+            };
+            let task_outbox = outbox.clone();
+            let task_bot = bot.clone();
+            let task = smol::spawn(Compat::new(async move {
+                task_outbox.post_picker_await(&task_bot, post).await
+            }));
+            let started = smol::future::or(
+                async { started_rx.recv().await.is_ok() },
+                async {
+                    smol::Timer::after(Duration::from_secs(1)).await;
+                    false
+                },
+            )
+            .await;
+            assert!(started, "picker send did not start");
+            task.cancel().await;
+            let _ = release_tx.try_send(());
+
+            let requests = smol::future::or(
+                async { Some(server.await) },
+                async {
+                    smol::Timer::after(Duration::from_secs(2)).await;
+                    None
+                },
+            )
+            .await
+            .expect("cancelled picker post did not register cache and expiry");
+            let (first, second) = requests;
+            assert_eq!(first["text"], "pick");
+            assert!(first["reply_markup"].is_object(), "picker had no keyboard");
+            assert_eq!(
+                second["message_id"], 99,
+                "expired picker message was not deleted"
+            );
+            assert!(cache.get(10, 99).await.is_none());
+        }));
     }
 
     #[test]

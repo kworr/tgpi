@@ -3,7 +3,6 @@
 use stacked_errors::StackableErr;
 
 use std::collections::BTreeSet;
-use std::time::Instant;
 
 use async_compat::Compat;
 use log::warn;
@@ -16,10 +15,9 @@ use tgbot::types::{
 
 use crate::bot::handler::HandlerState;
 use crate::bot::keyboard::{self, ModelCallback};
-use crate::bot::picker::{ExpireOutcome, ModelPicker, RefreshStart};
-use crate::bot::state::{
-    DEFAULT_QUESTION_TTL, DefaultQuestionToken, SEARCH_REPLY_TTL, SearchReplyToken,
-};
+use crate::bot::outbox::{DefaultQuestionPost, PickerPost};
+use crate::bot::picker::{ModelPicker, RefreshStart};
+use crate::bot::state::{SEARCH_REPLY_TTL, SearchReplyToken};
 use crate::bot::tg;
 use crate::bot::transport::{ChatId, MessageId, ThreadId};
 use crate::conversation::GENERAL_THREAD_ID;
@@ -832,19 +830,21 @@ async fn post_picker(
     let (clamped, _, _, _) = keyboard::page_slice(matching(&picker).len(), picker.page);
     picker.page = clamped;
     let (text, markup) = view(&picker, current).stack()?;
-    let sent = state
+    state
         .outbox
-        .send_in_markup_await(bot, chat_id, thread_id, text, markup)
+        .post_picker_await(
+            bot,
+            PickerPost {
+                chat: chat_id,
+                thread: thread_id,
+                text,
+                markup,
+                picker,
+                cache: state.picker_cache.clone(),
+            },
+        )
         .await
         .stack()?;
-    let old = state
-        .picker_cache
-        .insert(chat_id, sent.id, thread_id, picker)
-        .await;
-    if let Some((old_chat, old_message)) = old {
-        delete_message_best_effort(state, bot, old_chat, old_message).await;
-    }
-    schedule_picker_expiry(bot.clone(), state.clone(), chat_id, sent.id);
     Ok(true)
 }
 
@@ -942,42 +942,6 @@ async fn delete_message_best_effort(
     state.outbox.delete_message(bot, chat_id, message_id);
 }
 
-fn schedule_picker_expiry(
-    bot: Client,
-    state: HandlerState,
-    chat_id: ChatId,
-    message_id: MessageId,
-) {
-    smol::spawn(Compat::new(async move {
-        loop {
-            let Some(deadline) = state
-                .picker_cache
-                .deadline(chat_id, message_id)
-                .await
-            else {
-                break;
-            };
-            let now = Instant::now();
-            if deadline > now {
-                smol::Timer::after(deadline - now).await;
-            }
-            match state
-                .picker_cache
-                .expire_if_due(chat_id, message_id)
-                .await
-            {
-                ExpireOutcome::Removed(_) => {
-                    delete_message_best_effort(&state, &bot, chat_id, message_id).await;
-                    break;
-                }
-                ExpireOutcome::NotDue(_) => continue,
-                ExpireOutcome::Gone => break,
-            }
-        }
-    }))
-    .detach();
-}
-
 fn schedule_search_expiry(
     bot: Client,
     state: HandlerState,
@@ -997,25 +961,6 @@ fn schedule_search_expiry(
     .detach();
 }
 
-fn schedule_default_question_expiry(
-    bot: Client,
-    state: HandlerState,
-    chat_id: ChatId,
-    token: DefaultQuestionToken,
-) {
-    smol::spawn(Compat::new(async move {
-        smol::Timer::after(DEFAULT_QUESTION_TTL).await;
-        if let Some(question) = state
-            .chat_state
-            .expire_default_question(chat_id, token)
-            .await
-        {
-            delete_message_best_effort(&state, &bot, question.chat_id, question.message_id).await;
-        }
-    }))
-    .detach();
-}
-
 async fn clear_pending_default_question(bot: &Client, state: &HandlerState, chat_id: ChatId) {
     if let Some(question) = state.chat_state.take_default_question(chat_id).await {
         delete_message_best_effort(state, bot, question.chat_id, question.message_id).await;
@@ -1030,16 +975,21 @@ async fn post_default_question(
     state: &HandlerState,
 ) -> Result<()> {
     let markup = keyboard::default_question_keyboard().stack()?;
-    let sent = state
+    state
         .outbox
-        .send_in_markup_await(bot, chat_id, thread_id, "Make this model default?", markup)
+        .post_default_question_await(
+            bot,
+            DefaultQuestionPost {
+                chat: chat_id,
+                thread: thread_id,
+                text: "Make this model default?".to_string(),
+                markup,
+                model_id: model_id.to_string(),
+                chat_state: state.chat_state.clone(),
+            },
+        )
         .await
         .stack()?;
-    let token = state
-        .chat_state
-        .set_default_question(chat_id, sent.id, thread_id, model_id.to_string())
-        .await;
-    schedule_default_question_expiry(bot.clone(), state.clone(), chat_id, token);
     Ok(())
 }
 
