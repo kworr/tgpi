@@ -1382,3 +1382,100 @@ fn fresh_startup_read_failure_is_reported_and_propagated() {
         );
     }));
 }
+
+#[test]
+fn delayed_status_work_preserves_the_current_session_binding() {
+    smol::block_on(async_compat::Compat::new(async {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let mut state = handler_state(dir.path());
+        state.config = Arc::new(crate::config::TgpiConfig {
+            status_enabled: true,
+            ..(*state.config).clone()
+        });
+        let key = ConversationKey::Telegram {
+            chat_id: 10,
+            message_thread_id: 20,
+        };
+        let chat_key = chat_key(&key);
+        let current = dir.path().join("current.jsonl");
+        let stale = dir.path().join("stale.jsonl");
+        state
+            .store
+            .update(&chat_key, |chat| {
+                chat.session_path = Some(current.clone());
+                chat.status_message_id = Some(5);
+            })
+            .await
+            .expect("seed binding");
+
+        let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let address = listener.local_addr().expect("loopback address");
+        let server = smol::spawn(async move {
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.expect("status request");
+                requests.push(read_json_request(&mut stream).await);
+                write_json_response(
+                    &mut stream,
+                    r#"{"ok":true,"result":{"message_id":9,"date":0,"chat":{"id":10,"type":"supergroup","title":"T"}}}"#,
+                )
+                .await
+                .expect("status response");
+            }
+            requests
+        });
+        let bot = loopback_client(address);
+
+        crate::bot::status::ensure_local(
+            crate::bot::status::StatusTarget {
+                bot: &bot,
+                config: &state.config,
+                store: &state.store,
+                key: &chat_key,
+                chat: 10,
+                thread: Some(20),
+                session_path: &stale,
+            },
+            false,
+        )
+        .await;
+        let stored = state
+            .store
+            .get(&chat_key)
+            .await
+            .expect("read chat")
+            .expect("chat state");
+        assert_eq!(
+            stored.session_path,
+            Some(current.clone()),
+            "delayed status refresh replaced the current binding"
+        );
+
+        crate::bot::status::reset_local(crate::bot::status::StatusTarget {
+            bot: &bot,
+            config: &state.config,
+            store: &state.store,
+            key: &chat_key,
+            chat: 10,
+            thread: Some(20),
+            session_path: &stale,
+        })
+        .await;
+        let stored = state
+            .store
+            .get(&chat_key)
+            .await
+            .expect("read chat")
+            .expect("chat state");
+        assert_eq!(
+            stored.session_path,
+            Some(current),
+            "delayed status reset replaced the current binding"
+        );
+        assert_eq!(stored.status_message_id, Some(9));
+        let requests = server.await;
+        assert_eq!(requests.len(), 2);
+    }));
+}

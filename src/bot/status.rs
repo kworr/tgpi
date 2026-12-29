@@ -142,7 +142,6 @@ pub(crate) async fn ensure_local(target: StatusTarget<'_>, active: bool) {
         Some(message_id) => match transport::edit_text(bot, chat, message_id, &text).await {
             Ok(()) => {
                 update_store(store, key, |chat| {
-                    chat.session_path = Some(session_path.to_path_buf());
                     chat.status_message_id = Some(message_id);
                 })
                 .await;
@@ -214,7 +213,6 @@ pub(crate) async fn reset_local(target: StatusTarget<'_>) -> Option<MessageId> {
 
     // The old message stays in the chat; only the store forgets it.
     update_store(store, key, |chat| {
-        chat.session_path = Some(session_path.to_path_buf());
         chat.status_message_id = None;
     })
     .await;
@@ -245,7 +243,7 @@ async fn create(target: StatusTarget<'_>, text: &str) -> Option<MessageId> {
         key,
         chat,
         thread,
-        session_path,
+        session_path: _,
     } = target;
     let message = match transport::send_in_html(bot, chat, thread, text).await {
         Ok(message) => message,
@@ -257,7 +255,6 @@ async fn create(target: StatusTarget<'_>, text: &str) -> Option<MessageId> {
     // The id is stored before the pin: the pin notice can reach the update handler
     // before the pin call returns, and the notice is matched against this id.
     update_store(store, key, |chat| {
-        chat.session_path = Some(session_path.to_path_buf());
         chat.status_message_id = Some(message.id);
     })
     .await;
