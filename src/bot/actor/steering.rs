@@ -78,7 +78,7 @@ async fn voice(
     let temp_file = TempFile::new("voice", "ogg");
     let transcript = async {
         temp_file.write(&bytes).await?;
-        crate::voice::transcribe(temp_file.path()).await
+        crate::voice::transcribe(temp_file.path(), state.config.as_ref()).await
     }
     .await;
     drop(temp_file);

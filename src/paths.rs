@@ -44,8 +44,3 @@ pub fn default_config_dir() -> PathBuf {
 pub fn default_config_path() -> PathBuf {
     default_config_dir().join("config.toml")
 }
-
-/// Default log directory: `~/Library/Logs/tgpi/`.
-pub fn default_log_dir() -> PathBuf {
-    home_dir().join("Library").join("Logs").join("tgpi")
-}

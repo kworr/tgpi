@@ -1,0 +1,73 @@
+# tgpi configuration example.
+#
+# All settings come from this TOML file; environment variables are not read.
+# Copy it to ./tgpi.toml or ~/.pi/tgpi/config.toml, or point tgpi at it with:
+#   tgpi --config /path/to/tgpi.toml
+
+# HTTP proxy for Telegram API (http/https/socks5). Optional.
+# proxy = "http://127.0.0.1:7890"
+
+# Log level: trace, debug, info, warn, error.
+log_level = "info"
+
+[telegram]
+# Required: bot token from @BotFather.
+bot_token = "your-bot-token"
+
+# Required: non-empty list of Telegram user IDs allowed to use the bot.
+allowed_user_ids = [123456789]
+
+[pi]
+# Working directory for Pi sessions. When omitted, /workspace is used if it
+# exists, otherwise the current working directory.
+# workspace = "/path/to/your/projects"
+
+# Optional bootstrap session file for new sessions. When omitted, sessions
+# start fresh and are stored in the platform data directory.
+# session_path = "/path/to/session.jsonl"
+
+# What the streaming message says about tool calls:
+#   all         tool, its argument, duration, and the last output lines
+#   summary     tool and its argument, plus the output of a failure
+#   errors-only failed calls only
+#   none        no tool lines at all
+tool_verbosity = "summary"
+
+# How long one pi turn may run before tgpi kills it, in seconds.
+# Default: 1800 (30 minutes).
+timeout_secs = 1800
+
+# Compact the session after a finished turn once its context passes this many
+# tokens. 0 disables automatic compaction. Default: 400000.
+compact_threshold_tokens = 400000
+
+[voice]
+# OpenAI Whisper API key. When set, the OpenAI backend is available.
+# openai_api_key = "sk-..."
+
+# Sherpa-ONNX model directory. When set, the Sherpa-ONNX backend is available
+# even if the binary is not on PATH. Parakeet is detected automatically on
+# macOS Apple Silicon; Sherpa-ONNX is also detected when its binary is on PATH.
+# sherpa_onnx_model_dir = "/path/to/sherpa-onnx-model"
+
+# Number of threads used by Sherpa-ONNX. Default: 2.
+sherpa_onnx_num_threads = 2
+
+[status]
+# Keep one pinned status message per chat mirroring pi's status line.
+# Default: true.
+enabled = true
+
+# Pin the status message when it is created (needs admin rights in groups).
+# Default: true.
+pin = true
+
+# Deprecated compatibility setting; refreshes follow Pi LLM events.
+# Default: 8.
+# update_every = 8
+
+[state]
+# Forget sessions unused for this many days and no longer bound to a chat.
+# The session file and its directory go with it. 0 keeps them.
+# Default: 365.
+retention_days = 365

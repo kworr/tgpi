@@ -35,7 +35,6 @@ env_logger = { version = "0.11", default-features = false, features = ["humantim
 
 
 # Config
-dotenvy = "0.15"
 toml = "1.2"
 
 # Durable state: turso is a pure-Rust SQLite-compatible engine, so no C build.

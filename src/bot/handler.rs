@@ -236,7 +236,7 @@ pub async fn voice_handler(
         .outbox
         .voice_progress_edit(bot, chat_id, progress, "🎙️ Transcribing...");
 
-    match crate::voice::transcribe(&ogg_path).await {
+    match crate::voice::transcribe(&ogg_path, state.config.as_ref()).await {
         Ok(transcript) => {
             info!("transcription complete: len={}", transcript.text.len());
             let preview = if transcript.text.chars().count() > 100 {

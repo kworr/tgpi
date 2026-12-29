@@ -1,6 +1,7 @@
 use stacked_errors::StackableErr;
 use std::path::Path;
 
+use crate::config::TgpiConfig;
 use crate::error::{Result, fail};
 
 /// Result of a voice transcription.
@@ -33,7 +34,7 @@ impl std::fmt::Display for VoiceBackend {
 }
 
 /// Check which voice backends are available on this system.
-pub fn available_backends() -> Vec<VoiceBackend> {
+pub fn available_backends(config: &TgpiConfig) -> Vec<VoiceBackend> {
     let mut backends = Vec::new();
 
     // Parakeet CoreML — macOS Apple Silicon only
@@ -45,12 +46,12 @@ pub fn available_backends() -> Vec<VoiceBackend> {
     }
 
     // Sherpa-ONNX — cross-platform
-    if which::which("sherpa-onnx").is_ok() || std::env::var("SHERPA_ONNX_MODEL_DIR").is_ok() {
+    if which::which("sherpa-onnx").is_ok() || config.sherpa_onnx_model_dir.is_some() {
         backends.push(VoiceBackend::SherpaOnnx);
     }
 
     // OpenAI Whisper — cloud, needs API key
-    if std::env::var("OPENAI_API_KEY").is_ok() {
+    if config.openai_api_key.is_some() {
         backends.push(VoiceBackend::OpenAi);
     }
 
@@ -58,8 +59,8 @@ pub fn available_backends() -> Vec<VoiceBackend> {
 }
 
 /// Transcribe an audio file using the best available backend.
-pub async fn transcribe(file_path: &Path) -> Result<TranscriptionResult> {
-    let backends = available_backends();
+pub async fn transcribe(file_path: &Path, config: &TgpiConfig) -> Result<TranscriptionResult> {
+    let backends = available_backends(config);
     let backend = backends
         .first()
         .copied()
@@ -69,7 +70,7 @@ pub async fn transcribe(file_path: &Path) -> Result<TranscriptionResult> {
     match backend {
         VoiceBackend::Parakeet => transcribe_parakeet(file_path).await,
         VoiceBackend::SherpaOnnx => transcribe_sherpa(file_path).await,
-        VoiceBackend::OpenAi => transcribe_openai(file_path).await,
+        VoiceBackend::OpenAi => transcribe_openai(file_path, config.openai_api_key.as_deref()).await,
     }
 }
 
@@ -86,8 +87,8 @@ async fn transcribe_sherpa(_file_path: &Path) -> Result<TranscriptionResult> {
 }
 
 /// Transcribe using OpenAI Whisper API.
-async fn transcribe_openai(file_path: &Path) -> Result<TranscriptionResult> {
-    let api_key = std::env::var("OPENAI_API_KEY").stack_err("OPENAI_API_KEY not set")?;
+async fn transcribe_openai(file_path: &Path, api_key: Option<&str>) -> Result<TranscriptionResult> {
+    let api_key = api_key.ok_or_else(|| fail("voice.openai_api_key is not configured"))?;
 
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
@@ -113,7 +114,7 @@ async fn transcribe_openai(file_path: &Path) -> Result<TranscriptionResult> {
 
     let response = client
         .post("https://api.openai.com/v1/audio/transcriptions")
-        .bearer_auth(&api_key)
+        .bearer_auth(api_key)
         .multipart(form)
         .send()
         .await

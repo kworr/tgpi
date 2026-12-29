@@ -1,41 +1,38 @@
-use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+use clap::Parser;
 
 /// tgpi — Telegram bridge for the Pi coding agent.
 #[derive(Parser, Debug)]
 #[command(name = "tgpi", version = crate::version::VERSION, about, long_about = None)]
 pub struct Cli {
-    #[command(subcommand)]
-    pub command: Option<Commands>,
+    /// Path to the TOML configuration file
+    #[arg(short = 'c', long = "config", value_name = "PATH")]
+    pub config: Option<PathBuf>,
 }
 
-#[derive(Subcommand, Debug)]
-pub enum Commands {
-    /// Start the Telegram bot
-    Start,
-    /// Interactive setup (bot token, user IDs, workspace)
-    Setup {
-        /// Pre-filled bot token (non-interactive)
-        bot_token: Option<String>,
-        /// Pre-filled allowed user IDs (non-interactive)
-        user_ids: Option<String>,
-        /// Pre-filled workspace path (non-interactive)
-        workspace: Option<String>,
-    },
-    /// Show installed-mode status
-    Status,
-    /// Manage the background gateway service
-    Gateway {
-        #[command(subcommand)]
-        command: GatewayCommand,
-    },
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[derive(Subcommand, Debug)]
-pub enum GatewayCommand {
-    /// Install and start the gateway service
-    Start,
-    /// Stop the gateway service
-    Stop,
-    /// Restart the gateway service
-    Restart,
+    #[test]
+    fn config_flag_accepts_short_and_long_forms() {
+        let cli = Cli::try_parse_from(["tgpi", "-c", "/tmp/tgpi.toml"]).expect("short config");
+        assert_eq!(cli.config, Some(PathBuf::from("/tmp/tgpi.toml")));
+
+        let cli =
+            Cli::try_parse_from(["tgpi", "--config", "/tmp/other.toml"]).expect("long config");
+        assert_eq!(cli.config, Some(PathBuf::from("/tmp/other.toml")));
+
+        let cli = Cli::try_parse_from(["tgpi"]).expect("default invocation");
+        assert!(cli.config.is_none());
+    }
+
+    #[test]
+    fn start_is_the_default_and_subcommands_are_gone() {
+        assert!(Cli::try_parse_from(["tgpi", "start"]).is_err());
+        assert!(Cli::try_parse_from(["tgpi", "gateway"]).is_err());
+        assert!(Cli::try_parse_from(["tgpi", "setup"]).is_err());
+        assert!(Cli::try_parse_from(["tgpi", "status"]).is_err());
+    }
 }

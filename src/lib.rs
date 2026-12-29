@@ -4,7 +4,6 @@ pub mod config;
 pub mod conversation;
 pub mod error;
 pub mod format;
-pub mod install;
 pub mod paths;
 pub mod pi;
 pub mod status;

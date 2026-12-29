@@ -5,7 +5,7 @@
 [![License](https://img.shields.io/badge/license-MIT-22C55E?style=flat-square)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-macOS%20·%20Linux-8B5CF6?style=flat-square)]()
 
-**Telegram bridge for the Pi coding agent.** Send messages to a Telegram bot, get streamed responses from `pi` CLI. Built on smol + tgbot. Supports per-topic sessions, voice transcription, image processing, and background service management.
+**Telegram bridge for the Pi coding agent.** Send messages to a Telegram bot, get streamed responses from `pi` CLI. Built on smol + tgbot. Supports per-topic sessions, voice transcription, and image processing.
 
 [🔧 Quick Start](#quick-start) · [📡 Commands](#commands) · [⚙️ Configuration](#configuration) · [🏗️ Architecture](#architecture) · [🔧 Building](#building)
 
@@ -16,18 +16,11 @@
 cargo install tgpi
 
 # Create config
-mkdir -p ~/.pi/tgpi
-cat > ~/.pi/tgpi/config.toml << 'EOF'
-[telegram]
-bot_token = "your-bot-token"
-allowed_user_ids = [your-user-id]
-
-[pi]
-tool_verbosity = "summary"
-EOF
+cp tgpi.toml.example tgpi.toml
+$EDITOR tgpi.toml
 
 # Run
-tgpi start
+tgpi
 ```
 
 ### Telegram setup
@@ -41,26 +34,14 @@ A group without Topics gets a reply naming both requirements.
 3. Send `/new` in **General**: General is control-only, a plain prompt there is ignored.
 4. Send prompts in the topic that `/new` created.
 
-Or run as a background service:
-
-```bash
-tgpi gateway start    # Install and start
-tgpi gateway stop     # Stop
-tgpi gateway restart  # Restart
-```
-
 ## Commands
 
 ### CLI
 
 | Command | Description |
 |---------|-------------|
-| `tgpi start` | Start the Telegram bot (default) |
-| `tgpi gateway start` | Install and start as background service |
-| `tgpi gateway stop` | Stop the background service |
-| `tgpi gateway restart` | Restart the background service |
-| `tgpi status` | Show version, config, service status |
-| `tgpi setup` | Show config template |
+| `tgpi` | Start the Telegram bot in the foreground |
+| `tgpi -c, --config <PATH>` | Use a specific TOML config file |
 
 ### Telegram Bot
 
@@ -80,60 +61,15 @@ tgpi gateway restart  # Restart
 
 ## Configuration
 
-tgpi loads config from (in order of priority):
-
-1. `TGPI_CONFIG` environment variable
-2. `./tgpi.toml` (current directory)
-3. `~/.pi/tgpi/config.toml`
-
-Environment variables override individual TOML fields.
-
-```toml
-# HTTP proxy for Telegram API (http/https/socks5)
-proxy = "http://127.0.0.1:7890"
-
-# Log level: trace, debug, info, warn, error
-log_level = "info"
-
-[telegram]
-bot_token = "your-bot-token"
-allowed_user_ids = [123456789]
-
-[pi]
-# What the streaming message says about tool calls:
-#   all         tool, its argument, duration, and the last output lines
-#   summary     tool and its argument, plus the output of a failure
-#   errors-only failed calls only
-#   none        no tool lines at all
-tool_verbosity = "summary"
-# Compact the session after a turn once its context passes this many tokens.
-# 0 disables it; Pi keeps its own emergency compaction near the model window.
-compact_threshold_tokens = 400000
-
-[voice]
-backend = "openai-whisper"  # openai-whisper, parakeet, sherpa-onnx
-
-[status]
-# One pinned message per chat mirrors pi's status line:
-# ↑input ↓output R/W cache · CH cache hit · session cost · context use;
-# the model and 📊 session tag sit on the second line.
-enabled = true
-# Pin the message when it is created (needs admin rights in groups).
-pin = true
-
-[state]
-# Forget sessions unused for this many days and no longer bound to a chat.
-# The session file and its directory go with it. 0 keeps them.
-retention_days = 365
-```
+All settings live in the TOML file; see [`tgpi.toml.example`](tgpi.toml.example) for the complete annotated reference. Without `--config`, tgpi checks `./tgpi.toml` and then `~/.pi/tgpi/config.toml`.
 
 ### Status message
 
 The status message is created on the first turn of a chat and pinned, so it stays at the
 top of the topic. Later turns edit that one message instead of pinning more. `🌀` marks
 an active LLM run and `💤` marks idle. Refreshes follow Pi turn/usage events and run
-completion. `update_every` and `TGPI_STATUS_EVERY` remain accepted for old configurations
-but no longer control refresh timing. The text is read from the pi session file: the model
+completion. `update_every` remains accepted for old configurations
+but no longer controls refresh timing. The text is read from the pi session file: the model
 the session runs, token totals, cache hit rate,
 session cost and context use. The model and the 📊 session tag are printed at the end of
 a second line, and every number is monospaced. The context percentage is marked `~` because pi estimates the
@@ -171,7 +107,7 @@ to sessions.
                    │
 ┌──────────────────▼──────────────────────────┐
 │            Support Modules                    │
-│  config  paths  error  install  voice  format│
+│  config paths error voice format            │
 │  store  status.rs  title  version            │
 └─────────────────────────────────────────────┘
 ```
@@ -201,7 +137,6 @@ cargo test
 - **Voice transcription** — send voice messages, get transcribed and processed
 - **Image processing** — send photos for visual analysis
 - **Model picker** — switch AI models via inline keyboard
-- **Background service** — launchd (macOS) integration
 - **Status message** — one pinned message per chat mirrors pi's footer numbers
 - **Conversation tree** — view full session history with box-drawing rendering
 
