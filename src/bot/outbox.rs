@@ -140,6 +140,9 @@ pub enum OutboxAction {
         post: DefaultQuestionPost,
         reply: Reply<()>,
     },
+    Flush {
+        reply: Reply<()>,
+    },
     EditText {
         chat: ChatId,
         message_id: MessageId,
@@ -465,6 +468,9 @@ async fn execute(bot: Client, action: OutboxAction, state: &mut LaneState, outbo
             };
             send_reply(reply, result, "send default question");
         }
+        OutboxAction::Flush { reply } => {
+            send_reply(reply, Ok(()), "drain barrier");
+        }
         OutboxAction::EditText {
             chat,
             message_id,
@@ -773,6 +779,42 @@ impl Outbox {
         match receiver.recv().await {
             Ok(result) => result,
             Err(_) => Err(fail("outbox lane stopped before replying")),
+        }
+    }
+
+    /// Wait for work already queued in functional lanes, bounded by `timeout`.
+    /// Producers keep enqueueing without blocking; cosmetic lanes are not awaited.
+    pub async fn drain_functional(&self, bot: &Client, timeout: Duration) {
+        let mut receivers = Vec::new();
+        {
+            let lanes = self.lanes.lock().expect("outbox lanes lock");
+            for ((key, cosmetic), sender) in lanes.iter() {
+                if *cosmetic {
+                    continue;
+                }
+                let (reply, receiver) = mpsc::bounded(1);
+                if let Err(error) = sender.try_send(QueuedCommand {
+                    bot: bot.clone(),
+                    action: OutboxAction::Flush { reply },
+                }) {
+                    warn!("cannot queue outbox drain barrier: key={key:?} error={error}");
+                    continue;
+                }
+                receivers.push(receiver);
+            }
+        }
+        let drain = async move {
+            for receiver in receivers {
+                if let Err(error) = receiver.recv().await {
+                    warn!("outbox drain barrier channel closed: error={error}");
+                }
+            }
+        };
+        if run_with_deadline(drain, timeout).await.is_none() {
+            warn!(
+                "outbox functional drain timed out: timeout_secs={}",
+                timeout.as_secs()
+            );
         }
     }
 
@@ -1373,6 +1415,85 @@ mod tests {
                 "expired picker message was not deleted"
             );
             assert!(cache.get(10, 99).await.is_none());
+        }));
+    }
+
+    #[test]
+    fn functional_drain_waits_for_pending_work_and_is_bounded() {
+        smol::block_on(Compat::new(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener");
+            let address = listener.local_addr().expect("address");
+            let (started_tx, started_rx) = mpsc::bounded(1);
+            let (release_tx, release_rx) = mpsc::bounded(1);
+            let server = smol::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("pending send");
+                let request = read_json_request(&mut stream).await;
+                let _ = started_tx.try_send(());
+                let _ = release_rx.recv().await;
+                write_json_response(
+                    &mut stream,
+                    r#"{"ok":true,"result":{"message_id":99,"date":0,"chat":{"id":10,"type":"supergroup","title":"T"}}}"#,
+                )
+                .await
+                .expect("send response");
+                request
+            });
+
+            let bot = client(address);
+            let outbox = Outbox::default();
+            outbox.send_in(&bot, 10, None, "pending");
+            let started = smol::future::or(
+                async { started_rx.recv().await.is_ok() },
+                async {
+                    smol::Timer::after(Duration::from_secs(1)).await;
+                    false
+                },
+            )
+            .await;
+            assert!(started, "pending send did not start");
+
+            let timeout_started = Instant::now();
+            outbox
+                .drain_functional(&bot, Duration::from_millis(80))
+                .await;
+            assert!(
+                timeout_started.elapsed() < Duration::from_secs(1),
+                "bounded drain did not respect its timeout"
+            );
+
+            let drain_outbox = outbox.clone();
+            let drain_bot = bot.clone();
+            let (done_tx, done_rx) = mpsc::bounded(1);
+            let drain_task = smol::spawn(Compat::new(async move {
+                drain_outbox
+                    .drain_functional(&drain_bot, Duration::from_secs(2))
+                    .await;
+                let _ = done_tx.try_send(());
+            }));
+            let early = smol::future::or(
+                async { done_rx.recv().await.is_ok() },
+                async {
+                    smol::Timer::after(Duration::from_millis(100)).await;
+                    false
+                },
+            )
+            .await;
+            assert!(!early, "drain returned while the functional send was pending");
+            let _ = release_tx.try_send(());
+            let done = smol::future::or(
+                async { done_rx.recv().await.is_ok() },
+                async {
+                    smol::Timer::after(Duration::from_secs(1)).await;
+                    false
+                },
+            )
+            .await;
+            assert!(done, "drain did not finish after the functional send completed");
+            drain_task.await;
+            let request = server.await;
+            assert_eq!(request["text"], "pending");
         }));
     }
 

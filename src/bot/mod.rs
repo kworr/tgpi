@@ -186,6 +186,7 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
     let stop_outbox = handler_state.outbox.clone();
     let report_bot = tg.clone();
     let report_outbox = handler_state.outbox.clone();
+    let shutdown_outbox = handler_state.outbox.clone();
     let watchdog =
         std::time::Duration::from_secs(config.pi_timeout_secs.saturating_mul(3).saturating_add(60));
     let router: router::Router<actor::BotUpdate> = router::Router::spawn_with_recovery(
@@ -267,6 +268,9 @@ pub async fn run(config: TgpiConfig) -> crate::error::Result<()> {
     }
     tool_maintenance_task.await;
     router.shutdown().await;
+    shutdown_outbox
+        .drain_functional(&tg, std::time::Duration::from_secs(5))
+        .await;
     Ok(())
 }
 
