@@ -114,8 +114,16 @@ pub async fn text_handler(
 
 /// Download a URL with retry and exponential backoff.
 async fn download_with_retry(client: &reqwest::Client, url: &str) -> Result<Vec<u8>> {
-    const MAX_RETRIES: u32 = 3;
     const BASE_DELAY: std::time::Duration = std::time::Duration::from_secs(2);
+    download_with_retry_after(client, url, BASE_DELAY).await
+}
+
+async fn download_with_retry_after(
+    client: &reqwest::Client,
+    url: &str,
+    base_delay: std::time::Duration,
+) -> Result<Vec<u8>> {
+    const MAX_RETRIES: u32 = 3;
 
     let mut last_err = None;
     for attempt in 0..MAX_RETRIES {
@@ -127,12 +135,12 @@ async fn download_with_retry(client: &reqwest::Client, url: &str) -> Result<Vec<
                 }
             },
             Err(e) => {
-                last_err = Some(stacked_errors::Error::from_err(e));
+                last_err = Some(stacked_errors::Error::from_err(e.without_url()));
             }
         }
 
         if attempt < MAX_RETRIES - 1 {
-            let delay = BASE_DELAY * (attempt + 1);
+            let delay = base_delay * (attempt + 1);
             warn!(
                 "download failed, retrying...: attempt={} delay={:?}",
                 attempt + 1,
@@ -143,6 +151,14 @@ async fn download_with_retry(client: &reqwest::Client, url: &str) -> Result<Vec<
     }
 
     Err(last_err.unwrap())
+}
+
+/// Remove a secret from text that is shown to a user or written to logs.
+fn redact_secret(text: &str, secret: &str) -> String {
+    if secret.is_empty() {
+        return text.to_string();
+    }
+    text.replace(secret, "[REDACTED]")
 }
 
 fn telegram_file_url(bot_token: &str, path: Option<String>) -> Result<String> {
@@ -203,7 +219,10 @@ pub async fn voice_handler(
     let resp = match download_telegram_file(bot, state, &file_id).await {
         Ok(b) => b,
         Err(e) => {
-            let text = format!("❌ Download failed: {e}");
+            let text = redact_secret(
+                &format!("❌ Download failed: {e}"),
+                &state.config.telegram_bot_token,
+            );
             edit_status_message(bot, tg::chat_id(msg), status_msg.id, &text).await;
             error!("{text}");
             return Ok(());
@@ -326,7 +345,10 @@ pub async fn photo_handler(
         let resp = match download_telegram_file(&work_bot, &work_state, &work_file_id).await {
             Ok(bytes) => bytes,
             Err(e) => {
-                let text = format!("Download failed: {e}");
+                let text = redact_secret(
+                    &format!("Download failed: {e}"),
+                    &work_state.config.telegram_bot_token,
+                );
                 send_update(&update_tx, TurnUpdate::Error(text.clone()));
                 send_update(
                     &update_tx,
@@ -925,6 +947,44 @@ mod tests {
                 .expect("Telegram file URL"),
             "https://api.telegram.org/file/bottest-token/dir/file.ogg"
         );
+    }
+
+    #[test]
+    fn download_send_error_does_not_include_bot_token_url() {
+        smol::block_on(async_compat::Compat::new(async {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+            let address = listener.local_addr().expect("address");
+            drop(listener);
+            let token = "123:secret-token";
+            let url = format!("http://{address}/file/bot{token}/voice.ogg");
+            let client = reqwest::Client::builder()
+                .no_proxy()
+                .build()
+                .expect("client");
+            let error = download_with_retry_after(
+                &client,
+                &url,
+                std::time::Duration::ZERO,
+            )
+            .await
+            .expect_err("closed port must fail");
+            let text = error.to_string();
+            assert!(!text.contains(token), "token leaked: {text}");
+            assert!(!text.contains(&address.to_string()), "url leaked: {text}");
+        }));
+    }
+
+    #[test]
+    fn redaction_removes_the_bot_token() {
+        let text = redact_secret(
+            "Download failed: error sending request for url (https://api.telegram.org/file/bot123:secret/voice.ogg)",
+            "123:secret",
+        );
+        assert_eq!(
+            text,
+            "Download failed: error sending request for url (https://api.telegram.org/file/bot[REDACTED]/voice.ogg)"
+        );
+        assert_eq!(redact_secret("plain", ""), "plain");
     }
 
     #[test]
