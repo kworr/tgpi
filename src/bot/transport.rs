@@ -63,8 +63,10 @@ pub(crate) fn retry_after(error: Error) -> Result<u64> {
 
 /// Attempts for a Bot API call that is not otherwise retried.
 const MAX_ATTEMPTS: usize = 3;
+/// Total time a direct Bot API call may spend waiting out rate limits.
+const MAX_RETRY_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// Execute one Bot API request, waiting out `retry_after` for at most [`MAX_ATTEMPTS`].
+/// Execute one Bot API request, waiting out `retry_after` within a bounded budget.
 ///
 /// Rich turn messages are excluded: `TurnPrinter` owns their rate-limit scheduling so it can
 /// keep buffering updates while the chat is blocked.
@@ -74,6 +76,7 @@ where
     M::Response: DeserializeOwned + Send + 'static,
     F: FnMut() -> M,
 {
+    let started = std::time::Instant::now();
     let mut attempt = 1usize;
     loop {
         match bot.execute(make_request()).await {
@@ -83,7 +86,10 @@ where
                 let description = error.to_string();
                 match retry_delay(&error) {
                     Some(seconds) => {
-                        if attempt >= MAX_ATTEMPTS {
+                        let wait = std::time::Duration::from_secs(seconds);
+                        if attempt >= MAX_ATTEMPTS
+                            || wait > MAX_RETRY_WAIT.saturating_sub(started.elapsed())
+                        {
                             warn!(
                                 "telegram rate limit: giving up after {attempt} attempts: error={description}"
                             );
@@ -92,7 +98,7 @@ where
                         warn!(
                             "telegram rate limit: retrying after {seconds}s: error={description}"
                         );
-                        smol::Timer::after(std::time::Duration::from_secs(seconds)).await;
+                        smol::Timer::after(wait).await;
                         attempt += 1;
                     }
                     None => return Err(error),
@@ -737,6 +743,39 @@ mod tests {
             assert!(error.to_string().contains("Too Many Requests"));
             let requests = server.await;
             assert_eq!(requests.len(), MAX_ATTEMPTS);
+        }));
+    }
+
+    #[test]
+    fn execute_retrying_gives_up_when_retry_delay_exceeds_deadline() {
+        smol::block_on(async_compat::Compat::new(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("retry listener");
+            let address = listener.local_addr().expect("retry address");
+            let seen = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let seen_server = seen.clone();
+            let server = smol::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("retry connection");
+                seen_server.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let _ = read_json_request(&mut stream).await;
+                write_json_response(
+                    &mut stream,
+                    r#"{"ok":false,"description":"Too Many Requests: retry after 60","error_code":429,"parameters":{"retry_after":60}}"#,
+                )
+                .await;
+            });
+            let bot = edit_client(address);
+            let started = std::time::Instant::now();
+
+            let error = execute_retrying(&bot, || DeleteMessage::new(1, 10))
+                .await
+                .expect_err("retry delay beyond deadline must fail");
+
+            assert!(error.to_string().contains("Too Many Requests"));
+            assert!(started.elapsed() < std::time::Duration::from_secs(1));
+            assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+            server.await;
         }));
     }
 

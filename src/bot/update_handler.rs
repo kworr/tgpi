@@ -114,7 +114,7 @@ impl BotHandler {
             ControlAction::Route => {}
             ControlAction::Ignore => return,
             ControlAction::CreateTopic => {
-                self.create_topic(message).await;
+                self.create_topic(key, message).await;
                 return;
             }
             action => {
@@ -139,12 +139,12 @@ impl BotHandler {
         self.route(key, update).await;
     }
 
-    async fn create_topic(&self, message: Message) {
+    async fn create_topic(&self, key: ConversationKey, message: Message) {
         let bot = self.tg.clone();
         let router = self.router.clone();
         let chat_id = tg::chat_id(&message);
         let thread_id = tg::thread_id(&message);
-        self.outgoing(None, async move {
+        self.outgoing(Some(key), async move {
             if let Err(error) = create_topic_and_route(&bot, &router, chat_id).await {
                 let report = error.add_err("Could not create topic");
                 if let Err(report_error) =
