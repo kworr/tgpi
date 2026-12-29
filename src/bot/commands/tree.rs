@@ -74,10 +74,7 @@ pub async fn cmd_tree(
     let tree_nodes = tree::build_tree(all_entries);
     let rendered = tree::render_tree(&tree_nodes, 4, 30);
 
-    let text = format!(
-        "🌳 <b>Session Tree</b>\n\n{}",
-        crate::format::preformatted(&rendered)?
-    );
+    let text = tree_message(&rendered);
 
     state.outbox.send_text(
         bot,
@@ -88,6 +85,16 @@ pub async fn cmd_tree(
     );
 
     Ok(())
+}
+
+fn tree_message(rendered: &str) -> String {
+    match crate::format::preformatted(rendered) {
+        Ok(pre) => format!("🌳 <b>Session Tree</b>\n\n{pre}"),
+        Err(error) => {
+            warn!("cannot format session tree: error={error}");
+            "❌ Session tree cannot be displayed.".to_string()
+        }
+    }
 }
 
 /// /branch — Navigate to a tree entry
@@ -167,4 +174,18 @@ pub async fn cmd_label(
     );
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tree_message_falls_back_when_preformatted_rejects_entries() {
+        assert_eq!(
+            tree_message("x</pre><pre>y"),
+            "❌ Session tree cannot be displayed."
+        );
+        assert!(tree_message("plain entry").contains("Session Tree"));
+    }
 }
