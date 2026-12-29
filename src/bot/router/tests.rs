@@ -233,6 +233,63 @@ fn watchdog_reports_before_stop_and_allows_replacement() {
 }
 
 #[test]
+fn failed_report_replaces_exited_actor_and_routes_parked_updates() {
+    smol::block_on(async {
+        let key = key();
+        let (done_tx, done_rx) = smol::channel::unbounded();
+        let (release_tx, release_rx) = smol::channel::bounded(1);
+        let mut inner = RouterInner::new_with_recovery(
+            move |ctx, rx| {
+                let done_tx = done_tx.clone();
+                async move {
+                    let Ok(update) = rx.recv().await else {
+                        return;
+                    };
+                    if update.payload == "one" {
+                        ctx.exited(update.seq).await;
+                        done_tx.try_send(()).ok();
+                        return;
+                    }
+                    while rx.recv().await.is_ok() {}
+                }
+            },
+            Duration::from_secs(60),
+            Duration::from_secs(60),
+            move |ctx| async move { ctx.stop() },
+            move |_key, _generation, _reason, _range| {
+                let release = release_rx.clone();
+                async move {
+                    release.recv().await.ok();
+                    Err::<(), stacked_errors::Error>(crate::error::fail("outbound unavailable"))
+                }
+            },
+        );
+        inner
+            .route_update(key.clone(), "one")
+            .expect("first update");
+        let failed_generation = inner.actors[&key].generation;
+        inner
+            .recover(&key, "suspected dead".to_string())
+            .await;
+        let (ack, ack_rx) = smol::channel::bounded(1);
+        inner
+            .route_update_pending(key.clone(), "two", Some(ack))
+            .expect("parked update");
+        recv_within(&done_rx).await;
+        release_tx.try_send(()).ok();
+        complete_recovery(&mut inner).await;
+
+        let handle = &inner.actors[&key];
+        assert_ne!(handle.generation, failed_generation);
+        assert_eq!(handle.latest_sent, 1);
+        recv_within(&ack_rx).await.expect("parked update routed");
+        inner.actors.clear();
+        inner.retiring.clear();
+        inner.recoveries.clear();
+    });
+}
+
+#[test]
 fn failed_report_keeps_actor_and_channel_open() {
     smol::block_on(async {
         let stops = Arc::new(AtomicU64::new(0));

@@ -99,14 +99,40 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
                     "cannot report actor failure; preserving actor and queue: key={key:?} generation={generation} error={error}"
                 );
                 let mut pending = Vec::new();
+                let mut replace = false;
                 if let Some(handle) = self.actors.get_mut(&key)
                     && handle.generation == generation
                 {
-                    handle.recovering = false;
-                    handle.task = task.take();
-                    pending = std::mem::take(&mut handle.pending);
-                } else if let Some(task) = task.take() {
-                    reap_task(task).await;
+                    if let Some(terminal) = handle.terminal.take() {
+                        let detail = match terminal {
+                            ActorStatus::Exited { seq, .. } => format!("exited at seq={seq}"),
+                            ActorStatus::Failed { seq, error, .. } => {
+                                format!("failed at seq={seq}: {error}")
+                            }
+                            other => format!("{other:?}"),
+                        };
+                        warn!(
+                            "actor became terminal during failed recovery; replacing actor: key={key:?} generation={generation} error={error} actor={detail}"
+                        );
+                        replace = true;
+                    } else {
+                        handle.recovering = false;
+                        handle.task = task.take();
+                        pending = std::mem::take(&mut handle.pending);
+                    }
+                } else if let Some(actor_task) = task.take() {
+                    reap_task(actor_task).await;
+                }
+                if replace {
+                    if let Some(handle) = self.actors.remove(&key) {
+                        pending = handle.pending;
+                        if let Some(actor_task) = handle.task {
+                            reap_task(actor_task).await;
+                        }
+                    }
+                    if let Some(actor_task) = task.take() {
+                        reap_task(actor_task).await;
+                    }
                 }
                 for pending in pending {
                     if let Err(error) =

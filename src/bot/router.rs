@@ -322,6 +322,7 @@ struct ConversationHandle<P> {
     state: ActorLifecycle,
     last_status: Instant,
     recovering: bool,
+    terminal: Option<ActorStatus>,
     pending: Vec<PendingUpdate<P>>,
     task: Option<smol::Task<()>>,
 }
@@ -574,6 +575,7 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
                 state: ActorLifecycle::Running,
                 last_status: Instant::now(),
                 recovering: false,
+                terminal: None,
                 pending: Vec::new(),
                 task: Some(task),
             },
@@ -595,11 +597,15 @@ impl<P: Send + 'static, Fut: Future<Output = ()> + Send + 'static> RouterInner<P
             }
             return;
         }
-        if self
-            .actors
-            .get(&key)
-            .is_some_and(|handle| handle.recovering)
+        if let Some(handle) = self.actors.get_mut(&key)
+            && handle.recovering
         {
+            if matches!(
+                status,
+                ActorStatus::Exited { .. } | ActorStatus::Failed { .. }
+            ) {
+                handle.terminal = Some(status);
+            }
             return;
         }
 
