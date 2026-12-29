@@ -1,5 +1,5 @@
 use clap::Parser;
-use log::info;
+use log::{info, warn};
 use stacked_errors::StackableErr;
 
 use tgpi::cli::{Cli, Commands, GatewayCommand};
@@ -18,18 +18,22 @@ fn main() -> stacked_errors::Result<()> {
 
     match cli.command {
         Some(Commands::Start) | None => {
-            let cfg = config::load_config().stack()?;
+            let (cfg, warnings) = config::load_config().stack()?;
 
             // Proxy is now configured on reqwest::Client in bot/mod.rs
             // No need to set env vars
 
             // smol drives the executor; async-compat gives reqwest the tokio
             // reactor it needs underneath.
-            smol::block_on(async_compat::Compat::new(async {
+            smol::block_on(async_compat::Compat::new(async move {
                 // Initialize logging with config log level
                 env_logger::Builder::new()
                     .parse_filters(&cfg.log_level)
                     .init();
+
+                for warning in warnings {
+                    warn!("{warning}");
+                }
 
                 info!(
                     "starting tgpi {} commit={} dirty={}",

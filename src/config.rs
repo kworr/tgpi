@@ -1,7 +1,7 @@
 use stacked_errors::StackableErr;
 use std::path::PathBuf;
 
-use log::{debug, warn};
+use log::debug;
 use serde::Deserialize;
 
 use crate::error::{Result, fail};
@@ -158,24 +158,28 @@ impl TgpiConfig {
 ///   3. `~/.pi/tgpi/config.toml` (default)
 ///
 /// After loading the TOML file, specific fields can be overridden by env vars.
-pub fn load_config() -> Result<TgpiConfig> {
-    let (toml_config, config_source) = load_toml_config()?;
+pub fn load_config() -> Result<(TgpiConfig, Vec<String>)> {
+    let mut warnings = Vec::new();
+    let (toml_config, config_source) = load_toml_config(&mut warnings)?;
 
     // Build resolved config, with env vars overriding TOML values
-    let pi_timeout_secs = parse_env("PI_TIMEOUT_SECS", env_override("PI_TIMEOUT_SECS"))
+    let raw_timeout = env_override("PI_TIMEOUT_SECS", &mut warnings);
+    let pi_timeout_secs = parse_env("PI_TIMEOUT_SECS", raw_timeout, &mut warnings)
         .unwrap_or_else(|| resolve_pi_timeout(&toml_config));
+    let raw_compact = env_override("PI_COMPACT_THRESHOLD_TOKENS", &mut warnings);
     let pi_compact_threshold_tokens = parse_env(
         "PI_COMPACT_THRESHOLD_TOKENS",
-        env_override("PI_COMPACT_THRESHOLD_TOKENS"),
+        raw_compact,
+        &mut warnings,
     )
     .unwrap_or_else(|| resolve_pi_compact_threshold(&toml_config));
-    let telegram_bot_token = env_override("TELEGRAM_BOT_TOKEN")
+    let telegram_bot_token = env_override("TELEGRAM_BOT_TOKEN", &mut warnings)
         .or(toml_config.telegram.bot_token)
         .ok_or(fail("missing required field: telegram.bot_token"))
         .stack()?;
 
     let telegram_allowed_user_ids = {
-        let raw = env_override("TELEGRAM_ALLOWED_USER_IDS");
+        let raw = env_override("TELEGRAM_ALLOWED_USER_IDS", &mut warnings);
         if let Some(raw) = raw {
             parse_allowed_user_ids(&raw)?
         } else if !toml_config.telegram.allowed_user_ids.is_empty() {
@@ -185,7 +189,7 @@ pub fn load_config() -> Result<TgpiConfig> {
         }
     };
 
-    let workspace = env_override("TGPI_WORKSPACE")
+    let workspace = env_override("TGPI_WORKSPACE", &mut warnings)
         .map(PathBuf::from)
         .or(toml_config.pi.workspace)
         .or_else(|| {
@@ -199,68 +203,76 @@ pub fn load_config() -> Result<TgpiConfig> {
         .or_else(|| match std::env::current_dir() {
             Ok(dir) => Some(dir),
             Err(error) => {
-                warn!("cannot determine current directory for workspace: error={error}");
+                warnings.push(format!(
+                    "cannot determine current directory for workspace: error={error}"
+                ));
                 None
             }
         })
         .unwrap_or_else(|| PathBuf::from("."));
 
 
-    let tool_verbosity = env_override("TOOL_VERBOSITY")
+    let tool_verbosity = env_override("TOOL_VERBOSITY", &mut warnings)
         .map(|s| ToolVerbosity::from_str_loose(&s))
         .or(toml_config.pi.tool_verbosity)
         .unwrap_or_default();
 
-    let openai_api_key = env_override("OPENAI_API_KEY")
+    let openai_api_key = env_override("OPENAI_API_KEY", &mut warnings)
         .or(toml_config.voice.openai_api_key);
 
-    let sherpa_onnx_model_dir = env_override("SHERPA_ONNX_MODEL_DIR")
+    let sherpa_onnx_model_dir = env_override("SHERPA_ONNX_MODEL_DIR", &mut warnings)
         .map(PathBuf::from)
         .or(toml_config.voice.sherpa_onnx_model_dir);
 
+    let raw_sherpa_threads = env_override("SHERPA_ONNX_NUM_THREADS", &mut warnings);
     let sherpa_onnx_num_threads = parse_env(
         "SHERPA_ONNX_NUM_THREADS",
-        env_override("SHERPA_ONNX_NUM_THREADS"),
+        raw_sherpa_threads,
+        &mut warnings,
     )
     .or(toml_config.voice.sherpa_onnx_num_threads)
     .unwrap_or(2);
 
-    let pi_session_path = env_override("PI_SESSION_PATH")
+    let pi_session_path = env_override("PI_SESSION_PATH", &mut warnings)
         .map(PathBuf::from)
         .or(toml_config.pi.session_path);
 
-    let proxy = env_override("HTTP_PROXY")
-        .or(env_override("HTTPS_PROXY"))
-        .or(env_override("ALL_PROXY"))
+    let proxy = env_override("HTTP_PROXY", &mut warnings)
+        .or(env_override("HTTPS_PROXY", &mut warnings))
+        .or(env_override("ALL_PROXY", &mut warnings))
         .or(toml_config.proxy);
 
-    let log_level = env_override("RUST_LOG")
+    let log_level = env_override("RUST_LOG", &mut warnings)
         .or(toml_config.log_level)
         .unwrap_or_else(|| "info".to_string());
 
-    let status_enabled = env_bool("TGPI_STATUS_ENABLED")
+    let status_enabled = env_bool("TGPI_STATUS_ENABLED", &mut warnings)
         .or(toml_config.status.enabled)
         .unwrap_or(true);
 
+    let raw_status_every = env_override("TGPI_STATUS_EVERY", &mut warnings);
     let status_update_every = parse_env(
         "TGPI_STATUS_EVERY",
-        env_override("TGPI_STATUS_EVERY"),
+        raw_status_every,
+        &mut warnings,
     )
     .or(toml_config.status.update_every)
     .unwrap_or(DEFAULT_STATUS_UPDATE_EVERY);
 
-    let status_pin = env_bool("TGPI_STATUS_PIN")
+    let status_pin = env_bool("TGPI_STATUS_PIN", &mut warnings)
         .or(toml_config.status.pin)
         .unwrap_or(true);
 
+    let raw_retention = env_override("TGPI_SESSION_RETENTION_DAYS", &mut warnings);
     let session_retention_days = parse_env(
         "TGPI_SESSION_RETENTION_DAYS",
-        env_override("TGPI_SESSION_RETENTION_DAYS"),
+        raw_retention,
+        &mut warnings,
     )
     .or(toml_config.state.retention_days)
     .unwrap_or(DEFAULT_SESSION_RETENTION_DAYS);
 
-    Ok(TgpiConfig {
+    Ok((TgpiConfig {
         telegram_bot_token,
         telegram_allowed_user_ids,
         workspace,
@@ -278,7 +290,7 @@ pub fn load_config() -> Result<TgpiConfig> {
         status_pin,
         session_retention_days,
         config_source,
-    })
+    }, warnings))
 }
 
 /// Tool steps between two status updates when the config does not say.
@@ -306,8 +318,8 @@ fn resolve_pi_compact_threshold(toml_config: &TomlConfig) -> u64 {
 // ─── TOML File Resolution ────────────────────────────────────────────────────
 
 /// Find and parse the TOML config file.
-fn load_toml_config() -> Result<(TomlConfig, ConfigSource)> {
-    let config_path = resolve_toml_path();
+fn load_toml_config(warnings: &mut Vec<String>) -> Result<(TomlConfig, ConfigSource)> {
+    let config_path = resolve_toml_path(warnings);
 
     match config_path {
         Some(path) => {
@@ -328,7 +340,7 @@ fn load_toml_config() -> Result<(TomlConfig, ConfigSource)> {
 }
 
 /// Resolve which TOML config file to use.
-fn resolve_toml_path() -> Option<PathBuf> {
+fn resolve_toml_path(warnings: &mut Vec<String>) -> Option<PathBuf> {
     // 1. Explicit env var
     match std::env::var("TGPI_CONFIG") {
         Ok(explicit) if !explicit.trim().is_empty() => {
@@ -339,14 +351,16 @@ fn resolve_toml_path() -> Option<PathBuf> {
         }
         Ok(_) => {}
         Err(std::env::VarError::NotPresent) => {}
-        Err(error) => warn!("ignoring TGPI_CONFIG: error={error}"),
+        Err(error) => warnings.push(format!("ignoring TGPI_CONFIG: error={error}")),
     }
 
     // 2. ./tgpi.toml in cwd
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
         Err(error) => {
-            warn!("cannot determine current directory for tgpi.toml: error={error}");
+            warnings.push(format!(
+                "cannot determine current directory for tgpi.toml: error={error}"
+            ));
             PathBuf::new()
         }
     };
@@ -367,7 +381,7 @@ fn resolve_toml_path() -> Option<PathBuf> {
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 /// Read an optional environment variable, returning None for empty/whitespace.
-fn env_override(name: &str) -> Option<String> {
+fn env_override(name: &str, warnings: &mut Vec<String>) -> Option<String> {
     match std::env::var(name) {
         Ok(value) => {
             let value = value.trim().to_string();
@@ -375,31 +389,37 @@ fn env_override(name: &str) -> Option<String> {
         }
         Err(std::env::VarError::NotPresent) => None,
         Err(error) => {
-            warn!("ignoring invalid environment variable {name}: error={error}");
+            warnings.push(format!(
+                "ignoring invalid environment variable {name}: error={error}"
+            ));
             None
         }
     }
 }
 
-fn parse_env<T: std::str::FromStr>(name: &str, raw: Option<String>) -> Option<T> {
+fn parse_env<T: std::str::FromStr>(
+    name: &str,
+    raw: Option<String>,
+    warnings: &mut Vec<String>,
+) -> Option<T> {
     let raw = raw?;
     match raw.parse() {
         Ok(value) => Some(value),
         Err(_) => {
-            warn!("ignoring invalid {name} value: {raw}");
+            warnings.push(format!("ignoring invalid {name} value: {raw}"));
             None
         }
     }
 }
 
 /// Read an optional boolean environment variable.
-fn env_bool(name: &str) -> Option<bool> {
-    let raw = env_override(name)?;
+fn env_bool(name: &str, warnings: &mut Vec<String>) -> Option<bool> {
+    let raw = env_override(name, warnings)?;
     match raw.to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => Some(true),
         "0" | "false" | "no" | "off" => Some(false),
         _ => {
-            warn!("ignoring invalid {name} boolean value: {raw}");
+            warnings.push(format!("ignoring invalid {name} boolean value: {raw}"));
             None
         }
     }
@@ -422,6 +442,21 @@ fn parse_allowed_user_ids(raw: &str) -> Result<Vec<u64>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_env_value_is_collected_as_warning() {
+        let mut warnings = Vec::new();
+        let parsed: Option<u64> = parse_env(
+            "PI_TIMEOUT_SECS",
+            Some("invalid".to_string()),
+            &mut warnings,
+        );
+        assert_eq!(parsed, None);
+        assert_eq!(
+            warnings,
+            vec!["ignoring invalid PI_TIMEOUT_SECS value: invalid"]
+        );
+    }
 
     #[test]
     fn test_parse_allowed_user_ids() {
