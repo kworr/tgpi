@@ -527,19 +527,75 @@ fn hard_split_chars(line: &str, max_chars: usize) -> Vec<String> {
     chunks
 }
 
+fn quote_prefix_len(line: &str) -> usize {
+    let mut seen_marker = false;
+    let mut prefix_end = 0;
+    for (index, ch) in line.char_indices() {
+        if !seen_marker {
+            if ch == ' ' || ch == '\t' {
+                continue;
+            }
+            if ch == '>' {
+                seen_marker = true;
+                prefix_end = index + ch.len_utf8();
+            } else {
+                break;
+            }
+        } else if ch == '>' || ch == ' ' || ch == '\t' {
+            prefix_end = index + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if seen_marker {
+        line[..prefix_end].chars().count()
+    } else {
+        0
+    }
+}
+
+fn list_prefix_len(line: &str) -> usize {
+    if let Some(marker_bytes) = list_marker_len(line) {
+        return line[..marker_bytes].chars().count();
+    }
+    line.chars()
+        .take_while(|ch| *ch == ' ' || *ch == '\t')
+        .count()
+}
+
+fn split_line_preserving_prefix<F>(
+    line: &str,
+    char_limit: usize,
+    prefix_len: &F,
+) -> Vec<String>
+where
+    F: Fn(&str) -> usize,
+{
+    if line.chars().count() <= char_limit {
+        return vec![line.to_string()];
+    }
+    let prefix_chars = prefix_len(line).min(line.chars().count());
+    if prefix_chars == 0 || prefix_chars >= char_limit {
+        return hard_split_chars(line, char_limit);
+    }
+    let prefix: String = line.chars().take(prefix_chars).collect();
+    let content: String = line.chars().skip(prefix_chars).collect();
+    let budget = char_limit - prefix_chars;
+    hard_split_chars(&content, budget)
+        .into_iter()
+        .map(|piece| format!("{prefix}{piece}"))
+        .collect()
+}
+
 fn split_lines_like(
     lines: &[String],
     char_limit: usize,
     make: impl Fn(Vec<String>) -> UnitKind,
+    prefix_len: impl Fn(&str) -> usize,
 ) -> Vec<Unit> {
     let mut pieces = Vec::new();
     for line in lines {
-        let chars = line.chars().count();
-        if chars > char_limit {
-            pieces.extend(hard_split_chars(line, char_limit));
-        } else {
-            pieces.push(line.clone());
-        }
+        pieces.extend(split_line_preserving_prefix(line, char_limit, &prefix_len));
     }
     let mut units = Vec::new();
     let mut current = Vec::new();
@@ -569,9 +625,15 @@ fn split_unit(unit: &Unit, char_limit: usize, block_limit: usize) -> Vec<Unit> {
     let block_limit = block_limit.max(1);
     let char_limit = char_limit.max(1);
     match &unit.kind {
-        UnitKind::Paragraph(lines) => split_lines_like(lines, char_limit, UnitKind::Paragraph),
-        UnitKind::ListItem(lines) => split_lines_like(lines, char_limit, UnitKind::ListItem),
-        UnitKind::Quote(lines) => split_lines_like(lines, char_limit, UnitKind::Quote),
+        UnitKind::Paragraph(lines) => {
+            split_lines_like(lines, char_limit, UnitKind::Paragraph, |_| 0)
+        }
+        UnitKind::ListItem(lines) => {
+            split_lines_like(lines, char_limit, UnitKind::ListItem, list_prefix_len)
+        }
+        UnitKind::Quote(lines) => {
+            split_lines_like(lines, char_limit, UnitKind::Quote, quote_prefix_len)
+        }
         UnitKind::Fence { open, body, close } => {
             let overhead = open.chars().count() + close.chars().count() + 2;
             let inner_limit = char_limit.saturating_sub(overhead).max(1);
@@ -2412,6 +2474,28 @@ mod tests {
         for chunk in &chunks {
             assert!(count_blocks(chunk) <= 5);
             assert!(chunk.starts_with("- item "));
+        }
+    }
+
+    #[test]
+    fn oversized_quote_keeps_its_marker_in_every_chunk() {
+        let markdown = format!("> {}", "x".repeat(25));
+        let chunks = split_markdown(&markdown, 10, 500);
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert!(chunk.starts_with("> "), "quote marker lost: {chunk:?}");
+            assert!(chunk.chars().count() <= 10, "chunk too long: {chunk:?}");
+        }
+    }
+
+    #[test]
+    fn oversized_list_item_keeps_its_marker_in_every_chunk() {
+        let markdown = format!("- {}", "x".repeat(25));
+        let chunks = split_markdown(&markdown, 10, 500);
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert!(chunk.starts_with("- "), "list marker lost: {chunk:?}");
+            assert!(chunk.chars().count() <= 10, "chunk too long: {chunk:?}");
         }
     }
 
