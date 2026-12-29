@@ -1020,6 +1020,9 @@ impl TurnState {
             }
             None => self.append_chunks_to_tail(kind, &new_ids),
         }
+        for id in old_ids {
+            self.chunks.remove(&id);
+        }
     }
 
     fn render_chunks(&self, ids: &[u64]) -> String {
@@ -1751,6 +1754,7 @@ mod tests {
 
         state.tool_output("c1", "line one");
         assert_ne!(state.messages[0].chunks, old_chunks);
+        assert!(old_chunks.iter().all(|id| !state.chunks.contains_key(id)));
         assert!(state.messages[0].dirty);
         assert!(state.message_has_pending_tools(&state.messages[0]));
         assert!(state.messages[1].dirty);
