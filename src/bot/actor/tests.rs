@@ -1343,3 +1343,42 @@ fn immediate_controls_do_not_reorder_ordinary_work() {
         RunningAction::BusyRetry
     );
 }
+
+#[test]
+fn fresh_startup_read_failure_is_reported_and_propagated() {
+    smol::block_on(async_compat::Compat::new(async {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let state = handler_state(dir.path());
+        let key = ConversationKey::Telegram {
+            chat_id: 10,
+            message_thread_id: 20,
+        };
+        let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let address = listener.local_addr().expect("loopback address");
+        let server = smol::spawn(async move {
+            let (mut stream, _) = listener.accept().await.expect("accept error message");
+            let request = read_json_request(&mut stream).await;
+            write_json_response(
+                &mut stream,
+                r#"{"ok":true,"result":{"message_id":99,"date":0,"chat":{"id":10,"type":"supergroup","title":"T"}}}"#,
+            )
+            .await
+            .expect("write error response");
+            request
+        });
+        let bot = loopback_client(address);
+        state.store.fail_reads(true);
+        let result = ensure_session(&bot, &state, &key, &BotUpdate::InitializeSession).await;
+        state.store.fail_reads(false);
+        let error = result.expect_err("read failure must propagate");
+        assert!(error.to_string().contains("injected"), "{error}");
+        let request = server.await;
+        let text = request["text"].as_str().expect("error message text");
+        assert!(
+            text.starts_with("<pre>❌ Session error:") && text.contains("injected"),
+            "fresh startup read failure was not reported to the chat: {text}"
+        );
+    }));
+}
