@@ -1199,6 +1199,7 @@ pub(crate) struct TurnPrinter {
     next_edit: Option<Instant>,
     force: bool,
     finish_requested: bool,
+    receiver_closed: bool,
 }
 
 impl TurnPrinter {
@@ -1217,6 +1218,7 @@ impl TurnPrinter {
             next_edit: None,
             force: false,
             finish_requested: false,
+            receiver_closed: false,
         }
     }
 
@@ -1509,8 +1511,19 @@ impl TurnPrinter {
     /// Run the printer until the turn is finished and fully delivered.
     pub(crate) async fn run(mut self, rx: mpsc::Receiver<TurnUpdate>) -> Result<()> {
         loop {
-            while let Ok(update) = rx.try_recv() {
-                self.apply(update);
+            if !self.receiver_closed {
+                loop {
+                    match rx.try_recv() {
+                        Ok(update) => self.apply(update),
+                        Err(mpsc::TryRecvError::Empty) => break,
+                        Err(mpsc::TryRecvError::Closed) => {
+                            self.receiver_closed = true;
+                            self.finish_requested = true;
+                            self.force = true;
+                            break;
+                        }
+                    }
+                }
             }
             if self.finish_requested && !self.state.has_dirty() {
                 return Ok(());
@@ -1535,6 +1548,10 @@ impl TurnPrinter {
                 continue;
             }
             let received = match self.next_wakeup() {
+                Some(deadline) if self.receiver_closed => {
+                    smol::Timer::at(deadline).await;
+                    None
+                }
                 Some(deadline) => {
                     smol::future::or(async { Some(rx.recv().await) }, async {
                         smol::Timer::at(deadline).await;
@@ -1542,11 +1559,13 @@ impl TurnPrinter {
                     })
                     .await
                 }
+                None if self.receiver_closed => None,
                 None => Some(rx.recv().await),
             };
             match received {
                 Some(Ok(update)) => self.apply(update),
                 Some(Err(_)) => {
+                    self.receiver_closed = true;
                     self.finish_requested = true;
                     self.force = true;
                 }
@@ -2143,6 +2162,56 @@ mod tests {
             assert_eq!(*seen.lock().unwrap(), vec!["send", "send", "edit", "delete"]);
             assert!(printer.state.messages[1].chunks.is_empty());
             assert_eq!(printer.state.messages[1].id, None);
+            server.cancel().await;
+        }));
+    }
+
+    #[test]
+    fn closed_receiver_with_rate_limit_yields_to_timer() {
+        smol::block_on(async_compat::Compat::new(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener");
+            let address = listener.local_addr().expect("address");
+            let server = smol::spawn(async move {
+                loop {
+                    let (mut stream, _) = listener.accept().await.expect("connection");
+                    let request = read_raw_request(&mut stream).await;
+                    assert!(request.contains("sendRichMessage"), "{request}");
+                    write_json_response(
+                        &mut stream,
+                        r#"{"ok":false,"description":"Too Many Requests: retry after 1","error_code":429,"parameters":{"retry_after":1}}"#,
+                    )
+                    .await;
+                }
+            });
+
+            let http = reqwest::Client::builder()
+                .no_proxy()
+                .timeout(std::time::Duration::from_secs(1))
+                .build()
+                .expect("HTTP client");
+            let bot = transport::client(http, "token").with_host(format!("http://{address}"));
+            let printer = TurnPrinter::new(bot, 1, None, ToolVerbosity::Summary);
+            let (tx, rx) = mpsc::unbounded();
+            tx.try_send(TurnUpdate::Thinking("hi".to_string()))
+                .expect("enqueue thinking update");
+            tx.try_send(TurnUpdate::Finish {
+                fallback_text: String::new(),
+            })
+            .expect("enqueue finish update");
+            drop(tx);
+
+            let outcome = smol::future::or(
+                async { printer.run(rx).await.map(|_| "printer").ok() },
+                async {
+                    smol::Timer::after(std::time::Duration::from_millis(20)).await;
+                    Some("timer")
+                },
+            )
+            .await;
+
+            assert_eq!(outcome, Some("timer"));
             server.cancel().await;
         }));
     }
