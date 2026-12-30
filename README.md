@@ -15,8 +15,8 @@
 # Install from crates.io
 cargo install tgpi
 
-# Create config
-cp tgpi.toml.example tgpi.toml
+# Download the example config
+curl -fsSL https://raw.githubusercontent.com/kworr/tgpi/master/tgpi.toml.example -o tgpi.toml
 $EDITOR tgpi.toml
 
 # Run
