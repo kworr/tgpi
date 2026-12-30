@@ -141,6 +141,12 @@ pub enum OutboxAction {
         post: PickerPost,
         reply: Reply<()>,
     },
+    ClearPicker {
+        chat: ChatId,
+        thread: Option<ThreadId>,
+        cache: PickerCache,
+        reply: Reply<()>,
+    },
     PostDefaultQuestion {
         post: DefaultQuestionPost,
         reply: Reply<()>,
@@ -493,6 +499,17 @@ async fn execute_action(bot: Client, action: OutboxAction, state: &mut LaneState
                 Err(error) => Err(error),
             };
             send_reply(reply, result, "send picker");
+        }
+        OutboxAction::ClearPicker {
+            chat,
+            thread,
+            cache,
+            reply,
+        } => {
+            if let Some((old_chat, old_message)) = cache.remove_active(chat, thread).await {
+                outbox.delete_message(&bot, old_chat, old_message);
+            }
+            send_reply(reply, Ok(()), "clear picker");
         }
         OutboxAction::PostDefaultQuestion { post, reply } => {
             let DefaultQuestionPost {
@@ -1035,6 +1052,23 @@ impl Outbox {
             .await
     }
 
+    pub async fn clear_picker_await(
+        &self,
+        bot: &Client,
+        chat: ChatId,
+        thread: Option<ThreadId>,
+        cache: PickerCache,
+    ) -> Result<()> {
+        let key = Some(chat);
+        self.request(bot, key, move |reply| OutboxAction::ClearPicker {
+            chat,
+            thread,
+            cache,
+            reply,
+        })
+        .await
+    }
+
     pub async fn post_default_question_await(
         &self,
         bot: &Client,
@@ -1492,6 +1526,100 @@ mod tests {
                 "expired picker message was not deleted"
             );
             assert!(cache.get(10, 99).await.is_none());
+        }));
+    }
+
+    #[test]
+    fn picker_clear_runs_after_a_queued_picker_post() {
+        smol::block_on(Compat::new(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener");
+            let address = listener.local_addr().expect("address");
+            let (started_tx, started_rx) = mpsc::bounded(1);
+            let (release_tx, release_rx) = mpsc::bounded(1);
+            let server = smol::spawn(async move {
+                let (mut stream, _) = listener.accept().await.expect("picker send");
+                let first = read_json_request(&mut stream).await;
+                let _ = started_tx.try_send(());
+                let _ = release_rx.recv().await;
+                write_json_response(
+                    &mut stream,
+                    r#"{"ok":true,"result":{"message_id":99,"date":0,"chat":{"id":10,"type":"supergroup","title":"T"}}}"#,
+                )
+                .await
+                .expect("picker response");
+                let (mut stream, _) = listener.accept().await.expect("picker delete");
+                let second = read_json_request(&mut stream).await;
+                write_json_response(&mut stream, r#"{"ok":true,"result":true}"#)
+                    .await
+                    .expect("delete response");
+                (first, second)
+            });
+
+            let bot = client(address);
+            let outbox = Outbox::default();
+            let cache = PickerCache::with_ttl(Duration::from_millis(100));
+            let markup = crate::bot::keyboard::default_question_keyboard()
+                .expect("inline keyboard markup");
+            let post = PickerPost {
+                chat: 10,
+                thread: Some(20),
+                text: "pick".to_string(),
+                markup,
+                picker: ModelPicker::new(Vec::new(), String::new(), 0, Some(20)),
+                cache: cache.clone(),
+            };
+            let post_outbox = outbox.clone();
+            let post_bot = bot.clone();
+            let post_task = smol::spawn(Compat::new(async move {
+                post_outbox.post_picker_await(&post_bot, post).await
+            }));
+            let started = smol::future::or(
+                async { started_rx.recv().await.is_ok() },
+                async {
+                    smol::Timer::after(Duration::from_secs(5)).await;
+                    false
+                },
+            )
+            .await;
+            assert!(started, "picker send did not start");
+
+            let clear_outbox = outbox.clone();
+            let clear_bot = bot.clone();
+            let clear_cache = cache.clone();
+            let clear_task = smol::spawn(Compat::new(async move {
+                clear_outbox
+                    .clear_picker_await(&clear_bot, 10, Some(20), clear_cache)
+                    .await
+            }));
+            smol::Timer::after(Duration::from_millis(50)).await;
+            let _ = release_tx.try_send(());
+
+            post_task.await.expect("picker post");
+            clear_task.await.expect("picker clear");
+            let (first, second) = smol::future::or(
+                async { Some(server.await) },
+                async {
+                    smol::Timer::after(Duration::from_secs(5)).await;
+                    None
+                },
+            )
+            .await
+            .expect("server did not finish");
+            assert_eq!(first["text"], "pick");
+            assert_eq!(
+                second["message_id"], 99,
+                "clearing the picker did not delete the old picker message"
+            );
+            assert!(
+                cache.get(10, 99).await.is_none(),
+                "queued picker remained active after clear"
+            );
+            assert!(
+                cache.remove_active(10, Some(20)).await.is_none(),
+                "picker clear left an active entry"
+            );
         }));
     }
 

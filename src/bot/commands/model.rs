@@ -817,11 +817,16 @@ async fn post_picker(
         page,
     } = draft;
     if models.is_empty() {
-        if let Some((old_chat, old_message)) =
-            state.picker_cache.remove_active(chat_id, thread_id).await
-        {
-            delete_message_best_effort(state, bot, old_chat, old_message).await;
-        }
+        state
+            .outbox
+            .clear_picker_await(
+                bot,
+                chat_id,
+                thread_id,
+                state.picker_cache.clone(),
+            )
+            .await
+            .stack()?;
         state.outbox.send_in_html(
             bot,
             chat_id,
