@@ -50,7 +50,8 @@ compact_threshold_tokens = 400000
 # backend; currently ignored. Parakeet is not wired yet either.
 # sherpa_onnx_model_dir = "/path/to/sherpa-onnx-model"
 
-# Number of threads used by Sherpa-ONNX. Default: 2.
+# Reserved for the unimplemented Sherpa-ONNX backend; currently ignored.
+# Default: 2.
 sherpa_onnx_num_threads = 2
 
 [status]
