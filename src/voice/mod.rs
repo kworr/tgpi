@@ -37,20 +37,8 @@ impl std::fmt::Display for VoiceBackend {
 pub fn available_backends(config: &TgpiConfig) -> Vec<VoiceBackend> {
     let mut backends = Vec::new();
 
-    // Parakeet CoreML — macOS Apple Silicon only
-    #[cfg(target_os = "macos")]
-    {
-        if which::which("parakeet").is_ok() {
-            backends.push(VoiceBackend::Parakeet);
-        }
-    }
-
-    // Sherpa-ONNX — cross-platform
-    if which::which("sherpa-onnx").is_ok() || config.sherpa_onnx_model_dir.is_some() {
-        backends.push(VoiceBackend::SherpaOnnx);
-    }
-
-    // OpenAI Whisper — cloud, needs API key
+    // Parakeet and Sherpa-ONNX are not implemented yet. Keep them out of
+    // discovery so they cannot shadow the working OpenAI backend.
     if config.openai_api_key.is_some() {
         backends.push(VoiceBackend::OpenAi);
     }
@@ -136,4 +124,47 @@ async fn transcribe_openai(file_path: &Path, api_key: Option<&str>) -> Result<Tr
         backend: VoiceBackend::OpenAi,
         duration_ms: 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn config() -> TgpiConfig {
+        TgpiConfig {
+            telegram_bot_token: String::new(),
+            telegram_allowed_user_ids: Vec::new(),
+            workspace: PathBuf::new(),
+            proxy: None,
+            log_level: String::new(),
+            tool_verbosity: Default::default(),
+            openai_api_key: None,
+            sherpa_onnx_model_dir: None,
+            sherpa_onnx_num_threads: 2,
+            pi_session_path: None,
+            pi_timeout_secs: 30,
+            pi_compact_threshold_tokens: 0,
+            status_enabled: false,
+            status_update_every: 8,
+            status_pin: false,
+            session_retention_days: 365,
+            config_source: crate::config::ConfigSource::Missing,
+        }
+    }
+
+    #[test]
+    fn available_backends_ignores_unimplemented_sherpa_before_openai() {
+        let mut config = config();
+        config.sherpa_onnx_model_dir = Some(PathBuf::from("/tmp/sherpa"));
+        config.openai_api_key = Some("key".to_string());
+        assert_eq!(available_backends(&config), vec![VoiceBackend::OpenAi]);
+    }
+
+    #[test]
+    fn sherpa_config_without_openai_has_no_available_backend() {
+        let mut config = config();
+        config.sherpa_onnx_model_dir = Some(PathBuf::from("/tmp/sherpa"));
+        assert!(available_backends(&config).is_empty());
+    }
 }

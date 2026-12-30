@@ -43,11 +43,11 @@ compact_threshold_tokens = 400000
 
 [voice]
 # OpenAI Whisper API key. When set, the OpenAI backend is available.
+# This is currently the only wired voice transcription backend.
 # openai_api_key = "sk-..."
 
-# Sherpa-ONNX model directory. When set, the Sherpa-ONNX backend is available
-# even if the binary is not on PATH. Parakeet is detected automatically on
-# macOS Apple Silicon; Sherpa-ONNX is also detected when its binary is on PATH.
+# Sherpa-ONNX model directory. Reserved for the unimplemented Sherpa-ONNX
+# backend; currently ignored. Parakeet is not wired yet either.
 # sherpa_onnx_model_dir = "/path/to/sherpa-onnx-model"
 
 # Number of threads used by Sherpa-ONNX. Default: 2.
