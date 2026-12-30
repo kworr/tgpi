@@ -207,6 +207,7 @@ pub enum OutboxAction {
         token: VoiceProgressToken,
         text: String,
         start: bool,
+        terminal: bool,
     },
     EnsureStatus {
         target: StatusRequest,
@@ -281,12 +282,29 @@ impl OutboxAction {
                     chat,
                     token,
                     start: false,
+                    terminal: true,
                     ..
                 },
                 Self::VoiceProgress {
                     chat: old_chat,
                     token: old_token,
                     start: false,
+                    ..
+                },
+            ) => chat == old_chat && token == old_token,
+            (
+                Self::VoiceProgress {
+                    chat,
+                    token,
+                    start: false,
+                    terminal: false,
+                    ..
+                },
+                Self::VoiceProgress {
+                    chat: old_chat,
+                    token: old_token,
+                    start: false,
+                    terminal: false,
                     ..
                 },
             ) => chat == old_chat && token == old_token,
@@ -667,6 +685,7 @@ async fn execute_action(bot: Client, action: OutboxAction, state: &mut LaneState
             token,
             text,
             start,
+            terminal,
         } => {
             if start {
                 let result = run_with_deadline(
@@ -687,18 +706,26 @@ async fn execute_action(bot: Client, action: OutboxAction, state: &mut LaneState
                         warn!("send voice progress timed out");
                     }
                 }
-            } else if let Some(message_id) = state.progress_messages.get(&token).copied() {
-                let result = run_with_deadline(
-                    transport::edit_text(&bot, chat, message_id, &text),
-                    QUIET_EDIT_DEADLINE,
-                )
-                .await;
-                log_quiet(result, "edit voice progress");
             } else {
-                warn!(
-                    "voice progress update without a posted message: token={}",
-                    token.0
-                );
+                let message_id = state.progress_messages.get(&token).copied();
+                if terminal {
+                    // Release the mapping before awaiting the final edit so a
+                    // cosmetic deadline drop cannot leak it.
+                    state.progress_messages.remove(&token);
+                }
+                if let Some(message_id) = message_id {
+                    let result = run_with_deadline(
+                        transport::edit_text(&bot, chat, message_id, &text),
+                        QUIET_EDIT_DEADLINE,
+                    )
+                    .await;
+                    log_quiet(result, "edit voice progress");
+                } else {
+                    warn!(
+                        "voice progress update without a posted message: token={}",
+                        token.0
+                    );
+                }
             }
         }
         OutboxAction::EnsureStatus { target, active } => {
@@ -1343,6 +1370,7 @@ impl Outbox {
                 token,
                 text: text.into(),
                 start: true,
+                terminal: false,
             },
             "voice progress",
         );
@@ -1356,6 +1384,27 @@ impl Outbox {
         token: VoiceProgressToken,
         text: impl Into<String>,
     ) {
+        self.voice_progress_update(bot, chat, token, text.into(), false);
+    }
+
+    pub fn voice_progress_finish(
+        &self,
+        bot: &Client,
+        chat: ChatId,
+        token: VoiceProgressToken,
+        text: impl Into<String>,
+    ) {
+        self.voice_progress_update(bot, chat, token, text.into(), true);
+    }
+
+    fn voice_progress_update(
+        &self,
+        bot: &Client,
+        chat: ChatId,
+        token: VoiceProgressToken,
+        text: String,
+        terminal: bool,
+    ) {
         let key = Some(chat);
         self.enqueue_logged(
             bot,
@@ -1364,8 +1413,9 @@ impl Outbox {
                 chat,
                 thread: None,
                 token,
-                text: text.into(),
+                text,
                 start: false,
+                terminal,
             },
             "voice progress update",
         );
@@ -1837,6 +1887,68 @@ mod tests {
                 requests.iter().all(|request| request["text"] != "ignored C"),
                 "edit after a failed start posted a request"
             );
+        }));
+    }
+
+    #[test]
+    fn voice_progress_finish_releases_mapping() {
+        smol::block_on(Compat::new(async {
+            let listener = smol::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("listener");
+            let address = listener.local_addr().expect("address");
+            let server = smol::spawn(async move {
+                let mut requests = Vec::new();
+                for _ in 0..2 {
+                    let (mut stream, _) = listener.accept().await.expect("voice request");
+                    let request = read_json_request(&mut stream).await;
+                    let message_id = request
+                        .get("message_id")
+                        .and_then(|id| id.as_i64())
+                        .unwrap_or(101);
+                    let response = format!(
+                        r#"{{"ok":true,"result":{{"message_id":{message_id},"date":0,"chat":{{"id":10,"type":"supergroup","title":"T"}}}}}}"#
+                    );
+                    write_json_response(&mut stream, &response)
+                        .await
+                        .expect("write voice response");
+                    requests.push(request);
+                }
+                let late = smol::future::or(
+                    async {
+                        let (mut stream, _) =
+                            listener.accept().await.expect("late voice request");
+                        Some(read_json_request(&mut stream).await)
+                    },
+                    async {
+                        smol::Timer::after(Duration::from_millis(200)).await;
+                        None
+                    },
+                )
+                .await;
+                (requests, late)
+            });
+
+            let bot = client(address);
+            let outbox = Outbox::default();
+            let token = outbox.voice_progress_start(&bot, 10, Some(20), "start");
+            outbox.voice_progress_finish(&bot, 10, token, "done");
+            outbox.voice_progress_edit(&bot, 10, token, "late edit");
+
+            let (requests, late) = smol::future::or(
+                async { Some(server.await) },
+                async {
+                    smol::Timer::after(Duration::from_secs(5)).await;
+                    None
+                },
+            )
+            .await
+            .expect("voice progress requests did not finish");
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0]["text"], "start");
+            assert_eq!(requests[1]["text"], "done");
+            assert_eq!(requests[1]["message_id"], 101);
+            assert!(late.is_none(), "edit after finish sent a request: {late:?}");
         }));
     }
 

@@ -199,7 +199,7 @@ pub async fn voice_handler(
     } else {
         state
             .outbox
-            .voice_progress_edit(bot, chat_id, progress, "❌ No voice data found.");
+            .voice_progress_finish(bot, chat_id, progress, "❌ No voice data found.");
         return Ok(());
     };
 
@@ -215,7 +215,7 @@ pub async fn voice_handler(
             );
             state
                 .outbox
-                .voice_progress_edit(bot, chat_id, progress, text.clone());
+                .voice_progress_finish(bot, chat_id, progress, text.clone());
             error!("{text}");
             return Ok(());
         }
@@ -224,7 +224,7 @@ pub async fn voice_handler(
         let text = format!("❌ File write failed: {e}");
         state
             .outbox
-            .voice_progress_edit(bot, chat_id, progress, text.clone());
+            .voice_progress_finish(bot, chat_id, progress, text.clone());
         error!("{text}");
         return Ok(());
     }
@@ -247,7 +247,7 @@ pub async fn voice_handler(
             } else {
                 transcript.text.clone()
             };
-            state.outbox.voice_progress_edit(
+            state.outbox.voice_progress_finish(
                 bot,
                 chat_id,
                 progress,
@@ -268,7 +268,7 @@ pub async fn voice_handler(
             let text = format!("❌ Transcription failed: {e}");
             state
                 .outbox
-                .voice_progress_edit(bot, chat_id, progress, text.clone());
+                .voice_progress_finish(bot, chat_id, progress, text.clone());
             error!("{text}");
         }
     }
