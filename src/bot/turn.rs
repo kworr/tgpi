@@ -563,6 +563,41 @@ fn list_prefix_len(line: &str) -> usize {
         .count()
 }
 
+const MAX_CONTINUATION_PREFIX_CHARS: usize = 16;
+
+fn compact_continuation_prefix(prefix: &str, char_limit: usize) -> String {
+    let max_chars = (char_limit / 4).clamp(1, MAX_CONTINUATION_PREFIX_CHARS);
+    if prefix.contains('>') {
+        let markers = prefix.chars().filter(|ch| *ch == '>').count().max(1);
+        let max_markers = max_chars.saturating_sub(1).max(1);
+        let marker = ">".repeat(markers.min(max_markers));
+        if marker.chars().count() < max_chars {
+            return format!("{marker} ");
+        }
+        return marker;
+    }
+    let trimmed = prefix.trim_start_matches([' ', '\t']);
+    for marker in ["- ", "* ", "+ "] {
+        if trimmed.starts_with(marker) {
+            return marker.to_string();
+        }
+    }
+    let digits = trimmed.chars().take_while(|ch| ch.is_ascii_digit()).count();
+    if digits > 0 && trimmed[digits..].starts_with(". ") {
+        let digits_str = &trimmed[..digits];
+        let marker = format!("{digits_str}. ");
+        if marker.chars().count() <= max_chars {
+            return marker;
+        }
+        return "1.".chars().take(max_chars).collect();
+    }
+    let spaces = prefix.chars().take_while(|ch| *ch == ' ' || *ch == '\t').count();
+    if spaces > 0 {
+        return " ".repeat(spaces.min(max_chars));
+    }
+    prefix.chars().take(max_chars).collect()
+}
+
 fn split_line_preserving_prefix<F>(
     line: &str,
     char_limit: usize,
@@ -580,11 +615,34 @@ where
     }
     let prefix: String = line.chars().take(prefix_chars).collect();
     let content: String = line.chars().skip(prefix_chars).collect();
-    let budget = char_limit - prefix_chars;
-    hard_split_chars(&content, budget)
-        .into_iter()
-        .map(|piece| format!("{prefix}{piece}"))
-        .collect()
+    let max_repeated_prefix = (char_limit / 4).max(1);
+    if prefix_chars <= max_repeated_prefix {
+        let budget = char_limit - prefix_chars;
+        return hard_split_chars(&content, budget)
+            .into_iter()
+            .map(|piece| format!("{prefix}{piece}"))
+            .collect();
+    }
+    let continuation = compact_continuation_prefix(&prefix, char_limit);
+    let continuation_chars = continuation.chars().count();
+    if continuation_chars == 0 || continuation_chars >= char_limit {
+        return hard_split_chars(line, char_limit);
+    }
+    let first_budget = char_limit - prefix_chars;
+    let content_chars: Vec<char> = content.chars().collect();
+    let first_end = first_budget.min(content_chars.len());
+    let first_piece: String = content_chars[..first_end].iter().collect();
+    let mut chunks = vec![format!("{prefix}{first_piece}")];
+    if first_end < content_chars.len() {
+        let rest: String = content_chars[first_end..].iter().collect();
+        let budget = char_limit - continuation_chars;
+        chunks.extend(
+            hard_split_chars(&rest, budget)
+                .into_iter()
+                .map(|piece| format!("{continuation}{piece}")),
+        );
+    }
+    chunks
 }
 
 fn max_marker_run(line: &str, marker: char) -> usize {
@@ -2576,6 +2634,57 @@ mod tests {
             assert!(chunk.starts_with("> "), "quote marker lost: {chunk:?}");
             assert!(chunk.chars().count() <= 10, "chunk too long: {chunk:?}");
         }
+    }
+
+    #[test]
+    fn oversized_quote_whitespace_prefix_does_not_blow_up_chunks() {
+        let line = format!(">{}{}", " ".repeat(32_766), "x".repeat(256));
+        let chunks = split_markdown(&line, 32_768, 500);
+        assert_eq!(chunks.len(), 2);
+        assert!(
+            chunks.iter().all(|chunk| chunk.chars().count() <= 32_768),
+            "chunk over limit"
+        );
+        assert!(chunks[0].chars().count() == 32_768);
+        assert!(
+            chunks[1].starts_with("> "),
+            "continuation lost quote marker: {:?}",
+            chunks[1]
+        );
+        let total: usize = chunks.iter().map(|chunk| chunk.chars().count()).sum();
+        assert!(total <= line.chars().count() + 16, "total chars {total}");
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|chunk| chunk.chars().filter(|ch| *ch == 'x').count())
+                .sum::<usize>(),
+            256
+        );
+    }
+
+    #[test]
+    fn oversized_list_indent_prefix_does_not_blow_up_chunks() {
+        let line = format!("{}- {}", " ".repeat(32_765), "x".repeat(256));
+        let chunks = split_markdown(&line, 32_768, 500);
+        assert_eq!(chunks.len(), 2);
+        assert!(
+            chunks.iter().all(|chunk| chunk.chars().count() <= 32_768),
+            "chunk over limit"
+        );
+        assert!(
+            chunks[1].starts_with("- "),
+            "continuation lost list marker: {:?}",
+            chunks[1]
+        );
+        let total: usize = chunks.iter().map(|chunk| chunk.chars().count()).sum();
+        assert!(total <= line.chars().count() + 16, "total chars {total}");
+        assert_eq!(
+            chunks
+                .iter()
+                .map(|chunk| chunk.chars().filter(|ch| *ch == 'x').count())
+                .sum::<usize>(),
+            256
+        );
     }
 
     #[test]
