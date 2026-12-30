@@ -74,8 +74,19 @@ pub struct RefreshGuard {
 }
 
 impl RefreshGuard {
+    /// Clear the refresh marker and disarm only after it is removed.
+    ///
+    /// If this future is cancelled while waiting for the cache mutex, the
+    /// still-armed guard's `Drop` schedules the cleanup instead.
+    pub async fn cancel(mut self) {
+        self.cache
+            .cancel_refresh(self.chat_id, self.message_id, self.generation)
+            .await;
+        self.disarm();
+    }
+
     /// Prevent the drop cleanup from clearing a later refresh.
-    pub fn disarm(&mut self) {
+    fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -457,6 +468,36 @@ mod tests {
                 assert!(
                     Instant::now() < deadline,
                     "dropped refresh guard left the marker set"
+                );
+                smol::Timer::after(Duration::from_millis(10)).await;
+            }
+        });
+    }
+
+    #[test]
+    fn cancelled_guard_cancel_clears_marker_after_mutex_release() {
+        smol::block_on(async {
+            let cache = PickerCache::default();
+            cache.insert(1, 10, None, ModelPicker::default()).await;
+            let token = match cache.begin_refresh(1, 10, 0).await {
+                RefreshStart::Started { generation } => generation,
+                other => panic!("unexpected refresh start: {other:?}"),
+            };
+            let guard = cache.refresh_guard(1, 10, token);
+            let held = cache.inner.lock().await;
+            let task = smol::spawn(guard.cancel());
+            smol::Timer::after(Duration::from_millis(50)).await;
+            task.cancel().await;
+            drop(held);
+
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if !cache.get(1, 10).await.unwrap().refreshing {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "cancelled refresh guard left the marker set"
                 );
                 smol::Timer::after(Duration::from_millis(10)).await;
             }

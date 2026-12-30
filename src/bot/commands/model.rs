@@ -498,7 +498,7 @@ async fn refresh_picker(
         }
     };
     drop(operation);
-    let mut refresh_guard =
+    let refresh_guard =
         state
             .picker_cache
             .refresh_guard(context.chat_id, context.message_id, token);
@@ -508,11 +508,7 @@ async fn refresh_picker(
         Ok(models) => models,
         Err(e) => {
             let operation = state.picker_cache.lock_operation().await;
-            refresh_guard.disarm();
-            state
-                .picker_cache
-                .cancel_refresh(context.chat_id, context.message_id, token)
-                .await;
+            refresh_guard.cancel().await;
             drop(operation);
             answer(state, bot, query, &format!("❌ Could not refresh models: {e}"))
                 .await
@@ -564,11 +560,7 @@ async fn refresh_picker(
             Ok(())
         }
         Err(e) => {
-            refresh_guard.disarm();
-            state
-                .picker_cache
-                .cancel_refresh(context.chat_id, context.message_id, token)
-                .await;
+            refresh_guard.cancel().await;
             drop(operation);
             answer(state, bot, query, &format!("❌ Could not create picker: {e}"))
                 .await
