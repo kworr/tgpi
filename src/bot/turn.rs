@@ -688,10 +688,11 @@ fn safe_fence_delimiters(open: &str, body: &[String], close: &str) -> (String, S
     let open_trimmed = open.trim_start();
     let open_indent = &open[..open.len() - open_trimmed.len()];
     let info = open_trimmed.trim_start_matches(original_marker);
+    let separator = if info.starts_with(marker) { " " } else { "" };
     let close_trimmed = close.trim_start();
     let close_indent = &close[..close.len() - close_trimmed.len()];
     (
-        format!("{open_indent}{fence}{info}"),
+        format!("{open_indent}{fence}{separator}{info}"),
         format!("{close_indent}{fence}"),
     )
 }
@@ -2619,6 +2620,34 @@ mod tests {
                     .map(|chunk| chunk.chars().filter(|ch| *ch == '~').count())
                     .sum::<usize>(),
                 run
+            );
+        }
+    }
+
+    #[test]
+    fn fence_split_separates_info_string_from_switched_marker() {
+        let markdown = format!("```~~~\n{}```\n```", "x".repeat(32_760));
+        let chunks = split_markdown(&markdown, RICH_CHAR_LIMIT, RICH_BLOCK_LIMIT);
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert!(
+                chunk.chars().count() <= RICH_CHAR_LIMIT,
+                "chunk too long: {chunk:?}"
+            );
+            let lines: Vec<&str> = chunk.lines().collect();
+            let (marker, count) = lines
+                .first()
+                .and_then(|line| is_fence_line(line))
+                .expect("chunk has an opening fence");
+            assert_eq!(
+                lines.last().and_then(|line| is_fence_line(line)),
+                Some((marker, count)),
+                "closing fence mismatch: {chunk:?}"
+            );
+            assert!(
+                lines[0].starts_with(&format!("{} ~~~", marker.to_string().repeat(count))),
+                "info string extended the fence marker: {:?}",
+                lines[0]
             );
         }
     }
