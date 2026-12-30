@@ -746,7 +746,10 @@ fn split_unit(unit: &Unit, char_limit: usize, block_limit: usize) -> Vec<Unit> {
         UnitKind::Fence { open, body, close } => {
             let (open, close) = safe_fence_delimiters(open, body, close);
             let overhead = open.chars().count() + close.chars().count() + 2;
-            let inner_limit = char_limit.saturating_sub(overhead).max(1);
+            if overhead > char_limit / 2 {
+                return split_lines_like(body, char_limit, UnitKind::Paragraph, |_| 0);
+            }
+            let inner_limit = char_limit - overhead;
             let mut pieces = Vec::new();
             for line in body {
                 if line.chars().count() > inner_limit {
@@ -2582,6 +2585,41 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn fence_with_oversized_delimiters_falls_back_to_bounded_chunks() {
+        for run in [16_380usize, 16_382] {
+            let markdown = format!("```\nx{}{}\n```", "`".repeat(run), "~".repeat(run));
+            let chunks = split_markdown(&markdown, RICH_CHAR_LIMIT, RICH_BLOCK_LIMIT);
+            assert!(!chunks.is_empty());
+            assert!(
+                chunks
+                    .iter()
+                    .all(|chunk| chunk.chars().count() <= RICH_CHAR_LIMIT),
+                "chunk over limit for run {run}"
+            );
+            let total: usize = chunks.iter().map(|chunk| chunk.chars().count()).sum();
+            assert!(
+                total <= markdown.chars().count(),
+                "oversized fence grew for run {run}: {total} > {}",
+                markdown.chars().count()
+            );
+            assert_eq!(
+                chunks
+                    .iter()
+                    .map(|chunk| chunk.chars().filter(|ch| *ch == '`').count())
+                    .sum::<usize>(),
+                run
+            );
+            assert_eq!(
+                chunks
+                    .iter()
+                    .map(|chunk| chunk.chars().filter(|ch| *ch == '~').count())
+                    .sum::<usize>(),
+                run
+            );
         }
     }
 
