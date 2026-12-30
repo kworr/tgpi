@@ -183,14 +183,31 @@ impl EventMapper {
         Some(PiEvent::TurnEnd { text })
     }
 
-    pub(super) fn into_result(self) -> Result<PromptResponse> {
-        if let Some(message) = self.stream_error {
-            return Err(pi_session(message));
+    pub(super) fn drain_tool_outputs(&mut self) -> Vec<PiEvent> {
+        self.tool_outputs
+            .drain_pending()
+            .into_iter()
+            .map(|(tool_call_id, output)| PiEvent::ToolOutput {
+                tool_call_id,
+                output,
+                is_error: false,
+            })
+            .collect()
+    }
+
+    pub(super) fn finish_result(&self) -> Result<PromptResponse> {
+        if let Some(message) = &self.stream_error {
+            return Err(pi_session(message.clone()));
         }
         Ok(PromptResponse {
-            text: self.last_answer,
+            text: self.last_answer.clone(),
             tool_calls: Vec::new(),
         })
+    }
+
+    #[cfg(test)]
+    pub(super) fn into_result(self) -> Result<PromptResponse> {
+        self.finish_result()
     }
 }
 

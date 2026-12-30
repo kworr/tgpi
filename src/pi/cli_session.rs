@@ -308,6 +308,17 @@ impl ToolOutputTracker {
         }
         output
     }
+
+    pub(crate) fn drain_pending(&mut self) -> Vec<(String, String)> {
+        let outputs = std::mem::take(&mut self.outputs);
+        let mut pending: Vec<(String, String)> = outputs
+            .into_iter()
+            .filter(|(_, state)| state.sent < state.streamed.len())
+            .map(|(id, state)| (id, state.streamed[state.sent..].to_string()))
+            .collect();
+        pending.sort_by(|left, right| left.0.cmp(&right.0));
+        pending
+    }
 }
 
 /// Information about an available AI model.
@@ -487,6 +498,7 @@ impl CliSession {
 
         // One turn may take long when it builds or tests; the limit is configurable.
         let timeout_secs = self.config.pi_timeout_secs;
+        let mut tool_outputs = ToolOutputTracker::default();
         let work = async {
             // Read JSON events line by line
             let mut accumulated_text = String::new();
@@ -494,7 +506,6 @@ impl CliSession {
             // deltas put the answer only here, and the answer must not be lost.
             let mut final_text: Option<String> = None;
             let mut turn = TurnBuffer::default();
-            let mut tool_outputs = ToolOutputTracker::default();
             let mut stream_error: Option<String> = None;
             let mut tokens_in: u64 = 0;
             let mut tokens_out: u64 = 0;
@@ -725,12 +736,29 @@ impl CliSession {
                 }
             }
         };
+        let flush_result: Result<()> = if result.is_err() {
+            async {
+                for (tool_call_id, output) in tool_outputs.drain_pending() {
+                    send_event(tx, PiEvent::ToolOutput {
+                        tool_call_id,
+                        output,
+                        is_error: false,
+                    })
+                    .await?;
+                }
+                Ok(())
+            }
+            .await
+        } else {
+            Ok(())
+        };
         if result.is_err()
             && self.running_child.lock().await.is_some()
             && let Err(error) = self.abort().await
         {
             warn!("failed to clean up pi after turn error: {error}");
         }
+        flush_result?;
         result
     }
 }
@@ -1005,6 +1033,25 @@ mod tests {
             tracker.finish("call", Some("line\npart2\n")).as_deref(),
             Some("part2\n")
         );
+    }
+
+    #[test]
+    fn tracker_drain_pending_flushes_unfinished_fragments_and_clears() {
+        let mut tracker = ToolOutputTracker::default();
+        assert_eq!(
+            tracker.update("b", "done\nb-tail").as_deref(),
+            Some("done\n")
+        );
+        assert_eq!(tracker.update("a", "a-tail"), None);
+        assert_eq!(tracker.update("full", "complete\n").as_deref(), Some("complete\n"));
+        assert_eq!(
+            tracker.drain_pending(),
+            vec![
+                ("a".to_string(), "a-tail".to_string()),
+                ("b".to_string(), "b-tail".to_string())
+            ]
+        );
+        assert!(tracker.drain_pending().is_empty());
     }
 
     #[test]

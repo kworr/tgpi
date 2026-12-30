@@ -196,7 +196,7 @@ impl RpcSession {
                 while let Ok(record) = records.try_recv() {
                     send_mapped(&mut mapper, record, tx).await?;
                 }
-                return mapper.into_result();
+                return mapper.finish_result();
             }
 
             loop {
@@ -211,7 +211,7 @@ impl RpcSession {
                             if let Some(event) = mapper.finish() {
                                 send_event(tx, event).await?;
                             }
-                            return mapper.into_result();
+                            return mapper.finish_result();
                         }
                     }
                     Err(_) => {
@@ -229,13 +229,25 @@ impl RpcSession {
         .await;
         match result {
             Some(Ok(response)) => Ok(response),
-            Some(Err(error)) => self.fail_turn(error).await,
+            Some(Err(error)) => {
+                let flush = flush_tool_outputs(&mut mapper, tx).await;
+                let failure = self.fail_turn(error).await;
+                match flush {
+                    Ok(()) => failure,
+                    Err(flush_error) => Err(flush_error),
+                }
+            }
             None => {
-                self.fail_turn(pi_process(format!(
+                let error = pi_process(format!(
                     "pi RPC turn timed out after {}s",
                     timeout.as_secs_f64()
-                )))
-                .await
+                ));
+                let flush = flush_tool_outputs(&mut mapper, tx).await;
+                let failure = self.fail_turn(error).await;
+                match flush {
+                    Ok(()) => failure,
+                    Err(flush_error) => Err(flush_error),
+                }
             }
         }
     }
@@ -269,6 +281,16 @@ async fn send_mapped(
     tx: &mpsc::Sender<PiEvent>,
 ) -> Result<()> {
     for event in mapper.map(record)? {
+        send_event(tx, event).await?;
+    }
+    Ok(())
+}
+
+async fn flush_tool_outputs(
+    mapper: &mut EventMapper,
+    tx: &mpsc::Sender<PiEvent>,
+) -> Result<()> {
+    for event in mapper.drain_tool_outputs() {
         send_event(tx, event).await?;
     }
     Ok(())
@@ -632,6 +654,26 @@ mod tests {
             }))
             .expect("steered user message");
         assert!(matches!(&steered[..], [PiEvent::Steer]));
+    }
+
+    #[test]
+    fn mapper_drain_tool_outputs_emits_pending_fragments() {
+        let mut mapper = EventMapper::default();
+        let update = mapper
+            .map(json!({
+                "type": "tool_execution_update",
+                "toolCallId": "call-1",
+                "partialResult": {"content": [{"type": "text", "text": "fatal diagnostic"}]}
+            }))
+            .expect("tool update");
+        assert!(update.is_empty());
+        let drained = mapper.drain_tool_outputs();
+        assert!(matches!(
+            &drained[..],
+            [PiEvent::ToolOutput { tool_call_id, output, is_error: false }]
+                if tool_call_id == "call-1" && output == "fatal diagnostic"
+        ));
+        assert!(mapper.drain_tool_outputs().is_empty());
     }
 
     #[test]

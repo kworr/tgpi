@@ -137,6 +137,47 @@ fn turn_timeout_kills_and_reaps_own_child() {
 }
 
 #[test]
+fn timeout_flushes_pending_tool_output() {
+    smol::block_on(async {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let session = test_session(dir.path());
+        let program = dir.path().join("pending-tool.sh");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"tool_execution_update\",\"toolCallId\":\"call-1\",\"partialResult\":{\"content\":[{\"type\":\"text\",\"text\":\"fatal diagnostic\"}]}}'\nsleep 30\n",
+        )
+        .expect("write pending tool script");
+        let mut permissions = std::fs::metadata(&program)
+            .expect("script metadata")
+            .permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        std::fs::set_permissions(&program, permissions).expect("make script executable");
+        let (tx, rx) = mpsc::bounded(256);
+        let prompt = session.execute_streaming_with_program(&program, Vec::new(), &tx);
+        let result = smol::future::or(async { Some(prompt.await) }, async {
+            smol::Timer::after(Duration::from_secs(3)).await;
+            None
+        })
+        .await;
+        cleanup_child(&session).await;
+        let error = result
+            .expect("turn timeout remained blocked")
+            .expect_err("sleeping fake pi should time out");
+        assert!(error.to_string().contains("timed out after 1s"), "{error}");
+        let event = rx
+            .try_recv()
+            .expect("pending tool output was not flushed before timeout");
+        assert!(
+            matches!(
+                event,
+                PiEvent::ToolOutput { ref output, .. } if output == "fatal diagnostic"
+            ),
+            "unexpected event: {event:?}"
+        );
+    });
+}
+
+#[test]
 fn child_wait_kills_own_child_after_eof_grace() {
     smol::block_on(async {
         let dir = tempfile::TempDir::new().expect("temp dir");
