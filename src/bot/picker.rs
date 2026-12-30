@@ -350,6 +350,8 @@ impl Default for PickerCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
+    use std::task::{Context, Waker};
 
     fn model(name: &str) -> ModelInfo {
         ModelInfo {
@@ -485,9 +487,13 @@ mod tests {
             };
             let guard = cache.refresh_guard(1, 10, token);
             let held = cache.inner.lock().await;
-            let task = smol::spawn(guard.cancel());
-            smol::Timer::after(Duration::from_millis(50)).await;
-            task.cancel().await;
+            let mut cancel = Box::pin(guard.cancel());
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(
+                cancel.as_mut().poll(&mut context).is_pending(),
+                "cancel future did not wait for the cache mutex"
+            );
+            drop(cancel);
             drop(held);
 
             let deadline = Instant::now() + Duration::from_secs(2);
