@@ -748,7 +748,17 @@ fn split_unit(unit: &Unit, char_limit: usize, block_limit: usize) -> Vec<Unit> {
             let (open, close) = safe_fence_delimiters(open, body, close);
             let overhead = open.chars().count() + close.chars().count() + 2;
             if overhead > char_limit / 2 {
-                return split_lines_like(body, char_limit, UnitKind::Paragraph, |_| 0);
+                let mut units = Vec::new();
+                for unit in parse_units(body) {
+                    let chars = render_unit(&unit).chars().count();
+                    let blocks = unit_blocks(&unit);
+                    if chars > char_limit || blocks > block_limit {
+                        units.extend(split_unit(&unit, char_limit, block_limit));
+                    } else {
+                        units.push(unit);
+                    }
+                }
+                return units;
             }
             let inner_limit = char_limit - overhead;
             let mut pieces = Vec::new();
@@ -2587,6 +2597,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn fence_fallback_respects_block_limit_for_markdown_body() {
+        let markdown = format!(
+            "```\n{}\nx{}{}{}\n```",
+            vec!["- x"; 600].join("\n"),
+            "`".repeat(8191),
+            "~".repeat(8191),
+            "x".repeat(17000),
+        );
+        let chunks = split_markdown(&markdown, RICH_CHAR_LIMIT, RICH_BLOCK_LIMIT);
+        assert!(chunks.len() > 1);
+        for chunk in &chunks {
+            assert!(
+                chunk.chars().count() <= RICH_CHAR_LIMIT,
+                "chunk too long: {}",
+                chunk.chars().count()
+            );
+            let blocks = count_blocks(chunk);
+            assert!(
+                blocks <= RICH_BLOCK_LIMIT,
+                "chunk has {blocks} blocks (limit {RICH_BLOCK_LIMIT})"
+            );
+        }
+        let items = chunks
+            .iter()
+            .map(|chunk| chunk.lines().filter(|line| *line == "- x").count())
+            .sum::<usize>();
+        assert_eq!(items, 600);
+        let backticks: usize = chunks
+            .iter()
+            .map(|chunk| chunk.chars().filter(|ch| *ch == '`').count())
+            .sum();
+        let tildes: usize = chunks
+            .iter()
+            .map(|chunk| chunk.chars().filter(|ch| *ch == '~').count())
+            .sum();
+        assert_eq!(backticks, 8191);
+        assert_eq!(tildes, 8191);
     }
 
     #[test]
