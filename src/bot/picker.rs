@@ -70,10 +70,21 @@ pub struct RefreshGuard {
     chat_id: ChatId,
     message_id: MessageId,
     generation: u64,
+    armed: bool,
+}
+
+impl RefreshGuard {
+    /// Prevent the drop cleanup from clearing a later refresh.
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
 }
 
 impl Drop for RefreshGuard {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         let cache = self.cache.clone();
         let chat_id = self.chat_id;
         let message_id = self.message_id;
@@ -263,6 +274,7 @@ impl PickerCache {
             chat_id,
             message_id,
             generation,
+            armed: true,
         }
     }
 
@@ -448,6 +460,33 @@ mod tests {
                 );
                 smol::Timer::after(Duration::from_millis(10)).await;
             }
+        });
+    }
+
+    #[test]
+    fn disarmed_refresh_guard_does_not_clear_a_retry() {
+        smol::block_on(async {
+            let cache = PickerCache::default();
+            cache.insert(1, 10, None, ModelPicker::default()).await;
+            let old_token = match cache.begin_refresh(1, 10, 0).await {
+                RefreshStart::Started { generation } => generation,
+                other => panic!("unexpected refresh start: {other:?}"),
+            };
+            let mut guard = cache.refresh_guard(1, 10, old_token);
+            guard.disarm();
+            cache.cancel_refresh(1, 10, old_token).await;
+            let new_token = match cache.begin_refresh(1, 10, old_token).await {
+                RefreshStart::Started { generation } => generation,
+                other => panic!("unexpected retry start: {other:?}"),
+            };
+            assert_eq!(old_token, new_token);
+            drop(guard);
+            smol::Timer::after(Duration::from_millis(50)).await;
+            assert!(
+                cache.get(1, 10).await.unwrap().refreshing,
+                "disarmed guard cleared the retry refresh marker"
+            );
+            cache.cancel_refresh(1, 10, new_token).await;
         });
     }
 
