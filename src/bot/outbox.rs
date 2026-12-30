@@ -1609,7 +1609,7 @@ mod tests {
 
             let bot = client(address);
             let outbox = Outbox::default();
-            let cache = PickerCache::with_ttl(Duration::from_millis(100));
+            let cache = PickerCache::with_ttl(Duration::from_secs(60));
             let markup = crate::bot::keyboard::default_question_keyboard()
                 .expect("inline keyboard markup");
             let post = PickerPost {
