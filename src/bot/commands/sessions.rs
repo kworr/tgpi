@@ -1,25 +1,47 @@
-use teloxide::prelude::*;
-use crate::bot::handler::HandlerState;
+use tgbot::api::Client;
+use tgbot::types::Message;
 
-/// /new — Create a new Pi session for this chat
-pub async fn cmd_new(bot: Bot, msg: Message, state: HandlerState) -> ResponseResult<()> {
-    let key = crate::bot::state::chat_key(msg.chat.id.0, msg.thread_id.clone());
+use crate::bot::handler::HandlerState;
+use crate::bot::outbox::StatusRequest;
+use crate::bot::tg;
+
+/// /clear — Create a fresh Pi session for the current forum topic.
+pub async fn cmd_clear(
+    bot: &Client,
+    msg: &Message,
+    state: &HandlerState,
+) -> crate::error::Result<()> {
+    let key = crate::bot::state::chat_key(tg::chat_id(msg), state.thread_id(msg));
     let ctx = crate::bot::state::chat_key_to_context(&key);
 
-    state.sessions.remove(&ctx).await;
-    match state.sessions.get_or_create(&ctx).await {
+    match state.sessions.create_new(&ctx).await {
         Ok(session) => {
             let info = session.info();
-            bot.send_message(
-                msg.chat.id,
-                format!("✅ New session created.\nWorkspace: <code>{}</code>", info.workspace.display()),
-            )
-            .parse_mode(teloxide::types::ParseMode::Html)
-            .await?;
+            // The new session replaces the old status message: /clear posts the fresh
+            // status line itself instead of a separate "New Session created" reply.
+            state.outbox.reset_status(
+                bot,
+                StatusRequest::new(
+                    &state.config,
+                    &state.store,
+                    &key,
+                    tg::chat_id(msg),
+                    state.thread_id(msg),
+                    &info.session_path,
+                ),
+                format!(
+                    "✅ New session created.\nWorkspace: <code>{}</code>",
+                    info.workspace.display()
+                ),
+            );
         }
         Err(e) => {
-            bot.send_message(msg.chat.id, format!("❌ Failed to create session: {e}"))
-                .await?;
+            state.outbox.send_error(
+                bot,
+                tg::chat_id(msg),
+                state.thread_id(msg),
+                format!("❌ Failed to create session: {e}"),
+            );
         }
     }
 
@@ -27,11 +49,20 @@ pub async fn cmd_new(bot: Bot, msg: Message, state: HandlerState) -> ResponseRes
 }
 
 /// /sessions — List all sessions
-pub async fn cmd_sessions(bot: Bot, msg: Message, state: HandlerState) -> ResponseResult<()> {
+pub async fn cmd_sessions(
+    bot: &Client,
+    msg: &Message,
+    state: &HandlerState,
+) -> crate::error::Result<()> {
     let sessions = state.sessions.list().await;
 
     if sessions.is_empty() {
-        bot.send_message(msg.chat.id, "No active sessions.").await?;
+        state.outbox.send_in(
+            bot,
+            tg::chat_id(msg),
+            state.thread_id(msg),
+            "No active sessions.",
+        );
         return Ok(());
     }
 
@@ -45,22 +76,34 @@ pub async fn cmd_sessions(bot: Bot, msg: Message, state: HandlerState) -> Respon
         ));
     }
 
-    bot.send_message(msg.chat.id, text)
-        .parse_mode(teloxide::types::ParseMode::Html)
-        .await?;
+    state.outbox.send_in_html(
+        bot,
+        tg::chat_id(msg),
+        state.thread_id(msg),
+        text,
+    );
 
     Ok(())
 }
 
 /// /handback — Resume session in terminal
-pub async fn cmd_handback(bot: Bot, msg: Message, state: HandlerState) -> ResponseResult<()> {
-    let key = crate::bot::state::chat_key(msg.chat.id.0, msg.thread_id.clone());
+pub async fn cmd_handback(
+    bot: &Client,
+    msg: &Message,
+    state: &HandlerState,
+) -> crate::error::Result<()> {
+    let key = crate::bot::state::chat_key(tg::chat_id(msg), state.thread_id(msg));
     let ctx = crate::bot::state::chat_key_to_context(&key);
 
     let session = match state.sessions.get_or_create(&ctx).await {
         Ok(s) => s,
         Err(e) => {
-            bot.send_message(msg.chat.id, format!("❌ Session error: {e}")).await?;
+            state.outbox.send_error(
+                bot,
+                tg::chat_id(msg),
+                state.thread_id(msg),
+                format!("❌ Session error: {e}"),
+            );
             return Ok(());
         }
     };
@@ -74,9 +117,12 @@ pub async fn cmd_handback(bot: Bot, msg: Message, state: HandlerState) -> Respon
         info.session_path.display(),
     );
 
-    bot.send_message(msg.chat.id, text)
-        .parse_mode(teloxide::types::ParseMode::Html)
-        .await?;
+    state.outbox.send_in_html(
+        bot,
+        tg::chat_id(msg),
+        state.thread_id(msg),
+        text,
+    );
 
     Ok(())
 }

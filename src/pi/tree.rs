@@ -1,9 +1,11 @@
+use stacked_errors::StackableErr;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use log::warn;
 use serde::Deserialize;
 
-use crate::error::{Result, TelePiError};
+use crate::error::Result;
 
 /// A single entry from a session JSONL file.
 #[derive(Debug, Clone, Deserialize)]
@@ -15,6 +17,10 @@ pub struct SessionEntry {
     pub parent_id: Option<String>,
     pub timestamp: Option<String>,
     pub message: Option<EntryMessage>,
+    /// `custom_message` content: a string or a list of content blocks.
+    pub content: Option<serde_json::Value>,
+    #[serde(rename = "customType")]
+    pub custom_type: Option<String>,
     #[serde(rename = "modelId")]
     pub model_id: Option<String>,
     pub provider: Option<String>,
@@ -71,6 +77,13 @@ impl TreeNode {
                     "💬 Message".to_string()
                 }
             }
+            "custom_message" => match self.entry.custom_type.as_deref() {
+                Some("tgpi_abort") => "⛔ Turn aborted by the user".to_string(),
+                _ => match self.entry.content.as_ref().map(value_preview) {
+                    Some(preview) if !preview.is_empty() => format!("💬 {preview}"),
+                    _ => "💬 Message".to_string(),
+                },
+            },
             other => format!("❓ {other}"),
         }
     }
@@ -85,6 +98,18 @@ impl TreeNode {
     }
 }
 
+/// First text of a `custom_message` content value.
+fn value_preview(content: &serde_json::Value) -> String {
+    match content {
+        serde_json::Value::String(text) => truncate(text, 60),
+        serde_json::Value::Array(blocks) => blocks
+            .iter()
+            .find_map(|block| block.get("text").and_then(|text| text.as_str()))
+            .map_or_else(String::new, |text| truncate(text, 60)),
+        _ => String::new(),
+    }
+}
+
 /// Extract a text preview from a message entry.
 fn extract_text_preview(msg: &EntryMessage) -> String {
     let content = match &msg.content {
@@ -95,32 +120,32 @@ fn extract_text_preview(msg: &EntryMessage) -> String {
     // content is usually an array of content blocks
     if let Some(arr) = content.as_array() {
         for block in arr {
-            if let Some(obj) = block.as_object() {
-                if let Some(t) = obj.get("type").and_then(|v| v.as_str()) {
-                    match t {
-                        "text" => {
-                            if let Some(text) = obj.get("text").and_then(|v| v.as_str()) {
-                                return truncate(text, 60);
-                            }
-                        }
-                        "thinking" => {
-                            if let Some(thinking) = obj.get("thinking").and_then(|v| v.as_str()) {
-                                return format!("💭 {}", truncate(thinking, 50));
-                            }
-                        }
-                        "tool_use" => {
-                            if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
-                                return format!("🔧 {name}");
-                            }
-                        }
-                        "toolResult" => {
-                            if let Some(name) = obj.get("toolName").and_then(|v| v.as_str()) {
-                                return format!("📋 {name} result");
-                            }
-                        }
-                        _ => {}
-                    }
-                }
+            if let Some(obj) = block.as_object()
+                && let Some(t) = obj.get("type").and_then(|v| v.as_str())
+			{
+				match t {
+					"text" => {
+						if let Some(text) = obj.get("text").and_then(|v| v.as_str()) {
+							return truncate(text, 60);
+						}
+					}
+					"thinking" => {
+						if let Some(thinking) = obj.get("thinking").and_then(|v| v.as_str()) {
+							return format!("💭 {}", truncate(thinking, 50));
+						}
+					}
+					"tool_use" => {
+						if let Some(name) = obj.get("name").and_then(|v| v.as_str()) {
+							return format!("🔧 {name}");
+						}
+					}
+					"toolResult" => {
+						if let Some(name) = obj.get("toolName").and_then(|v| v.as_str()) {
+							return format!("📋 {name} result");
+						}
+					}
+					_ => {}
+				}
             }
         }
     }
@@ -135,17 +160,18 @@ fn extract_text_preview(msg: &EntryMessage) -> String {
 
 fn truncate(s: &str, max_len: usize) -> String {
     let s = s.trim();
-    if s.len() <= max_len {
+    if s.chars().count() <= max_len {
         s.to_string()
     } else {
-        format!("{}…", &s[..max_len])
+        format!("{}…", s.chars().take(max_len).collect::<String>())
     }
 }
 
 /// Parse a session JSONL file into a list of entries.
 pub fn parse_session_jsonl(path: &Path) -> Result<Vec<SessionEntry>> {
-    let content = std::fs::read_to_string(path)
-        .map_err(|e| TelePiError::PiSession(format!("failed to read session file: {e}")))?;
+    let content = std::fs::read_to_string(path).stack_err(crate::error::PiSessionError(
+        format!("failed to read session file: {}", path.display()),
+    ))?;
 
     let mut entries = Vec::new();
     for line in content.lines() {
@@ -155,7 +181,12 @@ pub fn parse_session_jsonl(path: &Path) -> Result<Vec<SessionEntry>> {
         }
         match serde_json::from_str::<SessionEntry>(trimmed) {
             Ok(entry) => entries.push(entry),
-            Err(_) => continue, // Skip unparseable lines
+            Err(error) => {
+                warn!(
+                    "skipping malformed session line: path={} error={error}",
+                    path.display()
+                );
+            }
         }
     }
 
@@ -196,11 +227,11 @@ pub fn build_tree(entries: Vec<SessionEntry>) -> Vec<TreeNode> {
         .collect();
 
     for (parent_id, child_id) in child_ids {
-        if let Some(child) = node_map.remove(&child_id) {
-            if let Some(parent) = node_map.get_mut(&parent_id) {
-                parent.children.push(child);
-            }
-        }
+        if let Some(child) = node_map.remove(&child_id)
+            && let Some(parent) = node_map.get_mut(&parent_id)
+		{
+			parent.children.push(child);
+		}
     }
 
     // Collect roots
@@ -269,12 +300,34 @@ pub fn find_session_dirs(workspace: &Path) -> Vec<PathBuf> {
         .join(&encoded);
 
     let mut dirs = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&sessions_base) {
-        for entry in entries.flatten() {
-            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                dirs.push(entry.path());
+    match std::fs::read_dir(&sessions_base) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        warn!(
+                            "cannot read session directory entry: path={} error={error}",
+                            sessions_base.display()
+                        );
+                        continue;
+                    }
+                };
+                match entry.file_type() {
+                    Ok(file_type) if file_type.is_dir() => dirs.push(entry.path()),
+                    Ok(_) => {}
+                    Err(error) => warn!(
+                        "cannot inspect session directory entry: path={} error={error}",
+                        entry.path().display()
+                    ),
+                }
             }
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => warn!(
+            "cannot scan sessions directory: path={} error={error}",
+            sessions_base.display()
+        ),
     }
 
     dirs.sort();
@@ -286,31 +339,85 @@ pub fn find_latest_session_file(session_dir: &Path) -> Option<PathBuf> {
     let mut latest: Option<(std::time::SystemTime, PathBuf)> = None;
 
     // Walk: session_dir/<uuid>/run-N/session.jsonl
-    if let Ok(entries) = std::fs::read_dir(session_dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_dir() {
-                continue;
-            }
-            // Look for run-N directories
-            if let Ok(runs) = std::fs::read_dir(&path) {
-                for run in runs.flatten() {
+    match std::fs::read_dir(session_dir) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(error) => {
+                        warn!(
+                            "cannot read session directory entry: path={} error={error}",
+                            session_dir.display()
+                        );
+                        continue;
+                    }
+                };
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+                // Look for run-N directories
+                let runs = match std::fs::read_dir(&path) {
+                    Ok(runs) => runs,
+                    Err(error) => {
+                        warn!(
+                            "cannot scan session run directory: path={} error={error}",
+                            path.display()
+                        );
+                        continue;
+                    }
+                };
+                for run in runs {
+                    let run = match run {
+                        Ok(run) => run,
+                        Err(error) => {
+                            warn!(
+                                "cannot read session run entry: path={} error={error}",
+                                path.display()
+                            );
+                            continue;
+                        }
+                    };
                     let run_path = run.path();
                     if !run_path.is_dir() {
                         continue;
                     }
                     let jsonl = run_path.join("session.jsonl");
-                    if jsonl.exists() {
-                        if let Ok(meta) = std::fs::metadata(&jsonl) {
-                            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                            if latest.is_none() || modified > latest.as_ref().unwrap().0 {
-                                latest = Some((modified, jsonl));
-                            }
+                    if !jsonl.exists() {
+                        continue;
+                    }
+                    let meta = match std::fs::metadata(&jsonl) {
+                        Ok(meta) => meta,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(error) => {
+                            warn!(
+                                "cannot inspect session file: path={} error={error}",
+                                jsonl.display()
+                            );
+                            continue;
                         }
+                    };
+                    let modified = match meta.modified() {
+                        Ok(modified) => modified,
+                        Err(error) => {
+                            warn!(
+                                "cannot read session modification time: path={} error={error}",
+                                jsonl.display()
+                            );
+                            continue;
+                        }
+                    };
+                    if latest.as_ref().is_none_or(|(latest, _)| modified > *latest) {
+                        latest = Some((modified, jsonl));
                     }
                 }
             }
         }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => warn!(
+            "cannot scan session directory: path={} error={error}",
+            session_dir.display()
+        ),
     }
 
     latest.map(|(_, path)| path)
@@ -337,6 +444,8 @@ mod tests {
     fn test_truncate() {
         assert_eq!(truncate("hello", 10), "hello");
         assert_eq!(truncate("hello world", 5), "hello…");
+        assert_eq!(truncate(&format!("{}é", "a".repeat(60)), 60), format!("{}…", "a".repeat(60)));
+        assert_eq!(truncate(&format!("{}é", "a".repeat(59)), 60), format!("{}é", "a".repeat(59)));
     }
 
     #[test]

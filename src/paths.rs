@@ -25,30 +25,22 @@ pub fn resolve_from_cwd(path: &str) -> PathBuf {
     if p.is_absolute() {
         p
     } else {
-        std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")).join(p)
+        match std::env::current_dir() {
+            Ok(cwd) => cwd.join(p),
+            Err(error) => {
+                log::warn!("cannot determine current directory for path: path={path} error={error}");
+                PathBuf::from(".").join(p)
+            }
+        }
     }
 }
 
-/// Default TelePi config directory: `~/.pi/telepi/`
+/// Default tgpi config directory: `~/.pi/tgpi/`
 pub fn default_config_dir() -> PathBuf {
-    home_dir().join(".pi").join("telepi")
+    home_dir().join(".pi").join("tgpi")
 }
 
-/// Default config file path: `~/.pi/telepi/config.toml`
+/// Default config file path: `~/.pi/tgpi/config.toml`
 pub fn default_config_path() -> PathBuf {
     default_config_dir().join("config.toml")
-}
-
-/// Default systemd user unit directory: `~/.config/systemd/user/`
-pub fn default_systemd_user_dir() -> PathBuf {
-    home_dir().join(".config").join("systemd").join("user")
-}
-
-/// Default log directory: `~/Library/Logs/TelePi/` (macOS) or `~/.local/state/telepi/logs/` (Linux).
-pub fn default_log_dir() -> PathBuf {
-    if cfg!(target_os = "macos") {
-        home_dir().join("Library").join("Logs").join("TelePi")
-    } else {
-        home_dir().join(".local").join("state").join("telepi").join("logs")
-    }
 }

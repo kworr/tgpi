@@ -1,6 +1,8 @@
+use stacked_errors::StackableErr;
 use std::path::Path;
 
-use crate::error::{Result, TelePiError};
+use crate::config::TgpiConfig;
+use crate::error::{Result, fail};
 
 /// Result of a voice transcription.
 #[derive(Debug, Clone)]
@@ -32,24 +34,12 @@ impl std::fmt::Display for VoiceBackend {
 }
 
 /// Check which voice backends are available on this system.
-pub fn available_backends() -> Vec<VoiceBackend> {
+pub fn available_backends(config: &TgpiConfig) -> Vec<VoiceBackend> {
     let mut backends = Vec::new();
 
-    // Parakeet CoreML — macOS Apple Silicon only
-    #[cfg(target_os = "macos")]
-    {
-        if which::which("parakeet").is_ok() {
-            backends.push(VoiceBackend::Parakeet);
-        }
-    }
-
-    // Sherpa-ONNX — cross-platform
-    if which::which("sherpa-onnx").is_ok() || std::env::var("SHERPA_ONNX_MODEL_DIR").is_ok() {
-        backends.push(VoiceBackend::SherpaOnnx);
-    }
-
-    // OpenAI Whisper — cloud, needs API key
-    if std::env::var("OPENAI_API_KEY").is_ok() {
+    // Parakeet and Sherpa-ONNX are not implemented yet. Keep them out of
+    // discovery so they cannot shadow the working OpenAI backend.
+    if config.openai_api_key.is_some() {
         backends.push(VoiceBackend::OpenAi);
     }
 
@@ -57,43 +47,44 @@ pub fn available_backends() -> Vec<VoiceBackend> {
 }
 
 /// Transcribe an audio file using the best available backend.
-pub async fn transcribe(file_path: &Path) -> Result<TranscriptionResult> {
-    let backends = available_backends();
-    let backend = backends.first().copied().ok_or_else(|| {
-        TelePiError::Voice("no voice transcription backend available".into())
-    })?;
+pub async fn transcribe(file_path: &Path, config: &TgpiConfig) -> Result<TranscriptionResult> {
+    let backends = available_backends(config);
+    let backend = backends
+        .first()
+        .copied()
+        .ok_or_else(|| fail("no voice transcription backend available"))
+        .stack()?;
 
     match backend {
         VoiceBackend::Parakeet => transcribe_parakeet(file_path).await,
         VoiceBackend::SherpaOnnx => transcribe_sherpa(file_path).await,
-        VoiceBackend::OpenAi => transcribe_openai(file_path).await,
+        VoiceBackend::OpenAi => transcribe_openai(file_path, config.openai_api_key.as_deref()).await,
     }
 }
 
 /// Transcribe using Parakeet CoreML.
 async fn transcribe_parakeet(_file_path: &Path) -> Result<TranscriptionResult> {
     // TODO: Implement Parakeet CoreML transcription
-    Err(TelePiError::Voice("Parakeet transcription not yet implemented".into()))
+    Err(fail("Parakeet transcription not yet implemented"))
 }
 
 /// Transcribe using Sherpa-ONNX.
 async fn transcribe_sherpa(_file_path: &Path) -> Result<TranscriptionResult> {
     // TODO: Implement Sherpa-ONNX transcription
-    Err(TelePiError::Voice("Sherpa-ONNX transcription not yet implemented".into()))
+    Err(fail("Sherpa-ONNX transcription not yet implemented"))
 }
 
 /// Transcribe using OpenAI Whisper API.
-async fn transcribe_openai(file_path: &Path) -> Result<TranscriptionResult> {
-    let api_key = std::env::var("OPENAI_API_KEY")
-        .map_err(|_| TelePiError::Voice("OPENAI_API_KEY not set".into()))?;
+async fn transcribe_openai(file_path: &Path, api_key: Option<&str>) -> Result<TranscriptionResult> {
+    let api_key = api_key.ok_or_else(|| fail("voice.openai_api_key is not configured"))?;
 
     let client = reqwest::Client::builder()
         .connect_timeout(std::time::Duration::from_secs(10))
         .timeout(std::time::Duration::from_secs(120))
         .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
+        .stack_err("failed to build OpenAI HTTP client")?;
 
-    let file_bytes = tokio::fs::read(file_path).await?;
+    let file_bytes = smol::fs::read(file_path).await.stack()?;
     let file_name = file_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -102,7 +93,7 @@ async fn transcribe_openai(file_path: &Path) -> Result<TranscriptionResult> {
     let file_part = reqwest::multipart::Part::bytes(file_bytes)
         .file_name(file_name.to_string())
         .mime_str("audio/ogg")
-        .map_err(|e| TelePiError::Voice(format!("invalid mime type: {e}")))?;
+        .stack_err("invalid mime type")?;
 
     let form = reqwest::multipart::Form::new()
         .part("file", file_part)
@@ -111,24 +102,69 @@ async fn transcribe_openai(file_path: &Path) -> Result<TranscriptionResult> {
 
     let response = client
         .post("https://api.openai.com/v1/audio/transcriptions")
-        .bearer_auth(&api_key)
+        .bearer_auth(api_key)
         .multipart(form)
         .send()
-        .await?;
+        .await
+        .stack()?;
 
     if !response.status().is_success() {
         let status = response.status();
-        let body = response.text().await.unwrap_or_default();
-        return Err(TelePiError::Voice(format!(
-            "OpenAI Whisper API error {status}: {body}"
-        )));
+        let body = match response.text().await {
+            Ok(body) => body,
+            Err(error) => format!("<failed to read response body: {error}>"),
+        };
+        return Err(fail(format!("OpenAI Whisper API error {status}: {body}")));
     }
 
-    let text = response.text().await?;
+    let text = response.text().await.stack()?;
 
     Ok(TranscriptionResult {
         text,
         backend: VoiceBackend::OpenAi,
         duration_ms: 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn config() -> TgpiConfig {
+        TgpiConfig {
+            telegram_bot_token: String::new(),
+            telegram_allowed_user_ids: Vec::new(),
+            workspace: PathBuf::new(),
+            proxy: None,
+            log_level: String::new(),
+            tool_verbosity: Default::default(),
+            openai_api_key: None,
+            sherpa_onnx_model_dir: None,
+            sherpa_onnx_num_threads: 2,
+            pi_session_path: None,
+            pi_timeout_secs: 30,
+            pi_compact_threshold_tokens: 0,
+            status_enabled: false,
+            status_update_every: 8,
+            status_pin: false,
+            session_retention_days: 365,
+            config_source: crate::config::ConfigSource::Missing,
+        }
+    }
+
+    #[test]
+    fn available_backends_ignores_unimplemented_sherpa_before_openai() {
+        let mut config = config();
+        config.sherpa_onnx_model_dir = Some(PathBuf::from("/tmp/sherpa"));
+        config.openai_api_key = Some("key".to_string());
+        assert_eq!(available_backends(&config), vec![VoiceBackend::OpenAi]);
+    }
+
+    #[test]
+    fn sherpa_config_without_openai_has_no_available_backend() {
+        let mut config = config();
+        config.sherpa_onnx_model_dir = Some(PathBuf::from("/tmp/sherpa"));
+        assert!(available_backends(&config).is_empty());
+    }
 }

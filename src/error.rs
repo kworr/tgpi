@@ -1,65 +1,72 @@
-use thiserror::Error;
+use std::fmt;
 
-/// Top-level error type for TelePi.
-#[derive(Error, Debug)]
-pub enum TelePiError {
-    #[error("missing required environment variable: {0}")]
-    MissingEnv(&'static str),
+use stacked_errors::{Error, StackedErrorDowncast};
 
-    #[error("invalid configuration: {0}")]
-    InvalidConfig(String),
+/// Every fallible operation uses stacked_errors so error reports carry the
+/// conversion call sites and keep underlying library errors intact.
+pub type Result<T> = stacked_errors::Result<T>;
 
-    #[error("telegram error: {0}")]
-    Telegram(String),
-
-    #[error("pi session error: {0}")]
-    PiSession(String),
-
-    #[error("pi process error: {0}")]
-    PiProcess(String),
-
-    #[error("voice transcription error: {0}")]
-    Voice(String),
-
-    #[error("install error: {0}")]
-    Install(String),
-
-    #[error("io error: {0}")]
-    Io(#[from] std::io::Error),
-
-    #[error("reqwest error: {0}")]
-    Http(#[from] reqwest::Error),
-
-    #[error("serde error: {0}")]
-    Serde(#[from] serde_json::Error),
-
-    #[error("{0}")]
-    Other(#[from] anyhow::Error),
+/// Build a location-bearing error for a tgpi-owned failure message.
+#[track_caller]
+pub fn fail(message: impl Into<String>) -> Error {
+    Error::from_err(message.into())
 }
 
-impl From<teloxide::RequestError> for TelePiError {
-    fn from(err: teloxide::RequestError) -> Self {
-        TelePiError::Telegram(format!("{err}"))
+/// A Pi process failure; kept as a real type so callers can downcast to it.
+#[derive(Debug)]
+pub struct PiProcessError(pub String);
+
+impl fmt::Display for PiProcessError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "pi process error: {}", self.0)
     }
 }
 
-pub type Result<T> = std::result::Result<T, TelePiError>;
+/// Build a location-bearing Pi process error.
+#[track_caller]
+pub fn pi_process(message: impl Into<String>) -> Error {
+    Error::from_err(PiProcessError(message.into()))
+}
 
-/// Strip internal prefixes from error messages before showing to Telegram users.
-pub fn to_friendly_error(err: &TelePiError) -> String {
-    match err {
-        TelePiError::MissingEnv(name) => {
-            format!("Missing required setting: `{name}`. Check your `.env` file.")
-        }
-        TelePiError::InvalidConfig(msg) => format!("Configuration error: {msg}"),
-        TelePiError::Telegram(msg) => format!("Telegram error: {msg}"),
-        TelePiError::PiSession(msg) => format!("Session error: {msg}"),
-        TelePiError::PiProcess(msg) => format!("Pi process error: {msg}"),
-        TelePiError::Voice(msg) => format!("Voice error: {msg}"),
-        TelePiError::Install(msg) => format!("Install error: {msg}"),
-        TelePiError::Io(e) => format!("IO error: {e}"),
-        TelePiError::Http(e) => format!("Network error: {e}"),
-        TelePiError::Serde(e) => format!("Data format error: {e}"),
-        TelePiError::Other(e) => format!("{e}"),
+/// A Pi session failure.
+#[derive(Debug)]
+pub struct PiSessionError(pub String);
+
+impl fmt::Display for PiSessionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "pi session error: {}", self.0)
+    }
+}
+
+/// Build a location-bearing Pi session error.
+#[track_caller]
+pub fn pi_session(message: impl Into<String>) -> Error {
+    Error::from_err(PiSessionError(message.into()))
+}
+
+/// Format an error for Telegram and the log: stacked_errors Display includes
+/// every stack entry and its source location.
+pub fn to_friendly_error(err: &Error) -> String {
+    err.to_string().trim().to_string()
+}
+
+/// Whether the stack contains a Pi process error.
+pub fn is_pi_process(err: &Error) -> bool {
+    err.iter()
+        .any(|item| item.downcast_ref::<PiProcessError>().is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_text_keeps_stacked_errors_locations() {
+        let err = pi_process("boom");
+        let text = to_friendly_error(&err);
+        assert!(text.contains("pi process error: boom"), "{text}");
+        assert!(text.contains("at src/error.rs"), "{text}");
+        assert!(is_pi_process(&err));
+        assert!(!is_pi_process(&fail("plain")));
     }
 }

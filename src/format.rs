@@ -1,5 +1,14 @@
-use regex::Regex;
+//! Telegram HTML helpers for service messages (status, menus, commands, errors).
+//!
+//! Model content is posted as rich Markdown; this module only prepares the
+//! small HTML messages tgpi itself builds.
+
+use std::borrow::Cow;
 use std::sync::LazyLock;
+
+use regex::{Regex, RegexBuilder};
+
+use crate::error::{Result, fail};
 
 /// Escape HTML special characters for Telegram messages.
 pub fn escape_html(text: &str) -> String {
@@ -8,101 +17,96 @@ pub fn escape_html(text: &str) -> String {
         .replace('>', "&gt;")
 }
 
-/// Convert Markdown to Telegram HTML.
+/// Closing Telegram tags that can terminate an enclosing pre/code block.
+pub static RE_CLOSING: LazyLock<Regex> = LazyLock::new(|| {
+    RegexBuilder::new(r"</[ \t]*(pre|code)[ \t]*>")
+        .case_insensitive(true)
+        .build()
+        .expect("Invalid closing tag regex")
+});
+
+/// Validate untrusted text before embedding it in Telegram HTML.
 ///
-/// Supports: code blocks, inline code, bold, italic, links, blockquotes.
-pub fn markdown_to_telegram_html(markdown: &str) -> String {
-    // Step 1: Escape HTML entities in the raw markdown
-    let mut text = escape_html(markdown);
+/// Closing `pre` and `code` tags are rejected instead of being silently
+/// normalized. Other HTML special characters are escaped so the input remains
+/// literal when it is placed inside a Telegram HTML block.
+pub fn validate<'a>(text: &'a str) -> Result<Cow<'a, str>> {
+    if RE_CLOSING.is_match(text) {
+        return Err(fail(
+            "Text contains a Telegram closing tag (e.g., </pre>, </code>).".to_string(),
+        ));
+    }
 
-    // Step 2: Extract and protect code blocks (```...```)
-    let mut code_blocks: Vec<String> = Vec::new();
-    static CODE_BLOCK_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?s)```(\w*)\n?(.*?)```").unwrap());
+    if text.contains('&') || text.contains('<') || text.contains('>') {
+        Ok(Cow::Owned(escape_html(text)))
+    } else {
+        Ok(Cow::Borrowed(text))
+    }
+}
 
-    text = CODE_BLOCK_RE
-        .replace_all(&text, |caps: &regex::Captures| {
-            let lang = &caps[1];
-            let code = &caps[2];
-            let idx = code_blocks.len();
-            let placeholder = format!("\u{E000}CB{idx}\u{E000}");
-            if lang.is_empty() {
-                code_blocks.push(format!("<pre>{}</pre>", code.trim()));
+/// Wrap validated text in a Telegram preformatted block.
+///
+/// Validation happens before adding the `<pre>` wrapper, so a closing tag in
+/// the input is reported as an error rather than hidden by escaping it.
+pub fn preformatted(text: &str) -> Result<String> {
+    Ok(format!("<pre>{}</pre>", validate(text)?))
+}
+
+/// Decode one HTML entity starting at `text` (which starts with `&`).
+fn decode_entity(text: &str) -> Option<(char, usize)> {
+    let end = text.find(';')?;
+    let entity = &text[1..end];
+    let ch = match entity {
+        "lt" => '<',
+        "gt" => '>',
+        "amp" => '&',
+        "quot" => '"',
+        "apos" | "#39" => '\'',
+        other => {
+            let code = if let Some(hex) = other
+                .strip_prefix("#x")
+                .or_else(|| other.strip_prefix("#X"))
+            {
+                match u32::from_str_radix(hex, 16) {
+                    Ok(code) => code,
+                    Err(_) => return None,
+                }
             } else {
-                code_blocks.push(format!(
-                    "<pre><code class=\"language-{lang}\">{}</code></pre>",
-                    code.trim()
-                ));
-            }
-            placeholder
-        })
-        .into_owned();
+                let decimal = other.strip_prefix('#')?;
+                match decimal.parse() {
+                    Ok(code) => code,
+                    Err(_) => return None,
+                }
+            };
+            char::from_u32(code)?
+        }
+    };
+    Some((ch, end + 1))
+}
 
-    // Step 3: Extract and protect inline code (`...`)
-    let mut inline_codes: Vec<String> = Vec::new();
-    static INLINE_CODE_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"`([^`\n]+)`").unwrap());
-
-    text = INLINE_CODE_RE
-        .replace_all(&text, |caps: &regex::Captures| {
-            let idx = inline_codes.len();
-            let placeholder = format!("\u{E000}IC{idx}\u{E000}");
-            inline_codes.push(format!("<code>{}</code>", &caps[1]));
-            placeholder
-        })
-        .into_owned();
-
-    // Step 4: Bold (**text** or __text__)
-    static BOLD_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\*\*(.+?)\*\*|__(.+?)__").unwrap());
-    text = BOLD_RE
-        .replace_all(&text, |caps: &regex::Captures| {
-            let content = caps.get(1).or(caps.get(2)).unwrap().as_str();
-            format!("<b>{content}</b>")
-        })
-        .into_owned();
-
-    // Step 5: Italic (*text* or _text_)
-    static ITALIC_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\*([^*\n]+?)\*").unwrap());
-    text = ITALIC_RE
-        .replace_all(&text, |caps: &regex::Captures| {
-            let content = caps.get(1).or(caps.get(2)).unwrap().as_str();
-            format!("<i>{content}</i>")
-        })
-        .into_owned();
-
-    // Step 6: Links [text](url)
-    static LINK_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"\[([^\]]+)\]\(([^)]+)\)").unwrap());
-    text = LINK_RE
-        .replace_all(&text, |caps: &regex::Captures| {
-            let link_text = &caps[1];
-            let url = &caps[2];
-            format!("<a href=\"{url}\">{link_text}</a>")
-        })
-        .into_owned();
-
-    // Step 7: Blockquotes (> text)
-    static BLOCKQUOTE_RE: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?m)^&gt;\s?(.*)$").unwrap());
-    text = BLOCKQUOTE_RE
-        .replace_all(&text, |caps: &regex::Captures| {
-            format!("<blockquote>{}</blockquote>", &caps[1])
-        })
-        .into_owned();
-
-    // Step 8: Restore inline code placeholders
-    for (idx, code) in inline_codes.iter().enumerate() {
-        text = text.replace(&format!("\u{E000}IC{idx}\u{E000}"), code);
+/// Decode HTML entities once, left to right (`&amp;lt;` becomes `&lt;`).
+pub fn decode_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(index) = rest.find('&') {
+        out.push_str(&rest[..index]);
+        rest = &rest[index..];
+        if let Some((ch, consumed)) = decode_entity(rest) {
+            out.push(ch);
+            rest = &rest[consumed..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
+        }
     }
+    out.push_str(rest);
+    out
+}
 
-    // Step 9: Restore code block placeholders
-    for (idx, block) in code_blocks.iter().enumerate() {
-        text = text.replace(&format!("\u{E000}CB{idx}\u{E000}"), block);
-    }
-
-    text
+/// Turn tgpi's own Telegram HTML into readable plain text for a fallback edit.
+pub fn plain_from_html(html: &str) -> String {
+    static TAG_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"</?[a-zA-Z][^>]*>").unwrap());
+    decode_entities(&TAG_RE.replace_all(html, ""))
 }
 
 #[cfg(test)]
@@ -110,37 +114,31 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_escape_html() {
-        assert_eq!(escape_html("a & b"), "a &amp; b");
-        assert_eq!(escape_html("<b>bold</b>"), "&lt;b&gt;bold&lt;/b&gt;");
+    fn escape_html_escapes_special_characters() {
+        assert_eq!(escape_html("a & <b>"), "a &amp; &lt;b&gt;");
     }
 
     #[test]
-    fn test_code_block() {
-        let input = "```rust\nfn main() {}\n```";
-        let result = markdown_to_telegram_html(input);
-        assert!(result.contains("<pre>"));
-        assert!(result.contains("fn main() {}"));
+    fn validate_rejects_closing_code_tags() {
+        assert!(validate("x</pre>").is_err());
+        assert!(validate("x</CODE >").is_err());
+        assert_eq!(validate("a < b").expect("escaped"), "a &lt; b");
     }
 
     #[test]
-    fn test_inline_code() {
-        let input = "use `cargo build` to compile";
-        let result = markdown_to_telegram_html(input);
-        assert!(result.contains("<code>cargo build</code>"));
+    fn preformatted_wraps_validated_text() {
+        assert_eq!(
+            preformatted("a < b").expect("preformatted"),
+            "<pre>a &lt; b</pre>"
+        );
     }
 
     #[test]
-    fn test_bold() {
-        let input = "this is **bold** text";
-        let result = markdown_to_telegram_html(input);
-        assert!(result.contains("<b>bold</b>"));
+    fn plain_from_html_decodes_entities_once() {
+        assert_eq!(
+            plain_from_html("<b>&lt;&gt;&amp;&#x1F600;&amp;lt;</b>"),
+            "<>&😀&lt;"
+        );
     }
 
-    #[test]
-    fn test_link() {
-        let input = "[Rust](https://rust-lang.org)";
-        let result = markdown_to_telegram_html(input);
-        assert!(result.contains("<a href=\"https://rust-lang.org\">Rust</a>"));
-    }
 }
