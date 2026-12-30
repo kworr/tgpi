@@ -114,7 +114,7 @@ cp tgpi.toml.example tgpi.toml  # TOML config
 ## Gotchas
 
 - **Dead code**: `commands/tree.rs` defines `cmd_branch` and `cmd_label` stubs not wired into the `Command` enum
-- **Bootstrap path**: `PI_SESSION_PATH` is reserved by the first eligible topic. Failure releases the reservation; successful creation and persistence consume it. `/new` and `/clear` bypass it.
+- **Bootstrap path**: `[pi] session_path` is reserved by the first eligible topic. Failure releases the reservation; successful creation and persistence consume it. `/new` and `/clear` bypass it.
 - **Unimplemented features**: voice Parakeet/Sherpa-ONNX backends are stubs, `stats()` returns zeros, `set_model()` is a no-op
 - **Tests**: 96 `#[test]` functions across 16 files (config, status, store, title, version, transport, keyboard, progress, model, tree, session file, note, format); no integration tests
 - **Version stamping**: `build.rs` sets `TGPI_VERSION` = `<cargo version>+<short sha>[-dirty]`; `src/version.rs` re-exports it. The startup log line carries `commit=` and `dirty=`. Without `.git` the version falls back to the plain package version. A debug build reports `-dirty` until the tree is committed; `-dirty` also flips on untracked files.
