@@ -21,6 +21,7 @@ mod mapper;
 use mapper::EventMapper;
 
 const ABORT_CONFIRM_TIMEOUT: Duration = Duration::from_secs(10);
+const TERMINAL_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 /// A summary of a large context takes longer than one turn's request.
 const COMPACTION_TIMEOUT: Duration = Duration::from_secs(600);
 
@@ -230,24 +231,22 @@ impl RpcSession {
         match result {
             Some(Ok(response)) => Ok(response),
             Some(Err(error)) => {
-                let flush = flush_tool_outputs(&mut mapper, tx).await;
                 let failure = self.fail_turn(error).await;
-                match flush {
-                    Ok(()) => failure,
-                    Err(flush_error) => Err(flush_error),
+                if let Err(flush_error) = flush_tool_outputs(&mut mapper, tx).await {
+                    warn!("failed to flush terminal tool output: {flush_error}");
                 }
+                failure
             }
             None => {
                 let error = pi_process(format!(
                     "pi RPC turn timed out after {}s",
                     timeout.as_secs_f64()
                 ));
-                let flush = flush_tool_outputs(&mut mapper, tx).await;
                 let failure = self.fail_turn(error).await;
-                match flush {
-                    Ok(()) => failure,
-                    Err(flush_error) => Err(flush_error),
+                if let Err(flush_error) = flush_tool_outputs(&mut mapper, tx).await {
+                    warn!("failed to flush terminal tool output: {flush_error}");
                 }
+                failure
             }
         }
     }
@@ -290,10 +289,21 @@ async fn flush_tool_outputs(
     mapper: &mut EventMapper,
     tx: &mpsc::Sender<PiEvent>,
 ) -> Result<()> {
-    for event in mapper.drain_tool_outputs() {
-        send_event(tx, event).await?;
-    }
-    Ok(())
+    let events = mapper.drain_tool_outputs();
+    let flush: Result<()> = smol::future::or(
+        async {
+            for event in events {
+                send_event(tx, event).await?;
+            }
+            Ok(())
+        },
+        async {
+            smol::Timer::after(TERMINAL_FLUSH_TIMEOUT).await;
+            Err(pi_session("terminal tool output flush timed out"))
+        },
+    )
+    .await;
+    flush
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -909,7 +919,19 @@ mod tests {
     #[test]
     fn turn_deadline_covers_event_forwarding() {
         let dir = tempfile::TempDir::new().expect("temp dir");
-        let program = adapter_script(dir.path(), "adapter-slow-receiver.sh", ADAPTER_RPC);
+        let body = ADAPTER_RPC.replace(
+            concat!(
+                "            printf '{\"type\":\"turn_start\"}\\n'\n",
+                "            case \"$line\" in"
+            ),
+            concat!(
+                "            printf '{\"type\":\"turn_start\"}\\n'\n",
+                "            printf '{\"type\":\"tool_execution_update\",\"toolCallId\":\"call-1\",\"partialResult\":{\"content\":[{\"type\":\"text\",\"text\":\"tail\"}]}}\\n'\n",
+                "            case \"$line\" in"
+            ),
+        );
+        assert_ne!(body, ADAPTER_RPC);
+        let program = adapter_script(dir.path(), "adapter-slow-receiver.sh", &body);
         smol::block_on(async {
             let session = RpcSession::with_client(
                 RpcClientOptions {
@@ -929,12 +951,28 @@ mod tests {
             .await
             .expect("RPC session");
 
-            let (tx, _rx) = mpsc::bounded(1);
-            let error = session
-                .prompt_streaming("hello", tx)
-                .await
+            let (tx, rx) = mpsc::bounded(1);
+            let result = smol::future::or(
+                async { Some(session.prompt_streaming("hello", tx).await) },
+                async {
+                    smol::Timer::after(Duration::from_secs(3)).await;
+                    None
+                },
+            )
+            .await;
+            let error = result
+                .expect("terminal flush blocked the turn deadline")
                 .expect_err("blocked forwarding must hit the turn deadline");
             assert!(error.to_string().contains("timed out"), "{error}");
+            let event = rx.try_recv().expect("turn_start was not queued");
+            assert!(
+                matches!(event, PiEvent::TurnStart),
+                "unexpected event: {event:?}"
+            );
+            assert!(
+                rx.try_recv().is_err(),
+                "terminal flush delivered into a full channel"
+            );
             let log = std::fs::read_to_string(dir.path().join("rpc-commands.jsonl"))
                 .expect("command log");
             assert!(log.contains("\"type\":\"abort\""));
