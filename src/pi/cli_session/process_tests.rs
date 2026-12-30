@@ -178,6 +178,46 @@ fn timeout_flushes_pending_tool_output() {
 }
 
 #[test]
+fn timeout_full_channel_returns_original_error() {
+    smol::block_on(async {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let session = test_session(dir.path());
+        let program = dir.path().join("full-channel-tool.sh");
+        std::fs::write(
+            &program,
+            "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"turn_start\"}'\nprintf '%s\\n' '{\"type\":\"tool_execution_update\",\"toolCallId\":\"call-1\",\"partialResult\":{\"content\":[{\"type\":\"text\",\"text\":\"tail\"}]}}'\nsleep 30\n",
+        )
+        .expect("write full-channel tool script");
+        let mut permissions = std::fs::metadata(&program)
+            .expect("script metadata")
+            .permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+        std::fs::set_permissions(&program, permissions).expect("make script executable");
+        let (tx, rx) = mpsc::bounded(1);
+        let prompt = session.execute_streaming_with_program(&program, Vec::new(), &tx);
+        let result = smol::future::or(async { Some(prompt.await) }, async {
+            smol::Timer::after(Duration::from_secs(4)).await;
+            None
+        })
+        .await;
+        cleanup_child(&session).await;
+        let error = result
+            .expect("terminal flush blocked timeout return")
+            .expect_err("sleeping fake pi should time out");
+        assert!(error.to_string().contains("timed out after 1s"), "{error}");
+        let event = rx.try_recv().expect("turn_start was not queued");
+        assert!(
+            matches!(event, PiEvent::TurnStart),
+            "unexpected event: {event:?}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "terminal flush delivered into a full channel"
+        );
+    });
+}
+
+#[test]
 fn child_wait_kills_own_child_after_eof_grace() {
     smol::block_on(async {
         let dir = tempfile::TempDir::new().expect("temp dir");

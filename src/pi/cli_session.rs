@@ -19,6 +19,7 @@ use crate::pi::process as process_utils;
 use crate::pi::session::*;
 
 const CHILD_STOP_GRACE: Duration = Duration::from_secs(1);
+const TERMINAL_FLUSH_TIMEOUT: Duration = Duration::from_secs(1);
 
 async fn send_event(tx: &mpsc::Sender<PiEvent>, event: PiEvent) -> Result<()> {
     tx.send(event)
@@ -736,29 +737,38 @@ impl CliSession {
                 }
             }
         };
-        let flush_result: Result<()> = if result.is_err() {
-            async {
-                for (tool_call_id, output) in tool_outputs.drain_pending() {
-                    send_event(tx, PiEvent::ToolOutput {
-                        tool_call_id,
-                        output,
-                        is_error: false,
-                    })
-                    .await?;
-                }
-                Ok(())
-            }
-            .await
-        } else {
-            Ok(())
-        };
         if result.is_err()
             && self.running_child.lock().await.is_some()
             && let Err(error) = self.abort().await
         {
             warn!("failed to clean up pi after turn error: {error}");
         }
-        flush_result?;
+        if result.is_err() {
+            let flush: Result<()> = smol::future::or(
+                async {
+                    for (tool_call_id, output) in tool_outputs.drain_pending() {
+                        send_event(
+                            tx,
+                            PiEvent::ToolOutput {
+                                tool_call_id,
+                                output,
+                                is_error: false,
+                            },
+                        )
+                        .await?;
+                    }
+                    Ok(())
+                },
+                async {
+                    smol::Timer::after(TERMINAL_FLUSH_TIMEOUT).await;
+                    Err(pi_session("terminal tool output flush timed out"))
+                },
+            )
+            .await;
+            if let Err(error) = flush {
+                warn!("failed to flush terminal tool output: {error}");
+            }
+        }
         result
     }
 }
